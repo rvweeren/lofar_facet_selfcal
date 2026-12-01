@@ -6671,7 +6671,7 @@ def main():
             logger.info("WARNING: --early-stopping not yet developed for multiple input MeasurementSets.\nSkipping early-stopping evaluation.")
 
         elif args['early_stopping']:
-            images, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
+            images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
             stop_for_early_stopping = early_stopping(station='international' if longbaseline else 'alldutch',
                                                      cycle=i,
                                                      start_cycle=args['start'],
@@ -6679,6 +6679,7 @@ def main():
                                                      nn_model_cache=args['nn_model_cache'],
                                                      skip_neural_network=args['nn_model_cache'] is None,
                                                      images=images,
+                                                     skymodels=skymodels,
                                                      mergedh5=mergedh5)
 
         _write_html_overview(Path.cwd(), status="running", cycle=i)
