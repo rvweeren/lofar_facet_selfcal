@@ -92,9 +92,9 @@ def _has_diverged(df: pd.DataFrame,
     )
 
 
-def _save_best(mergedh5: dict,
-               images: dict,
-               skymodels: dict,
+def _save_best(mergedh5: list,
+               images: list,
+               skymodels: list,
                cycle: int,
                source_id: str) -> None:
     """Copy the current cycle's solutions and image as the best outputs."""
@@ -167,16 +167,16 @@ def early_stopping(station: str = 'international',
 
     if _has_converged(df, cycle, predict_score, rms_ratio, minmax_ratio):
         print(f"Early-stopping at cycle {cycle}, because selfcal converged")
-        _save_best(mergedh5, images, cycle, source_id)
+        _save_best(mergedh5, images, skymodels,cycle, source_id)
         return True
 
     if _has_diverged(df, cycle, rms_ratio, minmax_ratio):
         print(f"Early-stopping at cycle {cycle}, because selfcal starts to diverge...")
-        _save_best(mergedh5, images, cycle, source_id)
+        _save_best(mergedh5, images, skymodels, cycle, source_id)
         return True
 
     print(f"No early-stopping at cycle {cycle}")
     if cycle == end_cycle - 1:
-        _save_best(mergedh5, images, cycle, source_id)
+        _save_best(mergedh5, images, skymodels, cycle, source_id)
 
     return False
