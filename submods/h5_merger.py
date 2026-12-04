@@ -306,6 +306,11 @@ class MergeH5:
                         self.fulljones_phases = OrderedDict()
                         self.fulljones_amplitudes = OrderedDict()
 
+                # amplitude-only table (no phase000) with a polarization axis
+                elif 'amplitude000' in h5.root.sol000._v_children.keys() \
+                        and 'pol' in make_utf8(h5.root.sol000.amplitude000.val.attrs["AXES"]).split(','):
+                    polarizations = h5.root.sol000.amplitude000.pol[:]
+
                 # take largest polarization list/array
                 if len(polarizations) > len(self.polarizations):
                     if type(self.polarizations) == list:
@@ -1986,10 +1991,37 @@ def output_check(h5):
 
     return True
 
-def split_rotation(h5_in):
+def _get_rm_freqs(ms_files, h5_time_freq, h5_tables):
     """
-    Split rotation from input h5 and return fulljones output matrix h5
+    Frequency axis on which a rotationmeasure table is evaluated (same priority as MergeH5 uses for its output axis)
+    """
+
+    if isinstance(h5_time_freq, str):
+        with tables.open_file(h5_time_freq) as T:
+            return T.root.sol000.phase000.freq[:]
+
+    ms = glob(ms_files) if isinstance(ms_files, str) else (ms_files or [])
+    freqs = array([])
+    if len(ms) > 0 and not h5_time_freq:
+        for m in ms:
+            with ct.taql('SELECT CHAN_FREQ FROM ' + os.path.abspath(m) + '::SPECTRAL_WINDOW') as t:
+                freqs = append(freqs, t.getcol('CHAN_FREQ')[0])
+    else:
+        for h5_name in h5_tables:
+            with tables.open_file(h5_name) as H:
+                for ss in H.root._v_groups.values():
+                    for st in ss._v_groups.values():
+                        if 'freq' in make_utf8(st.val.attrs['AXES']).split(','):
+                            freqs = append(freqs, st.freq[:])
+    return sort(unique(freqs))
+
+
+def split_rotation(h5_in, freqs=None):
+    """
+    Split rotation (rotation000 or rotationmeasure000) from input h5 and return fulljones output matrix h5
     See Eq. B1 in https://www.aanda.org/articles/aa/pdf/2019/02/aa33867-18.pdf
+
+    :param freqs: frequencies [Hz] to evaluate a rotationmeasure table on (rotation angle = RM * lambda^2)
     """
 
     rot_h5 = f'{h5_in}.rotation.h5'
@@ -1997,6 +2029,10 @@ def split_rotation(h5_in):
     os.system(f'cp {h5_in} {rot_h5}')
 
     with tables.open_file(rot_h5, 'r+') as H:
+        rotnames = [st for st in H.root.sol000._v_groups.keys() if 'rotation' in st]
+        if len(rotnames) != 1:
+            sys.exit(f'ERROR: expected exactly one rotation table in {h5_in}, found {rotnames}')
+        rotname = rotnames[0]
         if not 'phase000' in H.root.sol000._v_children.keys() \
                 and not 'amplitude000' in H.root.sol000._v_children.keys():
             phaseamp_h5 = None
@@ -2008,7 +2044,7 @@ def split_rotation(h5_in):
 
     if phaseamp_h5 is not None:
         with tables.open_file(phaseamp_h5, 'r+') as H:
-            H.remove_node("/sol000", "rotation000", recursive=True)
+            H.remove_node("/sol000", rotname, recursive=True)
 
             if 'phase000' in H.root.sol000._v_children.keys():
                 hasphase = True
@@ -2021,8 +2057,27 @@ def split_rotation(h5_in):
                 hasamp = False
 
     with tables.open_file(rot_h5, 'r+') as H:
-        axes = make_utf8(H.root.sol000.rotation000.val.attrs["AXES"]) + ',pol'
-        rot = H.root.sol000.rotation000.val[:]
+        rt = H.root.sol000._f_get_child(rotname)
+        axlist = make_utf8(rt.val.attrs["AXES"]).split(',')
+        rot = rt.val[:]
+        rot_freq = rt.freq[:]
+
+        # rotation measure --> rotation angle per frequency
+        if 'rotationmeasure' in rotname:
+            if 'freq' in axlist:
+                freq_shape = [1] * rot.ndim
+                freq_shape[axlist.index('freq')] = -1
+                rot = rot * ((299792458.0 / rot_freq) ** 2).reshape(freq_shape)
+            else:
+                if freqs is None or len(freqs) == 0:
+                    print(f'WARNING: no frequency axis available to evaluate {rotname} on, '
+                          f'using its reference frequency only. Better provide --ms.')
+                    freqs = rot_freq
+                rot = rot[..., None] * (299792458.0 / array(freqs)) ** 2
+                axlist.append('freq')
+                rot_freq = array(freqs)
+
+        axes = ','.join(axlist) + ',pol'
         Axx = cos(rot)
         Axy = -sin(rot)
         Ayx = sin(rot)
@@ -2051,35 +2106,17 @@ def split_rotation(h5_in):
         newamps[..., 2] = amplitudesyx
         newamps[..., 3] = amplitudesyy
 
-        if hasphase:
-            H.remove_node("/sol000/phase000", "val", recursive=True)
-            H.remove_node("/sol000/phase000", "weight", recursive=True)
-            try:
-                H.remove_node("/sol000/phase000", "pol", recursive=True)
-            except:
-                pass
-        else:
-            H.create_group('/sol000', 'phase000', 'phase')
-            H.create_array('/sol000/phase000', 'time', H.root.sol000.rotation000.time[:])
-            H.create_array('/sol000/phase000', 'ant', H.root.sol000.rotation000.ant[:])
-            H.create_array('/sol000/phase000', 'freq', H.root.sol000.rotation000.freq[:])
-            H.create_array('/sol000/phase000', 'dir', H.root.sol000.rotation000.dir[:])
+        # (re)build phase000/amplitude000 on the axes of the rotation table, so that axes and values always match
+        for st_name, st_type in [('phase000', 'phase'), ('amplitude000', 'amplitude')]:
+            if st_name in H.root.sol000._v_groups.keys():
+                H.remove_node("/sol000", st_name, recursive=True)
+            H.create_group('/sol000', st_name, st_type)
+            H.create_array(f'/sol000/{st_name}', 'time', rt.time[:])
+            H.create_array(f'/sol000/{st_name}', 'ant', rt.ant[:])
+            H.create_array(f'/sol000/{st_name}', 'freq', rot_freq)
+            H.create_array(f'/sol000/{st_name}', 'dir', rt.dir[:])
 
-        if hasamp:
-            H.remove_node("/sol000/amplitude000", "val", recursive=True)
-            H.remove_node("/sol000/amplitude000", "weight", recursive=True)
-            try:
-                H.remove_node("/sol000/amplitude000", "pol", recursive=True)
-            except:
-                pass
-        else:
-            H.create_group('/sol000', 'amplitude000', 'amplitude')
-            H.create_array('/sol000/amplitude000', 'time', H.root.sol000.rotation000.time[:])
-            H.create_array('/sol000/amplitude000', 'ant', H.root.sol000.rotation000.ant[:])
-            H.create_array('/sol000/amplitude000', 'freq', H.root.sol000.rotation000.freq[:])
-            H.create_array('/sol000/amplitude000', 'dir', H.root.sol000.rotation000.dir[:])
-
-        H.remove_node("/sol000", "rotation000", recursive=True)
+        H.remove_node("/sol000", rotname, recursive=True)
 
         H.create_array('/sol000/phase000', 'weight', ones(newphase.shape))
         H.create_array('/sol000/amplitude000', 'weight', ones(newamps.shape))
@@ -2321,10 +2358,11 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
             h5_tables[h5_ind] = temph5
 
     # If rotation table is given, split this from the list of h5s and add tmp file
+    rm_freqs = _get_rm_freqs(ms_files, h5_time_freq, h5_tables) if any(has_rotation(h) for h in h5_tables) else None
     for n, h5_in in enumerate(h5_tables):
         if has_rotation(h5_in):
             print("Rotation table in " + h5_in + " splitting table into fulljones for correct merging")
-            rot_h5, phaseamp_h5 = split_rotation(h5_in)
+            rot_h5, phaseamp_h5 = split_rotation(h5_in, freqs=rm_freqs)
             if phaseamp_h5 is not None:
                 h5_tables[n] = phaseamp_h5
                 h5_tables.insert(n + 1, rot_h5)
