@@ -528,15 +528,20 @@ def get_images_solutions(image_dir=".", solution_dir='.'):
     if len(images) == 0:
         images = glob(f"{image_dir}/*MFS-image.fits")
 
+    skymodels = glob(f"{image_dir}/*sources-pb.txt")
+    if len(skymodels) == 0:
+        skymodels = glob(f"{image_dir}/*sources.txt")
+
     # Remove 1.2arcsectaper if in list
     images = sorted([im for im in images if 'arcsectaper' not in im])
+    skymodels = sorted([im for im in skymodels if 'arcsectaper' not in im])
 
     # Ensure taking linear solutions
     solutions = sorted([h5 for h5 in glob(f'{solution_dir}/merged_selfcal*.h5') if 'linearfulljones' in h5])
     if len(solutions)==0:
         solutions = sorted(glob(f'{solution_dir}/merged_selfcal*.h5'))
 
-    return images, solutions
+    return images, skymodels, solutions
 
 
 def parse_args():
