@@ -8,7 +8,28 @@ import os
 TREEMF_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DP3_Python_treeMF.py")
 
 
-def treemf_command(cmd, args):
+def facet_dirs(ncol, dir_id_kept=None, fn="facet_regions/facetdirections.p"):
+    """
+    Coordinates (ra, dec in rad) of the directions solved in a direction-dependent solve, from
+    facetselfcal's facet-direction pickle (the order of the model data columns), with only the
+    kept directions when some are excluded (soltypelist_includedir). None when the file is
+    missing or does not match the number of model data columns.
+    """
+    import pickle
+
+    import numpy as np
+    if not os.path.isfile(fn):
+        return None
+    with open(fn, "rb") as f:
+        d = np.asarray(pickle.load(f), float)
+    if dir_id_kept is not None and len(dir_id_kept) > 0:
+        d = d[list(dir_id_kept)]
+    if d.ndim != 2 or len(d) != ncol:
+        return None
+    return d[:, :2]
+
+
+def treemf_command(cmd, args, dirs=None):
     """
     Parameters
     ----------
@@ -16,6 +37,9 @@ def treemf_command(cmd, args):
         The DP3 solve command (starting with 'DP3 ', with ddecal.mode=tec+phase+delay).
     args : dict
         facetselfcal options (treemf_*).
+    dirs : array-like or None
+        Direction coordinates (ra, dec) in rad, one per model data column of a
+        direction-dependent solve; None for a direction-independent solve.
 
     Returns
     -------
@@ -37,6 +61,11 @@ def treemf_command(cmd, args):
     new += "ddecal.treemf.propagate_tecsigma=" + str(args["treemf_propagate_tecsigma"]) + " "
     new += "ddecal.treemf.propagate_delaysigma=" + str(args["treemf_propagate_delaysigma"]) + " "
     new += "ddecal.treemf.tiecore=" + str(bool(args["treemf_tiecore"])) + " "
+    if dirs is not None:
+        new += ("ddecal.treemf.dirs=[" + ",".join("[%.12f,%.12f]" % (float(r), float(d)) for r, d in dirs)
+                + "] ")
+        new += "ddecal.treemf.delayshare=" + str(bool(args.get("treemf_delayshare", True))) + " "
+        new += "ddecal.treemf.offsetshare=" + str(bool(args.get("treemf_offsetshare", False))) + " "
     if args.get("treemf_delaycentre", "zero") != "zero":
         new += "ddecal.treemf.delaycentre=" + str(args["treemf_delaycentre"]) + " "
         new += "ddecal.treemf.delaytrack_search=" + str(args["treemf_delaytrack_search"]) + " "
@@ -46,6 +75,18 @@ def treemf_command(cmd, args):
         new += "ddecal.treemf.delaytrack_block=" + str(args["treemf_delaytrack_block"]) + " "
     if args.get("treemf_delayadapt", 0) > 0:
         new += "ddecal.treemf.delayadapt=" + str(args["treemf_delayadapt"]) + " "
+    tec3 = str(args.get("treemf_tec3", "0")).strip().lower()
+    if tec3 not in ("0", "0.0", ""):
+        new += "ddecal.treemf.tec3=" + tec3 + " "
+        if tec3 == "auto":
+            new += "ddecal.treemf.tec3_block=" + str(args["treemf_tec3_block"]) + " "
+            new += "ddecal.treemf.tec3_max=" + str(args["treemf_tec3_max"]) + " "
+            new += "ddecal.treemf.tec3_maxstep=" + str(args["treemf_tec3_maxstep"]) + " "
+            if args.get("treemf_tec3_fof2file"):
+                new += ("ddecal.treemf.tec3_fof2file="
+                        + os.path.abspath(str(args["treemf_tec3_fof2file"])) + " ")
+            if dirs is not None:
+                new += "ddecal.treemf.tec3_ddprofile=" + str(args.get("treemf_tec3_ddprofile", "bright")) + " "
     return new
 
 

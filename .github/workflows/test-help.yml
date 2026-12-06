@@ -75,6 +75,21 @@ jobs:
           flocs.sif \
           python /repo/facetselfcal.py --help
 
+      - name: Test treeMF with several directions
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_directions.py
+
+      - name: Test treeMF polalign fit
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_polalign.py
+
+      - name: Test treeMF joint TEC and Faraday rotation fit
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_fr.py
+
       - name: Run --help on h5_merger
         run: |
           singularity exec --bind "$(pwd)":/repo flocs.sif \
