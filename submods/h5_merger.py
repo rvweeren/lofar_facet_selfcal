@@ -591,6 +591,15 @@ class MergeH5:
         # output directions (name --> coordinates)
         self.directions = OrderedDict()
         self._dir_used = {}  # used length of over-allocated direction axes (see _grow_direction_axis)
+        if self.doublefulljones:
+            # the matrix product of two fulljones tables (matrix_multiplication) has no direction axis
+            for h5_name in self.h5_tables:
+                with tables.open_file(h5_name) as h5:
+                    for st in ('phase000', 'amplitude000'):
+                        if st in h5.root.sol000._v_children.keys() \
+                                and len(h5.root.sol000._f_get_child(st).dir[:]) > 1:
+                            sys.exit(f'ERROR: merging two fulljones tables is only supported for one direction; '
+                                     f'{h5_name} has several')
 
     def _set_time_freq_axes(self, h5_time_freq, time_res, freq_res):
         """Output time and frequency axes: from all h5 tables, one h5 table, or the measurement sets."""
@@ -639,7 +648,8 @@ class MergeH5:
         self.polarizations, polarizations = [], []
         self.doublefulljones = False
         self.tecnum, self.errornum = 0, 0
-        for h5_name in self.h5_tables:
+        self.fulljones_h5num = None  # index in h5_tables of the (first) fulljones table
+        for n, h5_name in enumerate(self.h5_tables):
             with tables.open_file(h5_name) as h5:
                 ss = h5.root.sol000
                 soltabs = ss._v_children.keys()
@@ -653,6 +663,9 @@ class MergeH5:
                 elif 'amplitude000' in soltabs and 'pol' in _axes(ss.amplitude000.val):
                     # amplitude-only table with a polarization axis
                     polarizations = ss.amplitude000.pol[:]
+
+                if len(polarizations) == 4 and self.fulljones_h5num is None:
+                    self.fulljones_h5num = n
 
                 if len(polarizations) > len(self.polarizations):
                     self.polarizations = polarizations.copy()
@@ -1025,7 +1038,8 @@ class MergeH5:
 
             # tec/delay converted to phase only get their own template if there is no phase000 to merge into
             merged_into_phase = ('tec' in soltab and self.convert_tec) or ('delay' in soltab and self.convert_delay)
-            if not merged_into_phase or any(soltab in group and 'phase000' not in group for group in self.all_soltabs):
+            if not merged_into_phase or any(soltab in group and 'phase000' not in group and soltab == group[0]
+                                            for group in self.all_soltabs):
                 self._make_template_values(soltab)
                 self.axes_final = [an for an in self.solaxnames if an in st_axes]
                 if len(self.polarizations) > 1 and 'pol' not in st_axes:
@@ -1253,11 +1267,11 @@ class MergeH5:
                          f'convert_tec: {self.convert_tec} --- convert_delay: {self.convert_delay}')
         return idx
 
-    def _combine(self, name, combine, values, idx, st, h5_name, fulljones_done):
+    def _combine(self, name, combine, values, idx, st, h5_name, h5num):
         """
         Combine values of one input direction into output array self.<name> (phases: add, amplitudes: multiply).
-
-        :return: updated fulljones_done flag (tracks the merge order for diagonal x full-Jones products)
+        For a diagonal x full-Jones merge, the off-diagonal terms follow from the position of the input table
+        (h5num) relative to the full-Jones table in h5_tables.
         """
 
         out = getattr(self, name)
@@ -1267,16 +1281,33 @@ class MergeH5:
             stored.update({h5_name: values})
 
         elif self.fulljones:
-            if 'pol' in st.getAxesNames() and not fulljones_done:
-                if st.getAxisLen('pol') == 4:
+            fulljones_table = 'pol' in st.getAxesNames() and st.getAxisLen('pol') == 4
+            if name == 'phases':
+                # Phases add, so each table's contribution to the off-diagonal terms follows from its place in
+                # h5_tables relative to the fulljones table B, also for tec/delay tables, which are merged in a
+                # later merge_tables call than phase000.
+                if fulljones_table:
+                    out[1, idx, ...] += values[1, ...]  # Bxy
+                    out[2, idx, ...] += values[2, ...]  # Byx
+                elif self.fulljones_h5num is None or h5num <= self.fulljones_h5num:
+                    out[1, idx, ...] += values[0, ...]  # Axx * Bxy
+                    out[2, idx, ...] += values[-1, ...]  # Ayy * Byx
+                    print(diagfull_math)
+                else:
+                    out[1, idx, ...] += values[-1, ...]  # Bxy * Cyy
+                    out[2, idx, ...] += values[0, ...]  # Byx * Cxx
+                    print(fulldiag_math)
+            else:
+                # the position relative to the fulljones table decides the off-diagonal terms
+                # (per table, not per direction: every direction of a table passes here)
+                if fulljones_table:
                     out[1, idx, ...] = combine(out[0, idx, ...], values[1, ...])  # Axx * Bxy
                     out[2, idx, ...] = combine(out[-1, idx, ...], values[2, ...])  # Ayy * Byx
-                    fulljones_done = True
                     print(diagfull_math)
-            elif fulljones_done:
-                out[1, idx, ...] = combine(out[1, idx, ...], values[-1, ...])  # Axy * Byy
-                out[2, idx, ...] = combine(out[2, idx, ...], values[0, ...])  # Ayx * Bxx
-                print(fulldiag_math)
+                elif self.fulljones_h5num is not None and h5num > self.fulljones_h5num:
+                    out[1, idx, ...] = combine(out[1, idx, ...], values[-1, ...])  # Axy * Byy
+                    out[2, idx, ...] = combine(out[2, idx, ...], values[0, ...])  # Ayx * Bxx
+                    print(fulldiag_math)
 
             out[0, idx, ...] = combine(out[0, idx, ...], values[0, ...])  # Axx * Bxx
             out[-1, idx, ...] = combine(out[-1, idx, ...], values[-1, ...])  # Ayy * Byy
@@ -1284,8 +1315,6 @@ class MergeH5:
         else:
             _inplace(combine, out[:, idx, ...] if 'pol' in self.axes_current else out[idx, ...], values)
             print(diagdiag_math)
-
-        return fulljones_done
 
     def merge_tables(self, solset=None, soltab=None, min_distance=0.):
         """
@@ -1295,8 +1324,6 @@ class MergeH5:
         :param soltab: solution table name
         :param min_distance: directions closer than this (degrees) are merged
         """
-
-        fulljones_done = False  # merge order matters for matrix products
 
         def load(h5_name):
             """All HDF5 reads for one input table (done in a background thread while the previous one merges)."""
@@ -1310,7 +1337,7 @@ class MergeH5:
                 h5.close()
 
         loaded = _prefetch(load, self.h5_tables, lambda r: _ahead_for(r[1].nbytes) if r[1] is not None else 1)
-        for h5_name, st, dirs in loaded:
+        for h5num, (h5_name, st, dirs) in enumerate(loaded):
             if st is None:
                 continue
 
@@ -1335,9 +1362,9 @@ class MergeH5:
                 idx = self._direction_index(source_coords, sol_type, min_distance)
 
                 if self._is_phase_like(sol_type):
-                    fulljones_done = self._combine('phases', np.add, values, idx, st, h5_name, fulljones_done)
+                    self._combine('phases', np.add, values, idx, st, h5_name, h5num)
                 elif sol_type == 'amplitude':
-                    fulljones_done = self._combine('amplitudes', np.multiply, values, idx, st, h5_name, fulljones_done)
+                    self._combine('amplitudes', np.multiply, values, idx, st, h5_name, h5num)
                 elif sol_type in ('tec', 'delay', 'error'):
                     # tec and error are averaged over the input tables, delay is summed
                     norm = {'tec': max(self.tecnum, 1), 'error': max(self.errornum, 1), 'delay': 1}[sol_type]
@@ -2093,10 +2120,12 @@ def split_rotation(h5_in, freqs=None):
         if len(rotnames) != 1:
             sys.exit(f'ERROR: expected exactly one rotation table in {h5_in}, found {rotnames}')
         rotname = rotnames[0]
-        has_phase_amp = 'phase000' in H.root.sol000._v_children or 'amplitude000' in H.root.sol000._v_children
+        # the other soltabs (phase, amplitude, tec, delay, ...) go into the copy without the
+        # rotation; the rotation copy keeps only the phase/amplitude built from the rotation
+        others = [st for st in H.root.sol000._v_groups.keys() if st != rotname]
 
     phaseamp_h5 = None
-    if has_phase_amp:
+    if others:
         phaseamp_h5 = f'{h5_in}.phase_amp.h5'
         shutil.copy(h5_in, phaseamp_h5)
         with tables.open_file(phaseamp_h5, 'r+') as H:
@@ -2107,6 +2136,7 @@ def split_rotation(h5_in, freqs=None):
         axlist = _axes(rt.val)
         rot = rt.val[:]
         rot_freq = rt.freq[:]
+        rot_w = rt.weight[:] if 'weight' in rt._v_children.keys() else np.ones(rot.shape)
 
         # rotation measure --> rotation angle per frequency
         if 'rotationmeasure' in rotname:
@@ -2120,6 +2150,7 @@ def split_rotation(h5_in, freqs=None):
                           f'using its reference frequency only. Better provide --ms.')
                     freqs = rot_freq
                 rot = rot[..., None] * (SPEED_OF_LIGHT / np.array(freqs)) ** 2
+                rot_w = np.broadcast_to(rot_w[..., None], rot.shape)
                 axlist.append('freq')
                 rot_freq = np.array(freqs)
 
@@ -2138,9 +2169,14 @@ def split_rotation(h5_in, freqs=None):
             H.create_array(f'/sol000/{st_name}', 'dir', rt.dir[:])
 
         H.remove_node("/sol000", rotname, recursive=True)
+        for st_name in list(H.root.sol000._v_groups.keys()):
+            if st_name not in ('phase000', 'amplitude000'):
+                H.remove_node("/sol000", st_name, recursive=True)
 
+        # the rotation's weights (flags) on all four correlations
+        new_weights = np.repeat(np.asarray(rot_w, dtype=float)[..., None], 4, axis=-1)
         for st_name in ('phase000', 'amplitude000'):
-            H.create_array(f'/sol000/{st_name}', 'weight', np.ones(new_values[st_name].shape))
+            H.create_array(f'/sol000/{st_name}', 'weight', new_weights.copy())
         for st_name in ('phase000', 'amplitude000'):
             H.create_array(f'/sol000/{st_name}', 'val', new_values[st_name])
         for st_name in ('phase000', 'amplitude000'):
