@@ -86,3 +86,22 @@ def available_memory():
         return int(float(override) * 1024 ** 3)
     limits = [m for m in (_meminfo_available(), _cgroup_memory_free(), _slurm_memory()) if m]
     return min(limits) if limits else 4 * 1024 ** 3
+
+
+def release_freed_memory_to_os(threshold_bytes=1024 ** 2):
+    """
+    Make glibc return large freed blocks to the operating system (Linux only, no-op elsewhere).
+
+    By default glibc raises its mmap threshold (up to 32 MB) after large blocks are freed; worker
+    threads then allocate their temporary arrays from per-thread heaps that are kept after use,
+    so a long-running process (e.g. facetselfcal) would keep hundreds of MB after each merge.
+    A fixed threshold keeps allocations above it in mmap, which is returned on free.
+    """
+    import ctypes
+    import ctypes.util
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library('c') or 'libc.so.6')
+        M_MMAP_THRESHOLD = -3
+        return bool(libc.mallopt(M_MMAP_THRESHOLD, int(threshold_bytes)))
+    except (OSError, AttributeError):
+        return False
