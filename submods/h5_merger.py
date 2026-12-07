@@ -1545,7 +1545,10 @@ class MergeH5:
                         st._f_get_child(axes).attrs['AXES'] = bytes(','.join(output_axes))
 
                 print('Value shape after changing poldim --> ' + str(st._f_get_child('val')[:].shape))
-                print('Polarization --> ' + str(st.pol[:]))
+                if 'pol' in st._v_children:
+                    print('Polarization --> ' + str(st.pol[:]))
+                else:
+                    print('Polarization --> no polarization axis')
 
         T.close()
 
@@ -1735,7 +1738,15 @@ class MergeH5:
                             axes = make_utf8(st2.val.attrs["AXES"]).split(',')
                             weight = st2.weight[:]
                             weight[(weight>0) & (weight<1)] = 1
-                            weight = reorderAxes(weight, axes, [a for a in axes_new if a in axes])
+                            weight_axes = [a for a in axes_new if a in axes]
+                            weight = reorderAxes(weight, axes, weight_axes)
+
+                            # keep only the weights of the directions that survived --filter_directions
+                            if self.filtered_dir and 'dir' in weight_axes:
+                                dir_axis = weight_axes.index('dir')
+                                keep_dirs = [d for d in self.filtered_dir if d < weight.shape[dir_axis]]
+                                if 0 < len(keep_dirs) < weight.shape[dir_axis]:
+                                    weight = weight.take(keep_dirs, axis=dir_axis)
 
                             # important to do the following in case the input tables are not all different directions
                             m = min(weight_out.shape[axes_new.index('dir')] - 1, m)
@@ -2342,7 +2353,7 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
         return
 
     # Make sure that the h5 output file is not in the input list (as that will cause conflicts)
-    if h5_out in h5_tables:
+    if h5_out in h5_tables or os.path.realpath(h5_out) in [os.path.realpath(h5) for h5 in h5_tables]:
         sys.exit('ERROR: output h5 file cannot be in your input h5 files.\n'
                  'Change your --h5_out and --h5_tables input.')
     elif h5_out.split('/')[-1] in [f.split('/')[-1] for f in glob(h5_out)]:
