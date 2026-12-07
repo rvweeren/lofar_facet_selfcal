@@ -206,8 +206,11 @@ class TestOutput(unittest.TestCase):
                                 z + 0.01, z + 1, "")
             with h5py.File(fn, "r") as f:
                 st = f["sol000/rotationmeasure000"]
-                self.assertEqual(st["val"].attrs["AXES"], b"time,ant,dir,freq")
-                self.assertEqual(st["val"].shape, (3, 2, 1, 1))
+                # DP3's faradayrotation layout: no freq axis, so mergers evaluate RM lambda^2 per
+                # channel of the MS
+                self.assertEqual(st["val"].attrs["AXES"], b"time,ant,dir")
+                self.assertEqual(st["val"].shape, (3, 2, 1))
+                self.assertEqual(st["weight"].shape, (3, 2, 1))
                 self.assertEqual(st.attrs["TITLE"], b"rotationmeasure")
                 self.assertIn("tec000", f["sol000"])
 
@@ -500,6 +503,97 @@ class TestKappaAuto(unittest.TestCase):
         self.assertLessEqual(abs(cg[j] - c3), 2.5e12, (cg[j], self.fgrid[k]))
         self.assertLess(abs(self.fgrid[k] - 1 / 0.85), 0.05 + 1e-9, (cg[j], self.fgrid[k]))
         self.assertEqual(f.c3, 10e12)  # restored
+
+
+def fs_args(**kw):
+    """facetselfcal options of a treemf solve (the subset treemf_command and check_treemf_fr read)."""
+    a = dict(treemf_model="tec+phase+delay", treemf_delaymax=20.0, treemf_tecmax=4.0,
+             treemf_tecprior="geometric", treemf_tecsig100=0.25, treemf_delaysigma=None,
+             treemf_propagate=False, treemf_propagate_tecsigma=0.1, treemf_propagate_delaysigma=5.0,
+             treemf_tiecore=True, treemf_fr="tied", treemf_fr_kappa="spinifex", treemf_fr_kappasigma=0.1,
+             treemf_fr_applied=None, treemf_fr_slowblock=30.0, treemf_fr_term2="spinifex",
+             treemf_fr_npass=3, treemf_fr_rmmax=0.5,
+             treemf_fr_ionexdir="IONEXdata", soltype_list=["treemf", "scalarcomplexgain"],
+             preapplyH5_list=[None], preapplybandpassH5_list=[None])
+    a.update(kw)
+    return a
+
+
+class TestFacetselfcalOptions(unittest.TestCase):
+    """--treemf-fr*: the solver keys facetselfcal passes and the input checks."""
+
+    def keys(self, cmd):
+        return dict(t.split("=", 1) for t in cmd.split() if t.startswith("ddecal.treemf."))
+
+    def test_command_keys_known_to_the_solver(self):
+        from submods.treemf.DP3_Python_treeMF import TREEMF_DEFAULTS
+        from submods.treemf.command import treemf_command
+        with tempfile.TemporaryDirectory() as tmp:
+            h5 = os.path.join(tmp, "rm.h5")
+            cmd = treemf_command("DP3 msin=x.ms ddecal.mode=tec+phase+delay", fs_args(treemf_fr_applied=h5 + ",b.h5"),
+                                 dirs=[[1.0, 0.5], [1.01, 0.5]])
+        k = self.keys(cmd)
+        for key in k:
+            self.assertIn(key[len("ddecal.treemf."):], TREEMF_DEFAULTS, key)
+        self.assertEqual(k["ddecal.treemf.fr"], "tied")
+        self.assertEqual(k["ddecal.treemf.fr_applied"], "[" + h5 + "," + os.path.abspath("b.h5") + "]")
+        self.assertTrue(k["ddecal.treemf.fr_ionexdir"].startswith("/"))
+        plain = self.keys(treemf_command("DP3 msin=x.ms", fs_args(treemf_fr="none")))
+        self.assertFalse(any(key.startswith("ddecal.treemf.fr") for key in plain))
+        free = self.keys(treemf_command("DP3 msin=x.ms", fs_args(treemf_fr="free")))
+        self.assertNotIn("ddecal.treemf.fr_kappa", free)
+        self.assertNotIn("ddecal.treemf.fr_applied", free)
+
+    def test_fr_applied_value(self):
+        from submods.treemf.command import fr_applied_value
+        self.assertIsNone(fr_applied_value(None))
+        self.assertEqual(fr_applied_value("None"), "none")
+        self.assertEqual(fr_applied_value("spinifex"), "spinifex")
+        self.assertEqual(fr_applied_value("[a.h5, 'b.h5']"), [os.path.abspath("a.h5"), os.path.abspath("b.h5")])
+
+    def test_input_checks(self):
+        from submods.input_checks import check_treemf_fr
+        check_treemf_fr(fs_args(), [])
+        check_treemf_fr(fs_args(treemf_fr="none", soltype_list=["scalarphase"]), [])
+        check_treemf_fr(fs_args(treemf_fr="free", soltype_list=["scalarphasediff", "treemf"]), [])
+        bad = [dict(soltype_list=["scalarphase"]),
+               dict(soltype_list=["treemfphasediff", "treemf"]),
+               dict(treemf_fr_kappa="banana"),
+               dict(treemf_fr_kappa="auto", treemf_fr_npass=1),
+               dict(treemf_fr_applied="missing_rm.h5"),
+               dict(treemf_fr_rmmax=0.0)]
+        for kw in bad:
+            with self.assertRaises(Exception, msg=str(kw)):
+                check_treemf_fr(fs_args(**kw), [])
+        check_treemf_fr(fs_args(treemf_fr_kappa="0.09"), [])
+        check_treemf_fr(fs_args(DDE=True), [])
+
+    def test_dde_circular_needs_beam_off(self):
+        """--DDE on circular LOFAR data (or --docircular) needs --disable-primary-beam."""
+        from casacore.tables import default_ms, table
+        from submods.input_checks import check_dde_circular_beam
+        with tempfile.TemporaryDirectory() as d:
+            mss = {}
+            for name, corr, tel in (("lin", [9, 10, 11, 12], "LOFAR"), ("circ", [5, 6, 7, 8], "LOFAR"),
+                                    ("circ_other", [5, 6, 7, 8], "MeerKAT")):
+                ms = os.path.join(d, name + ".ms")
+                default_ms(ms).close()
+                with table(ms + "::POLARIZATION", readonly=False, ack=False) as t:
+                    t.addrows(1)
+                    t.putcell("CORR_TYPE", 0, np.array(corr, dtype=np.int32))
+                    t.putcell("NUM_CORR", 0, 4)
+                with table(ms + "::OBSERVATION", readonly=False, ack=False) as t:
+                    t.addrows(1)
+                    t.putcell("TELESCOPE_NAME", 0, tel)
+                mss[name] = ms
+            base = dict(DDE=True, disable_primary_beam=False, docircular=False, dolinear=False)
+            check_dde_circular_beam(dict(base), [mss["lin"], mss["circ_other"]])
+            check_dde_circular_beam(dict(base, disable_primary_beam=True), [mss["circ"]])
+            check_dde_circular_beam(dict(base, dolinear=True), [mss["circ"]])
+            check_dde_circular_beam(dict(base, DDE=False), [mss["circ"]])
+            for args, ms in ((dict(base), mss["circ"]), (dict(base, docircular=True), mss["lin"])):
+                with self.assertRaises(Exception):
+                    check_dde_circular_beam(args, [ms])
 
 
 if __name__ == "__main__":

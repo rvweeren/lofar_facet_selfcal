@@ -1,6 +1,11 @@
 #!/usr/bin/python3
 from scipy.spatial import Voronoi  # , voronoi_plot_2d
 from astropy.wcs import WCS
+from astropy.wcs import FITSFixedWarning
+import warnings
+# astropy reports every FITS header keyword it fixes when it makes a WCS (for example 'datfix' setting
+# MJD-OBS from DATE-OBS). The fixes are harmless and the warnings flood the output.
+warnings.filterwarnings('ignore', category=FITSFixedWarning)
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 import numpy as np

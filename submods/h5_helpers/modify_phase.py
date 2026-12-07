@@ -1,7 +1,6 @@
-"""Modify phase solutions in h5parm files (reference antenna, phase-diff and
-CDF handling, copying scalar phases)."""
+"""Modify phase solutions in h5parm files (reference antenna, phase-diff handling,
+copying scalar phases)."""
 import os
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -79,112 +78,6 @@ def phasediffh5_to_linear(phaseh5):
     terminal_print('Converting phase-difference solutions to linear full-Jones:', h5_lin)
     merge_h5(h5_out=h5_lin, h5_tables=phaseh5, circ2lin=True, propagate_weights=True)
     return h5_lin
-
-
-def makephaseCDFh5(phaseh5, backup=True, testscfactor=1.):
-    """
-    Convert phase solutions to cumulative frequency-difference values.
-
-    Parameters
-    ----------
-    phaseh5 : str
-        H5 solution file to modify.
-    backup : bool, optional
-        Create a ``.psbackup`` copy first.
-    testscfactor : float, optional
-        Scaling factor for cumulative phases.
-
-    Returns
-    -------
-    None
-        The H5 file is modified in place.
-    """
-    # note for scalarphase/phaseonly solve, does not work for tecandphase as freq axis is missing there for phase000
-    if backup:
-        if os.path.isfile(phaseh5 + '.psbackup'):
-            Path(phaseh5 + '.psbackup').unlink(missing_ok=True)
-        shutil.copy(phaseh5, phaseh5 + '.psbackup')    
-
-    H5 = tables.open_file(phaseh5, mode='a')
-
-    phaseCDF = H5.root.sol000.phase000.val[:]  # time, freq, ant, dir, pol
-    terminal_print('Shape to make phase CDF array', phaseCDF.shape)
-    nfreq = len(H5.root.sol000.phase000.freq[:])
-    for ff in range(nfreq - 1):
-        # reverse order so phase increase towards lower frequnecies
-        phaseCDF[:, nfreq - ff - 2, ...] = np.copy(
-            phaseCDF[:, nfreq - ff - 2, ...] + (testscfactor * phaseCDF[:, nfreq - ff - 1, ...]))
-
-    terminal_print('Phase CDF array shape:', phaseCDF.shape)
-    H5.root.sol000.phase000.val[:] = phaseCDF
-    H5.flush()
-    H5.close()
-    return
-
-
-def makephaseCDFh5_h5merger(phaseh5, ms, modeldatacolumns, backup=True, testscfactor=1.):
-    """
-    Merge phase solutions and convert them to cumulative phase values.
-
-    Parameters
-    ----------
-    phaseh5 : str
-        H5 solution file to merge and modify.
-    ms : str or list of str
-        Measurement Set input for H5 merging.
-    modeldatacolumns : list
-        Model columns used to determine merge mode.
-    backup : bool, optional
-        Create a ``.psbackup`` copy first.
-    testscfactor : float, optional
-        Scaling factor for cumulative phases.
-
-    Returns
-    -------
-    None
-        The merged H5 file is modified in place.
-    """
-    # note for scalarphase/phaseonly solve, does not work for tecandphase as freq axis is missing there for phase000
-    # if soltypein == 'scalarphase_slope':
-    #   single_pol_merge = True
-    # if soltypein == 'phaseonly_slope':
-    #   single_pol = False
-    # if soltypein not in ['scalarphase_slope','phaseonly_slope']:
-    #   print('Wrong input in makephaseCDFh5_h5merger')
-    #   sys.exit()
-
-    if len(modeldatacolumns) > 1:
-        merge_all_in_one = False
-    else:
-        merge_all_in_one = True
-
-    if backup:
-        if os.path.isfile(phaseh5 + '.psbackup'):
-            Path(phaseh5 + '.psbackup').unlink(missing_ok=True)
-        shutil.copy(phaseh5, phaseh5 + '.psbackup')
-    # going to overwrite phaseh5, first move to new file
-    if os.path.isfile(phaseh5 + '.in'):
-        Path(phaseh5 + '.in').unlink(missing_ok=True)
-    Path(phaseh5).rename(f"{phaseh5}.in")
-    
-    merge_h5(h5_out=phaseh5, h5_tables=phaseh5 + '.in', ms_files=ms, merge_all_in_one=merge_all_in_one,
-             propagate_weights=True)
-    H5 = tables.open_file(phaseh5, mode='a')
-
-    phaseCDF = H5.root.sol000.phase000.val[:]  # time, freq, ant, dir, pol
-    phaseCDF_tmp = np.copy(phaseCDF)
-    terminal_print('Shape to make phase CDF array', phaseCDF.shape)
-    nfreq = len(H5.root.sol000.phase000.freq[:])
-    for ff in range(nfreq - 1):
-        # reverse order so phase increase towards lower frequnecies
-        phaseCDF[:, nfreq - ff - 2, ...] = np.copy(
-            phaseCDF[:, nfreq - ff - 2, ...] + (testscfactor * phaseCDF[:, nfreq - ff - 1, ...]))
-
-    terminal_print('Phase CDF array shape:', phaseCDF.shape)
-    H5.root.sol000.phase000.val[:] = phaseCDF
-    H5.flush()
-    H5.close()
-    return
 
 
 def copyoverscalarphase(scalarh5, phasexxyyh5):

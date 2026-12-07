@@ -23,6 +23,11 @@ from astropy.coordinates import SkyCoord
 from astropy.utils.data import import_file_to_cache
 from astropy.wcs.utils import skycoord_to_pixel
 from astropy.wcs import WCS
+from astropy.wcs import FITSFixedWarning
+import warnings
+# astropy reports every FITS header keyword it fixes when it makes a WCS (for example 'datfix' setting
+# MJD-OBS from DATE-OBS). The fixes are harmless and the warnings flood the output.
+warnings.filterwarnings('ignore', category=FITSFixedWarning)
 from astropy.nddata import Cutout2D
 from astroquery.cadc import Cadc
 from pyvo.utils.vocabularies import IVOA_VOCABULARY_ROOT, VocabularyError

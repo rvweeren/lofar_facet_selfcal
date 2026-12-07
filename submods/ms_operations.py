@@ -10,12 +10,15 @@ from pathlib import Path
 
 import astropy.units as units
 import numpy as np
+import tables
 from astropy.coordinates import SkyCoord
 from casacore.tables import table, taql  # type: ignore
 
+from submods.dysco_settings import dp3_dysco_args
 from submods.antenna_constraints import filter_baseline_str_removestations
 from submods.applycal import applycal, time_match_mstoH5
 from submods.flagging import return_antennas_highflaggingpercentage
+from submods.h5_helpers.h5_info import fulljonesparmdb
 from submods.h5_merger import merge_h5
 from submods.ms_columns import _get_stack_groups, addcol, mscolexist
 from submods.ms_fixes import fix_uvw, get_telescope_from_ms
@@ -199,7 +202,7 @@ def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, comp
 
                 # compress the output with DP3 if compressed is True
             if compressed:
-                cmddp3 = 'DP3 msin=' + outname + ' steps=[] msout.storagemanager=dysco '
+                cmddp3 = 'DP3 msin=' + outname + ' steps=[] ' + dp3_dysco_args(None)
                 cmddp3 += 'msout=' + outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]) + ' '
                 if not metadata_compression:
                     cmddp3 += 'msout.uvwcompression=False '
@@ -389,6 +392,67 @@ def create_pointing_list(mslist):
     return pointing_list
 
 
+def concat_h5_time(h5_out, h5list):
+    """
+    Concatenate h5parms along time.
+
+    The h5parms must have the same soltabs and the same axes apart from time (the per-MS merged
+    solutions of MSs with the same antennas, channels and facet directions). The soltabs are
+    concatenated in order of their first time; nothing is interpolated or multiplied, so this also
+    works for fulljones tables with several directions.
+
+    Parameters
+    ----------
+    h5_out : str
+        Output h5parm.
+    h5list : list of str
+        Input h5parms.
+    """
+    first_time = []
+    for h5 in h5list:
+        with tables.open_file(h5) as H:
+            st = [k for k in H.root.sol000._v_groups if 'val' in H.root.sol000._f_get_child(k)._v_children][0]
+            first_time.append(H.root.sol000._f_get_child(st).time[0])
+    h5list = [h5 for _, h5 in sorted(zip(first_time, h5list))]
+    shutil.copy(h5list[0], h5_out)
+    with tables.open_file(h5_out, mode='a') as Hout:
+        ins = [tables.open_file(h5) for h5 in h5list]
+        try:
+            for st in list(Hout.root.sol000._v_groups):
+                g = Hout.root.sol000._f_get_child(st)
+                if 'val' not in g._v_children:
+                    continue
+                axes = g.val.attrs['AXES']
+                ax = (axes.decode() if isinstance(axes, bytes) else axes).split(',')
+                if 'time' not in ax:
+                    continue
+                parts = [H.root.sol000._f_get_child(st) for H in ins]
+                for a in ax:
+                    if a == 'time':
+                        continue
+                    for p in parts[1:]:
+                        if not np.array_equal(p._f_get_child(a)[:], g._f_get_child(a)[:]):
+                            raise ValueError(f'concat_h5_time: {st} axis {a} differs between {h5list}')
+                for arr in ('val', 'weight'):
+                    if arr not in g._v_children:
+                        continue
+                    node = g._f_get_child(arr)
+                    attrs = {k: node.attrs[k] for k in node.attrs._v_attrnamesuser}
+                    data = np.concatenate([p._f_get_child(arr)[:] for p in parts], axis=ax.index('time'))
+                    Hout.remove_node(g, arr)
+                    new = Hout.create_array(g, arr, data)
+                    for k, v in attrs.items():
+                        new.attrs[k] = v
+                t = np.concatenate([p.time[:] for p in parts])
+                if np.any(np.diff(t) <= 0):
+                    raise ValueError(f'concat_h5_time: {st} times overlap or are not increasing in {h5list}')
+                Hout.remove_node(g, 'time')
+                Hout.create_array(g, 'time', t)
+        finally:
+            for H in ins:
+                H.close()
+
+
 def concat_ms_wsclean_facetimaging(mslist, h5list=None, concatms=True):
     """
     Group compatible Measurement Sets and prepare WSClean inputs.
@@ -475,7 +539,11 @@ def concat_ms_wsclean_facetimaging(mslist, h5list=None, concatms=True):
             terminal_print('------------------------------')
             if os.path.isfile(f'wsclean_concat_{g}.h5'):
                 os.remove(f'wsclean_concat_{g}.h5')
-            merge_h5(h5_out=f'wsclean_concat_{g}.h5', h5_tables=h5group, propagate_weights=True, time_concat=True)
+            if any(fulljonesparmdb(h5) for h5 in h5group):
+                # the merger multiplies fulljones tables as matrices and has no direction axis for that
+                concat_h5_time(f'wsclean_concat_{g}.h5', h5group)
+            else:
+                merge_h5(h5_out=f'wsclean_concat_{g}.h5', h5_tables=h5group, propagate_weights=True, time_concat=True)
             H5s_files_clean.append(f'wsclean_concat_{g}.h5')
         # with concatms=False reuse the existing concatenated MS, but create it if it is missing
         # (e.g. on a restart with --start > 0 in a directory without wsclean_concat_*.ms)
@@ -686,8 +754,7 @@ def concat_ms_from_same_obs(mslist, outnamebase, colname='DATA', dysco=True, met
             cmd += 'msin.datacolumn=%s msin.missingdata=True ' % colname
             cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM '
             if dysco:
-                cmd += 'msout.storagemanager=dysco '
-                cmd += 'msout.storagemanager.weightbitrate=16 '
+                cmd += dp3_dysco_args(16)
             if not metadata_compression:
                 cmd += 'msout.uvwcompression=False '
                 cmd += 'msout.antennacompression=False '
@@ -740,8 +807,7 @@ def phaseup(msinlist, datacolumn='DATA', superstation='core', start=0, dysco=Tru
         # Do not set to true: DP3's UVW compression does not work with the StationAdder (yet).
         cmd += "msout.uvwcompression=False "
         if dysco:
-            cmd += "msout.storagemanager=dysco "
-            cmd += 'msout.storagemanager.weightbitrate=16 '
+            cmd += dp3_dysco_args(16)
         cmd += "add.type=stationadder "
         if superstation == 'core':
             cmd += "add.stations={ST001:'CS*'} filter.baseline='!CS*&&*' "
@@ -911,8 +977,7 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
             cmd += 'msout=' + msout + ' msin.weightcolumn=WEIGHT_SPECTRUM '
             cmd += 'msin.datacolumn=' + dataincolumn + ' '
             if dysco:
-                cmd += 'msout.storagemanager=dysco '
-                cmd += 'msout.storagemanager.weightbitrate=16 '
+                cmd += dp3_dysco_args(16)
             if phaseshiftbox is not None and not (phaseshiftbox == 'align' and ms_id ==0): # avoid phaseshift on first MS if 'align' is used
                 if removeinternational:
                     cmd += ' steps=[f,shift,av] '
@@ -1014,8 +1079,7 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
             else:
                 cmd += ' steps=[av] '
             if dysco:
-                cmd += ' msout.storagemanager=dysco '
-                cmd += 'msout.storagemanager.weightbitrate=16 '
+                cmd += ' ' + dp3_dysco_args(16)
             cmd += 'msout=' + msouttmp + ' msin.weightcolumn=WEIGHT_SPECTRUM_SOLVE '
             if removemostlyflaggedstations:
                 # step below can be skipped since flagstationlist was already made/defined
@@ -1199,8 +1263,7 @@ def removestartendms(ms, starttime=None, endtime=None, dysco=True, metadata_comp
         cmd += 'msout.scalarflags=False '
     
     if dysco:
-        cmd += 'msout.storagemanager=dysco '
-        cmd += 'msout.storagemanager.weightbitrate=16 '
+        cmd += dp3_dysco_args(16)
     cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM steps=[] '
     if starttime is not None:
         cmd += 'msin.starttime=' + starttime + ' '
@@ -1213,8 +1276,7 @@ def removestartendms(ms, starttime=None, endtime=None, dysco=True, metadata_comp
     cmd = 'DP3 msin=' + ms + ' ' + 'msout=' + ms + '.cuttmp '
     if check_phaseup_station(ms): cmd += 'msout.uvwcompression=False '
     if dysco:
-        cmd += 'msout.storagemanager=dysco '
-        cmd += 'msout.storagemanager.weightbitrate=16 '
+        cmd += dp3_dysco_args(16)
     cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM_SOLVE steps=[] '
     if starttime is not None:
         cmd += 'msin.starttime=' + starttime + ' '
@@ -1301,8 +1363,7 @@ def archive(mslist, outtarname, regionfile, fitsmask, imagename, args, dysco=Tru
         if not args['DDE']: # this works for DDE solves because then the default is DATA
             cmd += 'msin.datacolumn=CORRECTED_DATA '
         if dysco:
-            cmd += 'msout.storagemanager=dysco '
-            cmd += 'msout.storagemanager.weightbitrate=16 '
+            cmd += dp3_dysco_args(16)
         if not metadata_compression:
             cmd += 'msout.uvwcompression=False '
             cmd += 'msout.antennacompression=False '
@@ -1395,8 +1456,7 @@ def create_splitted_ms(ms, columns_to_create, solve_msinnchan, solve_msinstartch
         cmdcol += 'steps=[] msout.datacolumn=' + col + ' '
         if col == incol: # in this case we can use the dysco storage manager
             if dysco:
-                cmdcol += 'msout.storagemanager=dysco '
-                cmdcol += 'msout.storagemanager.weightbitrate=16 '
+                cmdcol += dp3_dysco_args(16)
         elif modelstoragemanager is not None: 
             if modelstoragemanager == 'sisco_stokes_i':
                 cmdcol += 'msout.storagemanager=sisco msout.storagemanager.sisco_mode=stokes_i '

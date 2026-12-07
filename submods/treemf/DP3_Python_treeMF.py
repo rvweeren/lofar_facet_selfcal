@@ -9,7 +9,7 @@ facetselfcal can run it in place of DP3 for one solve:
       steps=[ddecal] ddecal.type=ddecal ddecal.mode=tec+phase+delay ddecal.modeldatacolumns=[MODEL_DATA] \\
       ddecal.solint=4 ddecal.solutions_per_direction=[4] ddecal.nchan=1 ddecal.uvlambdamin=40000 \\
       ddecal.antenna_averaging_factors=[[ST001]:4,[RS*]:2] ddecal.h5parm=out.h5 \\
-      ddecal.treemf.delaymax=20 ddecal.treemf.tecprior=geometric numthreads=32
+      ddecal.treemf.tecprior=geometric numthreads=32
 
 Supported DP3 keys: msin (one MS), msin.datacolumn, msin.weightcolumn, msin.startchan, msin.nchan,
 msin.starttimeslot, msin.ntimes, numthreads, and for the ddecal step: mode (tec+phase+delay),
@@ -22,7 +22,7 @@ treeMF keys (<step>.treemf.*):
   model                 the phase model: tec+phase+delay (default), tec+phase, tec+delay, tec,
                         delay+phase or delay; the parameters not in the model are fixed at 0 (and
                         written as 0, so the h5parm always has tec000, phase000 and delay000)
-  delaymax              hard bound on |delay| relative to the reference (ns, default 20)
+  delaymax              hard bound on |delay| relative to the reference (ns, default 70)
   delaysigma            Gaussian delay prior width (ns, default none)
   tecmax                hard bound on |TEC| relative to the reference: the TEC search range
                         (TECU, default 4)
@@ -163,8 +163,20 @@ RM and offset per solution are also written to <h5parm>.rm.npz. Keys:
                         ./IONEXdata/, http://chapman.upc.es and uqrg: UPC's rapid maps; the CODE
                         ftp server, RMextract's default, was not reachable from the cluster)
   offsetsigma           rm+phase: zero-mean Gaussian prior width on the offset (rad, default none)
-  pdiffamp              'unit' (default: unit-modulus phasors, as the DATA_CIRCULAR_PHASEDIFF
-                        column) or 'product' (RR conj(LL) with its amplitude as weight)
+  pdiffamp              weight of the phase-difference phasors: 'snr' (default; 'unit' with
+                        pdiffsource column): unit-modulus phasors, each weighted by its expected
+                        phase concentration, from its own amplitudes and the S/N of the two hands
+                        measured from the data per baseline and 5 min (the spectral shape per 16
+                        channels), so the weights follow the S/N of the source both in calibrated
+                        data and where the weight column follows an uncalibrated bandpass; 'unit'
+                        (unit-modulus phasors with the weight column, as the
+                        DATA_CIRCULAR_PHASEDIFF column) or 'product' (RR conj(LL) with its
+                        amplitude as weight)
+  pdifflag              form the phase difference from adjacent time slots of a baseline,
+                        p_t conj(q_t+1) and p_t+1 conj(q_t) (default False): their noise is
+                        independent, so a correlation between the noise of the two hands (a
+                        station's X and Y noise can be correlated) does not bias weak baselines
+                        towards phase 0 (RM 0, offset 0). Needs solint >= 2 and pdiffsource rrll
   pdiffsource           'rrll' (default: RR conj(LL) from the 4 correlations of the data column)
                         or 'column' (the data column is already facetselfcal's
                         DATA_CIRCULAR_PHASEDIFF; unit amplitude only)
@@ -226,9 +238,10 @@ enter). The RM is per station, relative to the reference. Keys:
   fr_rmmax              RM search range of the free fit (rad/m^2, default 0.5)
   fr_rmstep             RM grid step (rad/m^2, default: 0.002 or finer for a wide lambda^2 span)
   fr_output             h5parm layout: 'auto' (default: rotationmeasure for linear data,
-                        diagonalphase for circular data), 'rotationmeasure' (tec000, phase000 and
-                        delay000, or per-channel phase000 with tec3, plus rotationmeasure000, which
-                        DP3 applies as a rotation of the linear basis) or 'diagonalphase'
+                        diagonalphase for circular data), 'rotationmeasure' (per-channel scalar
+                        phase000 as DP3's scalarphase solve, plus rotationmeasure000 as DP3's
+                        faradayrotation solve, which DP3 applies as a rotation of the linear basis)
+                        or 'diagonalphase'
                         (per-channel phase000 with a pol axis: XX = phi + RM lambda^2 and
                         YY = phi - RM lambda^2, that is RR and LL of circular data). All values per
                         solution are also written to <h5parm>.fr.npz
@@ -316,7 +329,7 @@ from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # no
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
 from submods.treemf.h5out import (add_rotationmeasure, solution_times, write_h5parm,  # noqa: E402
                                   write_h5parm_phase, write_h5parm_phasediff)
-from submods.treemf.msio import MsInfo, read_slots  # noqa: E402
+from submods.treemf.msio import MsInfo, SnrTable, read_slots  # noqa: E402
 try:
     from submods.runtime_utils import allocated_cpu_count  # noqa: E402
 except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python step
@@ -343,15 +356,15 @@ MODELS = {"tec+phase+delay": (True, True, True), "tec+phase": (True, True, False
           "rm": (True, False, False), "rm+phase": (True, True, False),
           "polalign": (False, False, True), "polalign+phase": (False, True, True)}
 POLALIGN_DELAYMAX = 10.0  # ns: default delay bound of the polalign models
-TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=20.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
+TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
                        rmextract_ionexpath="./IONEXdata/", rmextract_server="http://chapman.upc.es",
-                       rmextract_prefix="uqrg", offsetsigma=None, pdiffamp="unit", pdiffsource="rrll",
-                       pdiffmodel=False, polalignref="station", propagate_rmsigma=0.05, minsnr="auto",
+                       rmextract_prefix="uqrg", offsetsigma=None, pdiffamp="auto", pdiffsource="rrll",
+                       pdiffmodel=False, pdifflag=False, polalignref="station", propagate_rmsigma=0.05, minsnr="auto",
                        delaycentre="zero",
                        delaytrack_search=500.0, delaytrack_tecstep=0.02,
                        delaytrack_tecwander=0.1, delaytrack_block=30.0,
@@ -457,6 +470,7 @@ def configure(kv):
     tm["propagate"] = as_bool(tm["propagate"])
     tm["tiecore"] = as_bool(tm["tiecore"])
     tm["pdiffmodel"] = as_bool(tm["pdiffmodel"])
+    tm["pdifflag"] = as_bool(tm["pdifflag"])
     tm["nchunk"] = c["nproc"] if tm["nchunk"] in (None, "", "None") else int(tm["nchunk"])
     if tm["tecprior"] not in ("geometric", "none"):
         raise ValueError(f"treemf.tecprior must be 'geometric' or 'none', got {tm['tecprior']}")
@@ -466,10 +480,16 @@ def configure(kv):
         raise ValueError(f"treemf.ref must be 'core' or 'sens', got {tm['ref']}")
     if tm["rmprior"] not in ("none", "geometric", "rmextract"):
         raise ValueError(f"treemf.rmprior must be 'none', 'geometric' or 'rmextract', got {tm['rmprior']}")
-    if tm["pdiffamp"] not in ("unit", "product"):
-        raise ValueError(f"treemf.pdiffamp must be 'unit' or 'product', got {tm['pdiffamp']}")
+    if tm["pdiffamp"] not in ("auto", "unit", "product", "snr"):
+        raise ValueError(f"treemf.pdiffamp must be 'unit', 'product' or 'snr', got {tm['pdiffamp']}")
     if tm["pdiffsource"] not in ("rrll", "column"):
         raise ValueError(f"treemf.pdiffsource must be 'rrll' or 'column', got {tm['pdiffsource']}")
+    if tm["pdiffamp"] == "auto":
+        tm["pdiffamp"] = "unit" if tm["pdiffsource"] == "column" else "snr"
+    if tm["pdiffamp"] == "snr" and tm["pdiffsource"] == "column":
+        raise ValueError("treemf.pdiffamp snr needs the correlations (pdiffsource rrll)")
+    if as_bool(tm["pdifflag"]) and tm["pdiffsource"] == "column":
+        raise ValueError("treemf.pdifflag needs the correlations (pdiffsource rrll)")
     for k in ("rmextract_server", "rmextract_prefix"):
         tm[k] = None if tm[k] in (None, "", "None", "none") else tm[k]
     tm["kind"] = ("rm" if tm["model"].startswith("rm") else
@@ -642,6 +662,10 @@ def setup(c):
     info = MsInfo(c["ms"], c["startchan"], c["msnchan"], c["starttimeslot"], c["ntimes"])
     nant = len(info.names)
     solint = info.nslot if c["solint"] <= 0 else c["solint"]
+    if c["treemf"]["pdifflag"] and c["treemf"]["fr"] != "none":
+        raise ValueError("treemf.pdifflag applies to the phase-difference fits, not to treemf.fr")
+    if c["treemf"]["pdifflag"] and solint < 2:
+        raise ValueError("treemf.pdifflag pairs adjacent time slots: it needs solint >= 2")
     nsub = c["nsub"] if c["ndir"] == 1 else max(c["nsubs"])
     for n in c["nsubs"]:
         if solint % n:
@@ -714,7 +738,14 @@ def setup(c):
     nint = int(np.ceil(info.nslot / solint))
     wide = None
     if tm["delaycentre"] == "track":
+        # delay bins of the track at about half the delay resolution 1 / (channel span): the FFT
+        # length is the smallest power of two of at least twice the channel span (a fixed length
+        # oversamples coarse channels, and the cost of the track grows with the number of bins)
+        nspan = 1
+        if len(nu_blk) > 1:
+            nspan = int(np.rint((nu_blk[-1] - nu_blk[0]) / np.median(np.diff(nu_blk)))) + 1
         wide = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tm["delaytrack_tecstep"],
+                         nfft=int(2 ** np.ceil(np.log2(2 * nspan))),
                          delay_max=tm["delaytrack_search"] * 1e-9, fit_tec=fit_tec,
                          fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     # time blocks of the delay track and the bound check
@@ -772,7 +803,8 @@ def prepare(i):
                        c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"],
                        pdiff=tm["pdiffamp"] if pd else None,
                        pdiff_source="xxyy" if tm["kind"] == "polalign" else tm["pdiffsource"],
-                       pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none")
+                       pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none", snrtab=G.get("snrtab"),
+                       pdiff_lag=tm["pdifflag"])
     slots += [None] * (solint - len(slots))
     alpha = None
     if pd:
@@ -1949,9 +1981,11 @@ def delay_track(t_start):
         return np.zeros((nint, nant)), None, None
     blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9)
     centre = to_intervals(blk, block_of, nint)
+    binw = abs(wide.taus[1] - wide.taus[0]) * 1e9 if len(wide.taus) > 1 else 0.0
     print(f"delay track ({time.time() - t_start:.0f} s): reference {names[ref0]}"
           f"{f' ({nskip} intervals with another reference left out)' if nskip else ''}, search "
-          f"+-{tm['delaytrack_search']:g} ns, TEC wander {tm['delaytrack_tecwander']:g} TECU, "
+          f"+-{tm['delaytrack_search']:g} ns (bins {binw:.3g} ns), "
+          f"TEC wander {tm['delaytrack_tecwander']:g} TECU, "
           f"{blk.shape[0]} blocks of {tm['delaytrack_block']:g} min, "
           f"max step {tm['delaytrack_maxstep']:g} ns; score vs largest of {tm['delaytrack_nperm']} "
           f"shuffled; track per block (ns)")
@@ -2025,8 +2059,9 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
     """
     h5parm (tec+phase+delay layout with a dir axis, or with tec3 per-channel phases in the
     scalarphase layout and <h5parm>.tec3.npz) and <h5parm>.dd.npz of a DD solve. With fr as
-    write_fr, with a dir axis: rotationmeasure000 (time, ant, dir, freq) added, or per-channel
-    phases with a pol axis (diagonalphase); everything also in <h5parm>.fr.npz.
+    write_fr, with a dir axis: per-channel phase000 plus rotationmeasure000 (time, ant, dir)
+    (rotationmeasure), or per-channel phases with a pol axis (diagonalphase); everything also in
+    <h5parm>.fr.npz.
     """
     info, nint, nsub, nant, ndir = S["info"], S["nint"], S["nsub"], S["nant"], c["ndir"]
     tec = np.zeros((nint * nsub, nant, ndir))
@@ -2075,8 +2110,9 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
         wt = np.broadcast_to(weight[:n][:, None, u, :, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dnames, S["dirs"], times, info.nu,
                            ph, wt, parset_text, pols=["XX", "YY"])
-    elif tm["tec3"] != 0:
-        # per-channel phase with the third-order term (DP3's tec+phase+delay layout has none)
+    elif tm["tec3"] != 0 or layout == "rotationmeasure":
+        # per-channel phase: with the third-order term (DP3's tec+phase+delay layout has none),
+        # and next to a rotationmeasure000 soltab (see write_fr)
         nu = info.nu
         tv, ov, dv = tec[:n][:, u], phase[:n][:, u], delay[:n][:, u]
         ph = np.zeros((n, len(nu), len(u), ndir), np.float32)
@@ -2084,9 +2120,14 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
             ph[..., d] = (-K_TEC * tv[:, None, :, d] * (1 / nu[None, :, None]
                                                         + c3[:, None, None] / nu[None, :, None] ** 3)
                           + ov[:, None, :, d] + 2 * np.pi * dv[:, None, :, d] * nu[None, :, None])
+        if layout == "rotationmeasure":
+            ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
         wt = np.broadcast_to(weight[:n][:, None, u, :], ph.shape)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dnames, S["dirs"], times, nu, ph,
                            wt, parset_text)
+    if tm["tec3"] != 0 and layout != "diagonalphase":
+        nu = info.nu
+        tv, ov, dv = tec[:n][:, u], phase[:n][:, u], delay[:n][:, u]
         extra = {} if c3info is None else {k: np.asarray(v) for k, v in c3info.items()}
         np.savez(c["h5parm"] + ".tec3.npz", times=times, ant=np.array([info.names[a] for a in u]),
                  columns=np.array(c["modelcolumns"]), tec=tv, offset=ov, delay=dv,
@@ -2094,7 +2135,7 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
         print(f"C3 used: median {np.median(c3) / 1e12:.2f}, range {c3.min() / 1e12:.2f}-"
               f"{c3.max() / 1e12:.2f} MHz^2; per-channel phases in the scalarphase layout, TEC, "
               f"offset, delay (time, ant, dir) and C3 in {c['h5parm']}.tec3.npz")
-    else:
+    if layout not in ("diagonalphase", "rotationmeasure") and tm["tec3"] == 0:
         write_h5parm(c["h5parm"], info.names, info.pos, u, dnames, S["dirs"], times,
                      float(info.nu.mean()), tec[:n][:, u], phase[:n][:, u], delay[:n][:, u],
                      weight[:n][:, u], parset_text)
@@ -2133,8 +2174,8 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
 def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, frinfo):
     """
     h5parm of a joint Faraday rotation solve. fr_output 'rotationmeasure' (default for linear
-    data): tec000, phase000 and delay000 (per-channel phase000 with tec3) plus rotationmeasure000,
-    which DP3 applies as a rotation of the linear basis. 'diagonalphase' (default for circular
+    data): per-channel scalar phase000 (DP3's scalarphase layout) plus rotationmeasure000 (DP3's
+    faradayrotation layout), which DP3 applies as a rotation of the linear basis. 'diagonalphase' (default for circular
     data): per-channel phase000 with a pol axis, XX = phase + RM lambda^2 and YY = phase -
     RM lambda^2 (correlations 0 and 3: RR and LL of circular data). All values also in
     <h5parm>.fr.npz. tec, phase, delay, weight, rm: (ntime, nant).
@@ -2152,16 +2193,14 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
     dname = [f"[{c['modelcolumn']}]"]
     nu = info.nu[None, :, None]
     if out == "rotationmeasure":
-        if tm["tec3"] != 0:
-            ph = (-K_TEC * tv[:, None, :] * (1 / nu + c3[:, None, None] / nu ** 3) + ov[:, None, :]
-                  + 2 * np.pi * dv[:, None, :] * nu)
-            wt = np.repeat(wv[:, None, :], len(info.nu), axis=1)
-            write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times,
-                               info.nu, ph[..., None], wt[..., None], parset_text)
-        else:
-            write_h5parm(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times,
-                         float(info.nu.mean()), tv[..., None], ov[..., None], dv[..., None],
-                         wv[..., None], parset_text)
+        # per-channel scalar phases (not tec000/delay000 next to the rotation, which mergers
+        # combine with a rotation less reliably), TEC, offset and delay in <h5parm>.fr.npz
+        ph = (-K_TEC * tv[:, None, :] * (1 / nu + c3[:, None, None] / nu ** 3) + ov[:, None, :]
+              + 2 * np.pi * dv[:, None, :] * nu)
+        ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
+        wt = np.repeat(wv[:, None, :], len(info.nu), axis=1)
+        write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times,
+                           info.nu, ph[..., None], wt[..., None], parset_text)
         add_rotationmeasure(c["h5parm"], info.names, u, dname, times, float(info.nu.mean()),
                             rv[..., None], wv[..., None], parset_text)
     else:
@@ -2253,6 +2292,12 @@ def main(argv=None):
     tm = c["treemf"]
     if tm["kind"] == "rm" and tm["rmprior"] == "rmextract":
         G["rmx"] = load_rmextract(c, info)
+    if tm["kind"] in ("rm", "polalign") and tm["pdiffamp"] == "snr":
+        t_snr = time.time()
+        G["snrtab"] = SnrTable(info, c["datacolumn"], c["weightcolumn"],
+                               source="xxyy" if tm["kind"] == "polalign" else tm["pdiffsource"],
+                               nproc=c["nproc"])
+        print(f"pdiffamp snr: S/N table in {time.time() - t_snr:.1f} s")
     print(f"MS {c['ms']}: {len(info.names)} antennas ({len(info.used)} used), {len(info.nu)} channels "
           f"{info.nu[0] / 1e6:.3f}-{info.nu[-1] / 1e6:.3f} MHz in {len(S['blocks'])} blocks, "
           f"{info.nslot} time slots of {info.dt:.3f} s")

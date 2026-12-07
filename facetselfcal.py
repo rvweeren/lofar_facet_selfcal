@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-from facetselfcal.main import main as run_facetselfcal
+# the facetselfcal command: a small parent process that runs facetselfcal in a child process
+from facetselfcal.supervisor import main as run_facetselfcal
 import os
 import sys
 

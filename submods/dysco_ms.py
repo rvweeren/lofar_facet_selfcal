@@ -48,6 +48,11 @@ import time
 import numpy as np
 import casacore.tables as ct
 
+try:  # run as a script from the submods directory, or imported as submods.dysco_ms
+    from table_columns import removecols
+except ImportError:
+    from submods.table_columns import removecols
+
 DYSCO_BITS = (2, 3, 4, 6, 8, 10, 12, 16)
 DEFAULT_COLUMNS = ('DATA', 'CORRECTED_DATA', 'WEIGHT_SPECTRUM')
 DISTRIBUTIONS = {'uniform': 'Uniform', 'gaussian': 'Gaussian',
@@ -527,20 +532,68 @@ def estimate_noise(vis, ant1, ant2, tm):
     return min(estimates) if estimates else np.nan
 
 
-def dysco_error_stats(orig, dec, sigma):
+# a visibility is treated as an RFI-like outlier (left out of the bitrate criterion) if its amplitude
+# exceeds this factor times the median amplitude of its baseline and correlation in the sample window
+# (and that median by more than 10 sigma)
+AMP_OUTLIER_FACTOR = 5.0
+
+
+def amplitude_outliers(vis, ant1, ant2, sigma, factor=AMP_OUTLIER_FACTOR):
+    """
+    Mask of RFI-like amplitude outliers: visibilities much brighter than the rest of their baseline.
+
+    Bright sky emission is smooth in time and frequency, so a baseline that sees a bright source
+    is bright in all its channels and is not masked; narrow-band or short RFI is. The mask is
+    used to keep unflagged RFI out of the bitrate criterion without also leaving out the brightest
+    visibilities of a bright source (which get the largest Dysco errors).
+    """
+    amp = np.abs(vis)
+    mask = np.zeros(vis.shape, bool)
+    if not np.isfinite(sigma) or sigma <= 0:
+        return mask
+    baseline = ant1.astype(np.int64) * 65536 + ant2.astype(np.int64)
+    _, inverse = np.unique(baseline, return_inverse=True)
+    order = np.argsort(inverse, kind='stable')
+    bounds = np.flatnonzero(np.diff(inverse[order])) + 1
+    for rows in np.split(order, bounds):
+        a = amp[rows]                                     # (rows, nchan, ncorr)
+        with np.errstate(all='ignore'):
+            med = np.nanmedian(a, axis=(0, 1), keepdims=True)
+        if not np.isfinite(med).any():
+            continue
+        with np.errstate(invalid='ignore'):
+            mask[rows] = (a > factor * med) & (a > med + 10 * sigma)
+    return mask
+
+
+def dysco_error_stats(orig, dec, sigma, exclude=None):
     """Dysco error relative to the thermal noise sigma (per real component).
 
-    Returns (typical, rms, frac_large): 'typical' is a robust (MAD) error estimate that is
-    not dominated by a few clipped outliers such as unflagged RFI; 'rms' includes them;
-    'frac_large' is the fraction of visibilities with an error above 10 sigma."""
+    Returns (typical, rms, frac_large, frac_outlier):
+
+    * 'typical' is a robust (MAD) error estimate. It describes the bulk of the visibilities, but
+      underestimates the error of a field with a bright source: the Dysco error grows with the
+      amplitude, so the few bright visibilities carry most of the error power.
+    * 'rms' is the rms error of all visibilities except the RFI-like amplitude outliers in
+      ``exclude`` (see amplitude_outliers). It sets the extra noise and is used for the bitrate.
+    * 'frac_large' is the fraction of the visibilities used for 'rms' whose error exceeds 10 sigma
+      (with a bright source: its brightest visibilities, beyond the Dysco truncation).
+    * 'frac_outlier' is the fraction of all visibilities that are excluded outliers with an
+      error above 10 sigma (unflagged RFI clipped by Dysco).
+    """
     good = np.isfinite(orig) & np.isfinite(dec)
     if not good.any() or not sigma > 0:
-        return np.nan, np.nan, np.nan
-    err = dec[good] - orig[good]
-    typical = robust_sigma(np.concatenate([err.real, err.imag]))
-    rms = np.sqrt(np.mean(np.abs(err) ** 2) / 2)
-    frac = float(np.mean(np.abs(err) > 10 * sigma))
-    return typical / sigma, rms / sigma, frac
+        return np.nan, np.nan, np.nan, np.nan
+    err = dec - orig
+    typical = robust_sigma(np.concatenate([err[good].real, err[good].imag]))
+    keep = good if exclude is None else good & ~exclude
+    if not keep.any():
+        keep = good
+    aerr = np.abs(err)
+    rms = np.sqrt(np.mean(aerr[keep] ** 2) / 2)
+    frac = float(np.mean(aerr[keep] > 10 * sigma))
+    frac_out = 0.0 if exclude is None else float(np.mean((exclude & (aerr > 10 * sigma))[good]))
+    return typical / sigma, rms / sigma, frac, frac_out
 
 
 def write_trial_table(path, info, plan, windows, samples, bits_data, bits_weight):
@@ -668,7 +721,8 @@ def analyse_bitrates(info, plan, args, evaluate_all=False):
             p2 = np.nanmean(np.abs(v) ** 2) if np.isfinite(v).any() else np.nan
             sig = np.sqrt(max(p2 - 2 * sigma ** 2, 0.0)) if np.isfinite(sigma) else np.nan
             stats.append({'win': k, 'col': c, 'field': w[2], 'ddid': w[3], 'sigma': sigma,
-                          'snr': sig / (np.sqrt(2) * sigma) if sigma > 0 else np.nan, 'ratio': {}})
+                          'snr': sig / (np.sqrt(2) * sigma) if sigma > 0 else np.nan, 'ratio': {},
+                          'exclude': amplitude_outliers(v, info.ant1[sl], info.ant2[sl], sigma)})
         for c in plan.weight_cols:
             wt = samples[k][c]
             wmin = wt.min(axis=2, keepdims=True)
@@ -702,10 +756,11 @@ def analyse_bitrates(info, plan, args, evaluate_all=False):
                     s['ratio'][b] = np.sqrt(np.mean(((dec - ref)[good] / ref[good]) ** 2)) \
                         if good.any() else np.nan
                 else:
-                    typ, rms, frac = dysco_error_stats(orig, dec, s['sigma'])
-                    s['ratio'][b] = typ
-                    s.setdefault('ratio_rms', {})[b] = rms
+                    typ, rms, frac, frac_out = dysco_error_stats(orig, dec, s['sigma'], s['exclude'])
+                    s['ratio'][b] = rms
+                    s.setdefault('ratio_typical', {})[b] = typ
                     s.setdefault('frac_large', {})[b] = frac
+                    s.setdefault('frac_outlier', {})[b] = frac_out
             t.close()
             shutil.rmtree(path, ignore_errors=True)
             q = args.auto_group_quantile
@@ -786,17 +841,24 @@ def print_analysis(info, plan, stats, chosen_d, chosen_w, max_ratio, tol):
               + ' '.join(f'{med.get(b, np.nan):8.4f}' for b in hdr_bits)
               + '  ' + (str(req) if req else ('n/a' if need_key((c, f, d, sigma, snr, med, req)) == 100
                                               else f'>{max(med)}')))
-    print('  (data columns: eps/sigma = typical (robust) Dysco error / thermal noise, per real component;')
-    print('   WEIGHT_SPECTRUM: rms relative weight error; polloss = loss from storing min over pols)')
+    print('  (data columns: eps/sigma = rms Dysco error / thermal noise, per real component, without RFI-like')
+    print('   amplitude outliers; this is the extra noise of a naturally weighted image, robust weighting')
+    print('   usually gives less. WEIGHT_SPECTRUM: rms relative weight error; polloss = loss from storing')
+    print('   min over pols)')
     if plan.data_cols and chosen_d:
-        rms = np.nanmax([s.get('ratio_rms', {}).get(chosen_d, np.nan) for s in stats] + [0.0])
-        frac = np.nanmax([s.get('frac_large', {}).get(chosen_d, np.nan) for s in stats] + [0.0])
-        print(f'At {chosen_d} bits: worst rms eps/sigma incl. outliers = {rms:.4f}, '
-              f'max fraction of visibilities with error > 10 sigma = {frac:.2e}')
-        if frac > 1e-4:
-            print('NOTE: a fraction of the visibilities gets errors > 10 sigma. These are usually '
-                  'strong unflagged outliers (RFI) that Dysco clips; flag RFI before compressing. '
-                  'The bitrate choice uses the typical (robust) error of the other visibilities.')
+        def worst(key):
+            return np.nanmax([s.get(key, {}).get(chosen_d, np.nan) for s in stats] + [0.0])
+        print(f'At {chosen_d} bits: worst typical (median-based) eps/sigma = {worst("ratio_typical"):.4f}; '
+              f'fraction of visibilities with error > 10 sigma: {worst("frac_large"):.2e} '
+              f'(included in eps), {worst("frac_outlier"):.2e} (RFI-like amplitude outliers, excluded)')
+        if worst('frac_large') > 1e-4:
+            print('NOTE: some visibilities that are not amplitude outliers on their baseline get errors > 10 '
+                  'sigma: with a bright source these are its brightest visibilities (usually the short '
+                  'baselines), beyond the Dysco truncation. They are included in the bitrate choice.')
+        if worst('frac_outlier') > 1e-4:
+            print('NOTE: some RFI-like amplitude outliers (much brighter than the rest of their baseline) '
+                  'get errors > 10 sigma because Dysco clips them; flag RFI before compressing. They '
+                  'are left out of the bitrate choice.')
     if plan.data_cols:
         print(f'Recommended databitrate  : {chosen_d}')
     if plan.weight_cols:
@@ -942,7 +1004,7 @@ def build_skeleton(info, out_path, descs, dminfo, overwrite):
     out = ct.table(out_path, readonly=False, ack=False)
     changed = [ct_name(d) for d in descs]
     if changed:
-        out.removecols(changed)
+        removecols(out, changed)
         by_name = {ct_name(d): d for d in descs}
         # Managers that read ANTENNA1/2 when they are created need those columns to exist.
         entries = sorted(dminfo.values(),
@@ -1168,7 +1230,7 @@ def verify(info, plan, out_path, mode, level, uvw_tol):
                             bytes_per_row=row_bytes(info, info.colnames)) if rpb <= n else []
         windows = [(w[0], w[1]) for w in ws[:64]] or [(0, min(n, 1000))]
         windows.append((max(0, n - rpb), min(n, rpb)))
-    worst_ratio, worst_rms, worst_frac, worst_w = 0.0, 0.0, 0.0, 0.0
+    worst_ratio, worst_rms, worst_frac, worst_frac_out, worst_w = 0.0, 0.0, 0.0, 0.0, 0.0
     merged = getattr(plan, 'scalarflags', False) and mode == 'compress'
     for start, m in windows:
         fl_in = info.src.getcol('FLAG', start, m) if 'FLAG' in info.colnames else None
@@ -1209,19 +1271,26 @@ def verify(info, plan, out_path, mode, level, uvw_tol):
                 msgs.append(f'column {c}: finite/NaN pattern differs in rows {start}-{start + m}')
             sl = slice(start, start + m)
             sigma = estimate_noise(orig, info.ant1[sl], info.ant2[sl], info.time[sl])
-            typ, rms, frac = dysco_error_stats(orig, dec, sigma)
-            if np.isfinite(typ):
+            exclude = amplitude_outliers(orig, info.ant1[sl], info.ant2[sl], sigma)
+            typ, rms, frac, frac_out = dysco_error_stats(orig, dec, sigma, exclude)
+            if np.isfinite(rms):
                 worst_ratio = max(worst_ratio, float(typ))
                 worst_rms = max(worst_rms, float(rms))
                 worst_frac = max(worst_frac, frac)
+                worst_frac_out = max(worst_frac_out, frac_out)
     if (dysco | kept) - {'WEIGHT_SPECTRUM'}:
-        msgs.append(f'Dysco data: worst sampled typical eps/sigma = {worst_ratio:.4f} '
-                    f'(noise increase {100 * (math.sqrt(1 + worst_ratio**2) - 1):.3f}%), '
-                    f'rms eps/sigma incl. outliers = {worst_rms:.4f}, '
-                    f'max fraction with error > 10 sigma = {worst_frac:.2e}')
+        msgs.append(f'Dysco data: worst sampled rms eps/sigma = {worst_rms:.4f} '
+                    f'(noise increase {100 * (math.sqrt(1 + worst_rms**2) - 1):.3f}%, naturally weighted), '
+                    f'typical (median-based) eps/sigma = {worst_ratio:.4f}, '
+                    f'max fraction with error > 10 sigma = {worst_frac:.2e} '
+                    f'(+ {worst_frac_out:.2e} RFI-like amplitude outliers, not counted)')
         if worst_frac > 1e-4:
-            msgs.append('NOTE: some visibilities have errors > 10 sigma; these are usually strong '
-                        'unflagged outliers (RFI) that Dysco clips. Flag RFI before compressing.')
+            msgs.append('NOTE: some visibilities that are not amplitude outliers on their baseline have '
+                        'errors > 10 sigma: with a bright source these are its brightest visibilities, '
+                        'beyond the Dysco truncation. Consider a higher --databitrate.')
+        if worst_frac_out > 1e-4:
+            msgs.append('NOTE: some RFI-like amplitude outliers have errors > 10 sigma (clipped by Dysco). '
+                        'Flag RFI before compressing.')
     if 'WEIGHT_SPECTRUM' in dysco:
         msgs.append(f'Dysco weights: worst sampled rms relative error = {worst_w:.2e}')
     # Full checks for the lossless metadata managers

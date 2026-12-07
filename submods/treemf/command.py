@@ -87,7 +87,38 @@ def treemf_command(cmd, args, dirs=None):
                         + os.path.abspath(str(args["treemf_tec3_fof2file"])) + " ")
             if dirs is not None:
                 new += "ddecal.treemf.tec3_ddprofile=" + str(args.get("treemf_tec3_ddprofile", "bright")) + " "
+    fr = str(args.get("treemf_fr", "none")).strip().lower()
+    if fr != "none":
+        new += "ddecal.treemf.fr=" + fr + " "
+        new += "ddecal.treemf.fr_rmmax=" + str(args.get("treemf_fr_rmmax", 0.5)) + " "
+        if fr == "tied":
+            new += "ddecal.treemf.fr_kappa=" + str(args.get("treemf_fr_kappa", "spinifex")).strip() + " "
+            new += "ddecal.treemf.fr_kappasigma=" + str(args.get("treemf_fr_kappasigma", 0.1)) + " "
+            new += "ddecal.treemf.fr_slowblock=" + str(args.get("treemf_fr_slowblock", 30.0)) + " "
+            new += "ddecal.treemf.fr_term2=" + str(args.get("treemf_fr_term2", "spinifex")) + " "
+            new += "ddecal.treemf.fr_npass=" + str(args.get("treemf_fr_npass", 3)) + " "
+            new += ("ddecal.treemf.fr_ionexdir="
+                    + os.path.abspath(str(args.get("treemf_fr_ionexdir", "IONEXdata"))) + "/ ")
+            applied = fr_applied_value(args.get("treemf_fr_applied"))
+            if isinstance(applied, list):
+                new += "ddecal.treemf.fr_applied=[" + ",".join(applied) + "] "
+            elif applied is not None:
+                new += "ddecal.treemf.fr_applied=" + applied + " "
     return new
+
+
+def fr_applied_value(value):
+    """
+    --treemf-fr-applied as the solver takes it: None (not given), 'none', 'spinifex', or a list
+    of h5parms (absolute paths) from one name, a comma-separated list or a [a,b] list.
+    """
+    if value is None:
+        return None
+    v = str(value).strip()
+    if v.lower() in ("none", "spinifex"):
+        return v.lower()
+    names = [x.strip().strip("'\"") for x in v.strip("[]").split(",")]
+    return [os.path.abspath(x) for x in names if x]
 
 
 def treemfphasediff_command(cmd, args, source_column=None):

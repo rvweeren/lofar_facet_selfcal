@@ -116,10 +116,10 @@ def write_h5parm(fn, names, positions, used, dir_names, dir_radec, times, freq, 
 
 def add_rotationmeasure(fn, names, used, dir_names, times, freq, rm, weight, parset_text):
     """
-    Append a rotationmeasure000 soltab (rad/m^2; axes time,ant,dir,freq with one frequency, as
-    the tec000 of write_h5parm) to an h5parm written by write_h5parm or write_h5parm_phase. DP3
-    applycal applies it as the rotation matrix of the linear basis with angle RM lambda^2 per
-    channel.
+    Append a rotationmeasure000 soltab (rad/m^2; axes time,ant,dir, with a freq dataset of one
+    value, as DP3's faradayrotation solve writes it) to an h5parm written by write_h5parm or
+    write_h5parm_phase. DP3 applycal applies it as the rotation matrix of the linear basis with
+    angle RM lambda^2 per channel.
 
     Parameters
     ----------
@@ -128,14 +128,14 @@ def add_rotationmeasure(fn, names, used, dir_names, times, freq, rm, weight, par
     names, used, dir_names, times, parset_text
         As write_h5parm.
     freq : float
-        Frequency written on the freq axis (Hz; not used by the rotation).
+        Frequency written in the freq dataset (Hz; not used by the rotation).
     rm, weight : numpy.ndarray
         (ntime, nused, ndir) RM (rad/m^2) and weights.
     """
     hist = (datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S")
             + ": CREATE by DP3_Python_treeMF\nstep ddecal. in parset: \n" + parset_text)
     ant_names = [names[a] for a in used]
-    axes = "time,ant,dir,freq"
+    axes = "time,ant,dir"
     with h5py.File(fn, "a") as f:
         g = f["sol000"].create_group("rotationmeasure000")
         _str_attr(g, "TITLE", "rotationmeasure")
@@ -144,10 +144,10 @@ def add_rotationmeasure(fn, names, used, dir_names, times, freq, rm, weight, par
         _str_dataset(g, "dir", dir_names, 128)
         g.create_dataset("freq", data=np.array([freq], dtype=np.float64))
         g.create_dataset("time", data=np.asarray(times, dtype=np.float64))
-        v = g.create_dataset("val", data=np.asarray(rm, dtype=np.float64)[..., None])
+        v = g.create_dataset("val", data=np.asarray(rm, dtype=np.float64))
         _str_attr(v, "AXES", axes)
         _str_attr(v, "HISTORY000", hist)
-        w = g.create_dataset("weight", data=np.asarray(weight, dtype=np.float32)[..., None])
+        w = g.create_dataset("weight", data=np.asarray(weight, dtype=np.float32))
         _str_attr(w, "AXES", axes)
 
 

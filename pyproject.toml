@@ -10,7 +10,7 @@ requires-python = ">=3.9"
 
 [project.scripts]
 h5_merger = "submods.h5_merger:main"
-facetselfcal = "facetselfcal.main:main"
+facetselfcal = "facetselfcal.supervisor:main"
 sub_sources_outside_region = "submods.sub_sources_outside_region:main"
 ds9facetgenerator = "submods.ds9facetgenerator:main"
 image_score = "submods.source_selection.image_score:main"
@@ -18,6 +18,8 @@ download_NN = "submods.source_selection.download_neural_network:main"
 get_config = "submods.fair_log.config:main"
 phasediff_output = "submods.source_selection.phasediff_output:main"
 dysco_ms = "submods.dysco_ms:main"
+wsclean-wrnnls = "submods.wsclean_wrnnls:main"
+compress_fits_images = "submods.fits_compression:main"
 
 [tool.setuptools]
 packages = ["facetselfcal", "submods", "submods.h5_helpers", "submods.treemf", "submods.source_selection", "submods.meerkat_cal", "submods.vla_cal", "submods.fair_log", "facetselfcal.plotting", "facetselfcal.utils"]

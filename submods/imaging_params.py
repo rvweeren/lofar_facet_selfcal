@@ -15,7 +15,7 @@ from submods.image_utils import (findrms, get_image_dynamicrange,
                                  getlargestislandsize, makemask_extended)
 from submods.ms_info import get_max_uv_lambda, get_w_rms_lambda
 from submods.ms_operations import nested_mslistforimaging
-from submods.runtime_utils import get_logger, run, terminal_print
+from submods.runtime_utils import _track_resource_step, get_logger, run, terminal_print
 from submods.telescopes import group_by_telescope, unique_telescopes
 
 
@@ -174,9 +174,8 @@ def mfs_imagename(selfcalcycle, mslist, args):
 AUTO_TAPERTUKEY_MIN_DR = {'LOFAR': 50000., 'MeerKAT': 50000., 'GMRT': 50000.,
                           'VLA': 50000., 'EVLA': 50000., 'ASKAP': 50000., 'MWA': 50000.}
 AUTO_TAPERTUKEY_MIN_DR_DEFAULT = 50000.
-# fraction of --uvmaxim used as Tukey taper width, and the niter factor when it switches on
+# fraction of --uvmaxim used as Tukey taper width
 AUTO_TAPERTUKEY_WIDTH_FRACTION = 1. / 3.
-AUTO_TAPERTUKEY_NITER_FACTOR = 2
 
 
 def auto_tapertukey_blocker(args, user_set):
@@ -216,9 +215,9 @@ def update_tapertukey(selfcalcycle, mslist, args, user_set):
 
     Used with --auto-tapertukey. Once the dynamic range of the MFS image of
     ``selfcalcycle`` reaches the telescope threshold (AUTO_TAPERTUKEY_MIN_DR),
-    ``uvmaxim`` is set to the longest uv distance in the data, ``tapertukey`` to
-    a third of that, and ``niter`` is doubled. The taper then stays on for the rest
-    of the run (``args['auto_tapertukey_active']``).
+    ``uvmaxim`` is set to the longest uv distance in the data and ``tapertukey`` to
+    a third of that. The taper then stays on for the rest of the run
+    (``args['auto_tapertukey_active']``). ``niter`` is not changed.
 
     Parameters
     ----------
@@ -227,7 +226,7 @@ def update_tapertukey(selfcalcycle, mslist, args, user_set):
     mslist : list of str
         Measurement Sets of the run.
     args : dict
-        Parsed facetselfcal options; ``uvmaxim``, ``tapertukey``, ``niter`` and
+        Parsed facetselfcal options; ``uvmaxim``, ``tapertukey`` and
         ``auto_tapertukey_active`` are updated in place.
     user_set : bool
         True if --uvmaxim or --tapertukey was set by the user (the automatic
@@ -257,22 +256,187 @@ def update_tapertukey(selfcalcycle, mslist, args, user_set):
     tapertukey = float(np.round(uvmaxim * AUTO_TAPERTUKEY_WIDTH_FRACTION, 0))
     args['uvmaxim'] = uvmaxim
     args['tapertukey'] = tapertukey
-    args['niter'] = int(args['niter'] * AUTO_TAPERTUKEY_NITER_FACTOR)
     args['auto_tapertukey_active'] = True
     msg = ('--auto-tapertukey: DR %.0f of %s is above %.0f, switching on the outer Tukey taper: '
-           '--uvmaxim=%.0f --tapertukey=%.0f, --niter raised to %d'
-           % (dr, imagename, min_dr, uvmaxim, tapertukey, args['niter']))
+           '--uvmaxim=%.0f --tapertukey=%.0f'
+           % (dr, imagename, min_dr, uvmaxim, tapertukey))
+    terminal_print(msg)
+    get_logger().info(msg)
+    return True
+
+
+# minimum dynamic range (peak over clipped rms of the MFS image) for --auto-wrnnls, per
+# telescope; with several telescopes in the run the lowest threshold among them is used
+AUTO_WRNNLS_MIN_DR = {'LOFAR': 75000., 'MeerKAT': 75000., 'GMRT': 75000.,
+                           'VLA': 75000., 'EVLA': 75000., 'ASKAP': 75000., 'MWA': 75000.}
+AUTO_WRNNLS_MIN_DR_DEFAULT = 75000.
+# other sources get their own WR-NNLS island if their own peak/sigma is at least this (None: the same
+# threshold as for switching WR-NNLS-CLEAN on); a lower value can be set for tests
+WRNNLS_ISLAND_MIN_DR = None
+
+
+def wrnnls_min_dr(mslist, args=None):
+    """
+    Dynamic range at which --auto-wrnnls switches on WR-NNLS-CLEAN.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets of the run.
+    args : dict or None
+        Parsed facetselfcal options; --wrnnls-min-dr is used when it is set.
+
+    Returns
+    -------
+    float
+        --wrnnls-min-dr if set, otherwise the telescope default (the lowest one if the run has
+        several telescopes).
+    """
+    if args is not None and args.get('wrnnls_min_dr') is not None:
+        return float(args['wrnnls_min_dr'])
+    return min(AUTO_WRNNLS_MIN_DR.get(telescope, AUTO_WRNNLS_MIN_DR_DEFAULT) for telescope in unique_telescopes(mslist))
+
+
+def wrnnls_island_min_dr(mslist, args=None):
+    """Minimum peak/sigma for a source other than the brightest to get its own WR-NNLS island."""
+    if WRNNLS_ISLAND_MIN_DR is not None:
+        return WRNNLS_ISLAND_MIN_DR
+    return wrnnls_min_dr(mslist, args)
+
+
+def auto_wrnnls_blocker(args):
+    """
+    Reason why --auto-wrnnls cannot be used for this run, or None.
+
+    Parameters
+    ----------
+    args : dict
+        Parsed facetselfcal options.
+
+    Returns
+    -------
+    str or None
+        Short reason, or None if WR-NNLS-CLEAN can be used.
+    """
+    if args['stack']:
+        return 'not available with --stack'
+    if args['imager'] != 'WSCLEAN':
+        return 'only available with WSClean'
+    if args['idg']:
+        return 'not available with IDG'
+    if args['DDE'] and args['DDE_predict'] != 'WSCLEAN':
+        return 'needs --DDE-predict=WSCLEAN with --DDE (DP3 predicts from the CLEAN source list)'
+    if args['groupms_h5facetspeedup']:
+        return 'not available with --groupms-h5facetspeedup'
+    return None
+
+
+def update_wrnnls(selfcalcycle, mslist, args, fitsmask=None):
+    """
+    Switch on WR-NNLS-CLEAN (--auto-wrnnls) when the dynamic range is high.
+
+    Once the dynamic range of the MFS image of ``selfcalcycle`` reaches the telescope threshold
+    (AUTO_WRNNLS_MIN_DR), the region for the positive model is selected from that image and
+    WR-NNLS-CLEAN is used from cycle ``selfcalcycle + 1`` on. The state is saved, so that a
+    restart (--start) continues in WR-NNLS-CLEAN mode.
+
+    Parameters
+    ----------
+    selfcalcycle : int
+        Selfcal cycle of the image to check.
+    mslist : list of str
+        Measurement Sets of the run.
+    args : dict
+        Parsed facetselfcal options; ``wrnnls_active`` is set in place.
+    fitsmask : str or None
+        Clean mask of the image; the automatic region is limited to it.
+
+    Returns
+    -------
+    bool
+        True if WR-NNLS-CLEAN switched on in this call.
+    """
+    from submods import wrnnls
+    if not args['auto_wrnnls'] or args.get('wrnnls_active', False):
+        return False
+    if auto_wrnnls_blocker(args) is not None:
+        return False
+    imagename = mfs_imagename(selfcalcycle, mslist, args)
+    if not os.path.isfile(imagename):
+        terminal_print('--auto-wrnnls: image ' + imagename + ' not found, not checked')
+        return False
+    dr = get_image_dynamicrange(imagename)
+    min_dr = wrnnls_min_dr(mslist, args)
+    if dr < min_dr:
+        get_logger().info('--auto-wrnnls: DR %.0f below %.0f, no WR-NNLS-CLEAN model yet' % (dr, min_dr))
+        return False
+    wrnnls.select_region(imagename, fitsmask=fitsmask if fitsmask != 'nofitsmask' else None,
+                         ds9region=args['wrnnls_region'],
+                         island_min_dr=wrnnls_island_min_dr(mslist, args))
+    wrnnls.save_state({'start_cycle': selfcalcycle + 1, 'trigger_image': imagename,
+                       'trigger_dr': float(dr), 'min_dr': float(min_dr), 'region': wrnnls.REGION_FILE})
+    args['wrnnls_active'] = True
+    msg = ('--auto-wrnnls: DR %.0f of %s is above %.0f, using WR-NNLS-CLEAN '
+           '(positive model + CLEAN) from selfcal cycle %d on' % (dr, imagename, min_dr, selfcalcycle + 1))
     terminal_print(msg)
     get_logger().info(msg)
     return True
 
 
 # --auto-ddpsfgrid: allowed relative PSF error near the brightest source is (K/DR)^(1/3): PSF errors are
-# corrected iteratively (CLEAN major cycles), so after ~3 corrections the error is eps^3
+# corrected iteratively (CLEAN major cycles, the next WR-NNLS fit), so after ~3 corrections the error is eps^3
 AUTO_DDPSFGRID_K = 5.
 AUTO_DDPSFGRID_NMAX = 7
 # start of the selfcal.log line with the suggested dd-psf-grid size (parsed by facetselfcal/report.py)
 DDPSFGRID_SUGGESTION_MARKER = 'dd-psf-grid suggestion:'
+# WR-NNLS-CLEAN in a --DDE run needs a direction-dependent PSF: with facet solutions WSClean makes its single
+# PSF without the solutions, while the data are weighted by them, and the fit uses the PSF directly on the
+# brightest source. Smallest (odd) -dd-psf-grid size then; checked in input_checks.check_wrnnls_ddpsfgrid.
+WRNNLS_DDE_MIN_DDPSFGRID = 3
+
+
+def wrnnls_needs_ddpsfgrid(args):
+    """True if WR-NNLS-CLEAN is used in a --DDE run, which needs -dd-psf-grid >= WRNNLS_DDE_MIN_DDPSFGRID."""
+    return bool(args['DDE'] and args.get('wrnnls_active', False))
+
+
+def ddpsfgrid_paralleldeconvolution(n, args, paralleldeconvolution_base):
+    """Parallel deconvolution size for -dd-psf-grid N: WSClean uses the DD PSFs only with sub-images of at most imsize / N."""
+    maxsize = int(args['imsize'] // n)
+    return min(paralleldeconvolution_base, maxsize) if paralleldeconvolution_base > 0 else maxsize
+
+
+def ensure_wrnnls_ddpsfgrid(args, paralleldeconvolution_base):
+    """
+    Use -dd-psf-grid WRNNLS_DDE_MIN_DDPSFGRID once WR-NNLS-CLEAN is used in a --DDE run without a grid.
+
+    A --ddpsfgrid set by hand is already checked (input_checks.check_wrnnls_ddpsfgrid) and kept.
+
+    Parameters
+    ----------
+    args : dict
+        Parsed facetselfcal options; ``ddpsfgrid`` and ``paralleldeconvolution`` are updated.
+    paralleldeconvolution_base : int
+        Parallel deconvolution size without the dd-psf-grid.
+
+    Returns
+    -------
+    int or None
+        The dd-psf-grid size (None for no grid).
+    """
+    if not wrnnls_needs_ddpsfgrid(args):
+        return args['ddpsfgrid']
+    if args['ddpsfgrid'] is not None and int(args['ddpsfgrid']) >= WRNNLS_DDE_MIN_DDPSFGRID:
+        return args['ddpsfgrid']
+    n = WRNNLS_DDE_MIN_DDPSFGRID
+    args['ddpsfgrid'] = n
+    args['paralleldeconvolution'] = ddpsfgrid_paralleldeconvolution(n, args, paralleldeconvolution_base)
+    msg = ('WR-NNLS-CLEAN with --DDE: using -dd-psf-grid %dx%d and parallel deconvolution %d (the fit needs '
+           'a PSF that includes the facet solutions; WSClean makes its single PSF without them)'
+           % (n, n, args['paralleldeconvolution']))
+    terminal_print(msg)
+    get_logger().info(msg)
+    return n
 
 
 def suggest_ddpsfgrid(selfcalcycle, mslist, args):
@@ -359,6 +523,13 @@ def update_ddpsfgrid(selfcalcycle, mslist, args, user_set, paralleldeconvolution
     n = suggestion['n']
     used = int(args['ddpsfgrid']) if args['ddpsfgrid'] is not None else 1
     capped = ', capped at %d' % AUTO_DDPSFGRID_NMAX if suggestion['n_uncapped'] > n else ''
+    # WR-NNLS-CLEAN with --DDE needs the grid once it is on; a --ddpsfgrid set by hand must already be at
+    # least that size (input_checks.check_wrnnls_ddpsfgrid), so do not suggest less before it switches on
+    wrnnls_dde_planned = (user_set and args['DDE'] and args['auto_wrnnls']
+                          and auto_wrnnls_blocker(args) is None)
+    if (wrnnls_needs_ddpsfgrid(args) or wrnnls_dde_planned) and n < WRNNLS_DDE_MIN_DDPSFGRID:
+        n = WRNNLS_DDE_MIN_DDPSFGRID
+        capped += ', at least %d for WR-NNLS-CLEAN with --DDE' % n
     get_logger().info(
         '%s cycle %d, used %d, suggested %d (DR %.0f, w_rms %.0f lambda, beam %.1f arcsec, '
         'allowed PSF error %.3f, cell %.2f deg, image %.2f deg%s)'
@@ -389,8 +560,7 @@ def update_ddpsfgrid(selfcalcycle, mslist, args, user_set, paralleldeconvolution
         args['paralleldeconvolution'] = paralleldeconvolution_base
     else:
         args['ddpsfgrid'] = n
-        maxsize = int(args['imsize'] // n)
-        args['paralleldeconvolution'] = min(paralleldeconvolution_base, maxsize) if paralleldeconvolution_base > 0 else maxsize
+        args['paralleldeconvolution'] = ddpsfgrid_paralleldeconvolution(n, args, paralleldeconvolution_base)
     msg = ('--auto-ddpsfgrid: DR %.0f, w_rms %.0f lambda, beam %.1f arcsec, allowed PSF error %.3f -> cell %.2f deg '
            'for an image of %.2f deg: dd-psf-grid %s, parallel deconvolution %s'
            % (suggestion['dr'], suggestion['w_rms'], suggestion['beam_arcsec'], suggestion['eps_tol'],
@@ -443,6 +613,94 @@ def update_channelsout(selfcalcycle, mslist, args):
         if len(factors) > 0:
             args['channelsout'] = set_channelsout(mslist, args, factor=max(factors))
     return args['channelsout']
+
+
+# output channels with data but a visibility weight below this fraction of the median over the channels
+# with data are reported by warn_low_weight_channels
+LOW_WEIGHT_CHANNEL_FRACTION = 0.01
+
+
+def _ms_channels_in_range(ms, flo, fhi):
+    """
+    First and last channel of ``ms`` whose centre frequency is in [flo, fhi] (Hz), or None.
+
+    Only for a Measurement Set with one spectral window.
+    """
+    with table(ms + '/SPECTRAL_WINDOW', ack=False, readonly=True) as t:
+        if t.nrows() != 1:
+            return None
+        freqs = t.getcol('CHAN_FREQ')[0]
+    inside = np.flatnonzero((freqs >= flo) & (freqs <= fhi))
+    if len(inside) == 0:
+        return None
+    return int(inside[0]), int(inside[-1])
+
+
+def warn_low_weight_channels(imagebase, mslist, min_fraction=LOW_WEIGHT_CHANNEL_FRACTION):
+    """
+    Warn about output channels of an image that contain almost no data.
+
+    A channel with only a few unflagged visibilities (for example one remaining Measurement Set
+    channel in an RFI band that is otherwise flagged) has a PSF made of a few fringes. Its image
+    is then dominated by a plane wave, which enters the MFS image as a faint ripple across the
+    whole field, and its CLEAN model can diverge because the components are found in the MFS
+    image. Such a channel should be flagged completely (or the number of output channels changed).
+    Channels without data are left out by WSClean and are not reported.
+
+    The visibility weight sum (WSCVWSUM) of the channel images is used, or the number of
+    visibilities (WSCNVIS) if the images do not have it.
+
+    Parameters
+    ----------
+    imagebase : str
+        WSClean -name of the image (the channel images are imagebase-NNNN-image.fits).
+    mslist : list of str
+        Measurement Sets of the image (for the channel numbers to flag).
+    min_fraction : float
+        Channels below this fraction of the median weight of the channels with data are reported.
+
+    Returns
+    -------
+    list of int
+        The reported output channels.
+    """
+    names = sorted(Path(os.path.dirname(imagebase) or '.').glob(os.path.basename(imagebase) + '-[0-9][0-9][0-9][0-9]-image.fits'))
+    if len(names) < 2:
+        return []
+    headers = [fits.getheader(str(name)) for name in names]
+    key = 'WSCVWSUM' if all('WSCVWSUM' in h for h in headers) else 'WSCNVIS'
+    if not all(key in h for h in headers):
+        return []
+    weights = np.array([float(h[key]) for h in headers])
+    with_data = weights > 0
+    if np.sum(with_data) < 2:
+        return []
+    median = np.median(weights[with_data])
+    low = [k for k in range(len(names)) if 0 < weights[k] < min_fraction * median]
+    for k in low:
+        h = headers[k]
+        freq, width = float(h['CRVAL3']), abs(float(h['CDELT3']))
+        flo, fhi = freq - 0.5 * width, freq + 0.5 * width
+        ranges = {}
+        for ms in mslist:
+            chans = _ms_channels_in_range(ms, flo, fhi)
+            if chans is not None:
+                ranges.setdefault(chans, []).append(os.path.basename(ms.rstrip('/')))
+        if len(ranges) == 1:
+            first, last = next(iter(ranges))
+            hint = '; to flag it: DP3 preflagger chan=[%d..%d] in each Measurement Set' % (first, last)
+        elif len(ranges) > 1:
+            hint = '; to flag it, DP3 preflagger chan= ' + ', '.join(
+                '[%d..%d] in %s' % (first, last, ' '.join(mss)) for (first, last), mss in ranges.items())
+        else:
+            hint = ''
+        get_logger().warning(
+            'Output channel %d of %s (%.3f-%.3f MHz) has almost no data: weight %.1e of the median channel '
+            '(%d visibilities). Its image is dominated by a few fringes, which add a faint ripple across '
+            'the whole MFS image; flag the remaining data of this channel completely or change '
+            '--channelsout%s' % (k, os.path.basename(imagebase), flo / 1e6, fhi / 1e6, weights[k] / median,
+                                 int(h.get('WSCNVIS', -1)), hint))
+    return low
 
 
 def set_fitspectralpol(channelsout):
@@ -658,6 +916,26 @@ def makemaskthresholdlist(maskthresholdlist, stop):
     return maskthresholdselfcalcycle
 
 
+def mask_threshold_lists(args):
+    """
+    The mask and auto-mask thresholds per self-calibration cycle, for args['stop'] cycles plus one
+    (in case of an extract step), with the auto-mask threshold never above the mask threshold.
+
+    Rebuilt whenever args['stop'] changes (--auto defaults, high-DR detection, a misc/stop request).
+
+    Returns
+    -------
+    tuple
+        (maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle)
+    """
+    maskthreshold_selfcalcycle = makemaskthresholdlist(args['maskthreshold'], args['stop'] + 1)
+    automaskthreshold_selfcalcycle = makemaskthresholdlist(args['automask_threshold'], args['stop'] + 1)
+    for selfcalcycle_id, mval in enumerate(maskthreshold_selfcalcycle):
+        if automaskthreshold_selfcalcycle[selfcalcycle_id] > mval:
+            automaskthreshold_selfcalcycle[selfcalcycle_id] = mval
+    return maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle
+
+
 def niter_from_imsize(imsize, paralleldeconvolution=-1):
     """
     Calculate the number of deconvolution iterations based on image size.
@@ -787,6 +1065,7 @@ def update_uvmin(fitsmask, longbaseline, LBA, args, telescope=None):
     return
 
 
+@_track_resource_step("Clean mask for the next image")
 def update_fitsmask(fitsmask, maskthreshold_selfcalcycle, selfcalcycle, args, mslist, telescope, longbaseline):
     """
     Updates or generates FITS mask files for self-calibration imaging cycles.
@@ -1000,7 +1279,7 @@ def set_fitsmask_restart(i, mslist, args):
 
 
 def autodetect_highDR(selfcalcycle, mslist, telescope, soltypecycles_list, solint_list, smoothnessconstraint_list,
-                      args):
+                      args, stop_fixed=False):
     """
     Automatically detect if high dynamic range (DR) settings are needed for MeerKAT data and update calibration cycles accordingly.
 
@@ -1022,6 +1301,9 @@ def autodetect_highDR(selfcalcycle, mslist, telescope, soltypecycles_list, solin
         Parsed facetselfcal options; ``DDE``, ``auto``, ``automask_threshold``,
         ``imagename``, ``maskthreshold``, ``start``, ``stop`` are used and
         ``stop`` is updated in place.
+    stop_fixed : bool, optional
+        True when the number of cycles was set during the run (a misc/stop request): ``stop`` is
+        then not raised for high-DR data.
 
     Returns
     -------
@@ -1061,18 +1343,13 @@ def autodetect_highDR(selfcalcycle, mslist, telescope, soltypecycles_list, solin
                     solint_list[2][ms_id] = '32sec' # for scalarcomplexgain2, very short time intervals to deal with scintillations
                     smoothnessconstraint_list[1][ms_id] = 2.0 # for scalarcomplexgain1, for fine-scale bandpass corrections
 
-                if args['start'] == 0 and args['stop'] <= 4:
+                # not when the number of cycles was set during the run (misc/stop): the user's value wins
+                if args['start'] == 0 and args['stop'] <= 4 and not stop_fixed:
                     terminal_print(f"High dynamic range: number of self-calibration cycles (--stop) increased from {args['stop']} to 6")
                     get_logger().info(f"High dynamic range: --stop increased from {args['stop']} to 6")
                     args['stop'] = 6 # do some extra selfcal cycles for high DR MeerKAT data
                 #this means we can do restarting runs as well in case which stop is decided by the user
     # update maskthreshold_selfcalcycle and automaskthreshold_selfcalcycle in case of extra cycles
-    maskthreshold_selfcalcycle = makemaskthresholdlist(args['maskthreshold'], args['stop'] + 1) # add extra in case of an extract step 
-    automaskthreshold_selfcalcycle = makemaskthresholdlist(args['automask_threshold'], args['stop'] + 1) # add one extra in case of an extract step
-    
-    # ensure automaskthreshold_selfcalcycle is always smaller than maskthreshold_selfcalcycle
-    for selfcalcycle_id, mval in enumerate(maskthreshold_selfcalcycle):
-        if automaskthreshold_selfcalcycle[selfcalcycle_id] > mval:
-            automaskthreshold_selfcalcycle[selfcalcycle_id] = maskthreshold_selfcalcycle[selfcalcycle_id]
+    maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
 
     return soltypecycles_list, solint_list, smoothnessconstraint_list, automaskthreshold_selfcalcycle, maskthreshold_selfcalcycle

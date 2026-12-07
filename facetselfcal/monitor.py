@@ -3,12 +3,14 @@
 import csv
 import html
 import logging
+import os
 import threading
 import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from .report_mirror import mirror_live_page
 from .report_support import atomic_write_text, read_phase_events, read_resource_samples
 from .resource_chart import (
     DEFAULT_RESOURCE_SAMPLE_COUNT,
@@ -43,6 +45,64 @@ def _process_memory(proc):
         # no PSS on this platform, or /proc/<pid>/smaps not readable
         return proc.memory_info().rss
 
+def _elapsed_text(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "{} s".format(seconds)
+    if seconds < 3600:
+        return "{} min".format(seconds // 60)
+    return "{} h {:02d} min".format(seconds // 3600, (seconds % 3600) // 60)
+
+
+# Pulsing "live" dot and a one-off highlight of the step text when the step changes. The live
+# pages reload every sample, so the previous step is kept in sessionStorage. No animation for
+# readers who ask for reduced motion.
+_LIVE_DOT_CSS = (
+    ".resource-live-dot { position: relative; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #0d9488; }",
+    ".resource-live-dot::after { content: ''; position: absolute; inset: -3px; border-radius: 50%; background: #99f6e4; z-index: -1; animation: live-pulse 1.6s ease-out infinite; }",
+    ".resource-live-dot.stopped { background: #94a3b8; }",
+    ".resource-live-dot.stopped::after { display: none; }",
+    "@keyframes live-pulse { 0% { transform: scale(.6); opacity: .9; } 70% { transform: scale(2.2); opacity: 0; } 100% { transform: scale(2.2); opacity: 0; } }",
+    ".live-step { border-radius: 3px; }",
+    ".live-step.changed { animation: live-step-flash 1.6s ease-out 1; }",
+    "@keyframes live-step-flash { 0%, 25% { background: #fde68a; } 100% { background: transparent; } }",
+    # pulsing marker at the latest CPU and RAM values of the live chart (resource_chart.py)
+    ".live-now-halo { transform-box: fill-box; transform-origin: center; animation: live-pulse 1.6s ease-out infinite; }",
+    "@media (prefers-reduced-motion: reduce) { .resource-live-dot::after, .live-step.changed, .live-now-halo { animation: none; } }",
+)
+# Heartbeat to the report page around the live page: the report shows its live styling only
+# while these pages are rewritten (a killed run stops the heartbeat).
+_LIVE_HEARTBEAT_SCRIPT = """<script>
+(function () {
+    if (window.parent === window) return;
+    try {
+        window.parent.postMessage({ type: "facetselfcal-live", live: __LIVE__, updated: __UPDATED__ }, "*");
+    } catch (error) {}
+})();
+</script>"""
+_LIVE_STEP_FLASH_SCRIPT = """<script>
+(function () {
+    var node = document.querySelector("[data-step-key]");
+    if (!node) return;
+    var key = node.getAttribute("data-step-key");
+    var storageKey = "facetselfcal-live-step:" + location.pathname;
+    var previous = null;
+    try { previous = window.sessionStorage.getItem(storageKey); } catch (error) { return; }
+    try { window.sessionStorage.setItem(storageKey, key); } catch (error) {}
+    if (previous !== null && previous !== key) node.classList.add("changed");
+})();
+</script>"""
+
+
+def _size_text(gib):
+    """Compact size: '19.0 GiB', '503 GiB', '2.7 TiB'."""
+    if gib is None:
+        return "n/a"
+    if gib >= 1024:
+        return "{:.1f} TiB".format(gib / 1024.0)
+    return "{:.0f} GiB".format(gib) if gib >= 100 else "{:.1f} GiB".format(gib)
+
+
 class ResourceMonitor:
     """Monitors CPU and RAM usage of the current process and all its subprocesses.
 
@@ -72,10 +132,13 @@ class ResourceMonitor:
         "sys_ram_used_gib",
         "sys_ram_total_gib",
     ]
-    PHASE_CSV_HEADER = ["timestamp", "epoch", "cycle", "phase", "event"]
+    PHASE_CSV_HEADER = ["timestamp", "epoch", "cycle", "phase", "event", "detail"]
 
-    def __init__(self, log_dir="logs", filename="resource_usage.csv", interval=15.0, start_cycle=0):
+    def __init__(self, log_dir="logs", filename="resource_usage.csv", interval=15.0, start_cycle=0,
+                 html_mirror=None):
         self.log_dir = Path(log_dir)
+        # --html-mirror directory: the live pages are also written there at every sample
+        self.html_mirror = None if html_mirror is None else Path(html_mirror)
         self.filename = filename
         self.interval = max(1.0, float(interval))
         self.start_cycle = int(start_cycle)
@@ -92,6 +155,11 @@ class ResourceMonitor:
         self._cycle_lock = threading.Lock()
         self._phase = None
         self._phase_cycle = None
+        self._phase_started = None
+        # named sub-steps (external commands, in-process work) for the live "current step" text
+        self._steps = []
+        # forked worker processes inherit the monitor; only the owning process records steps
+        self._owner_pid = os.getpid()
         self._phase_log_path = self.log_dir / "resource_phases.csv"
         self._phase_file = None
         self._phase_csv_writer = None
@@ -109,6 +177,7 @@ class ResourceMonitor:
         self._live_page_path = self.log_dir.parent / "html_overview" / "resource-live.html"
         self._live_chart_path = self.log_dir.parent / "html_overview" / "resource-chart-live.html"
         self._live_log_path = self.log_dir.parent / "html_overview" / "log-tail-live.html"
+        self._live_status_path = self.log_dir.parent / "html_overview" / "status-live.html"
         self._live_page_started = False
         self._live_message = None
         diagnostics = []
@@ -187,6 +256,7 @@ class ResourceMonitor:
         mode = "a" if (file_exists and (self.start_cycle > 0 or self._files_initialized)) else "w"
         if mode == "a":
             self._terminate_csv_for_append(self._phase_log_path)
+            self._upgrade_phase_header()
         self._phase_file = open(
             self._phase_log_path, mode=mode, newline="", encoding="utf-8"
         )
@@ -194,6 +264,19 @@ class ResourceMonitor:
         if mode == "w" or not file_exists:
             self._phase_csv_writer.writerow(self.PHASE_CSV_HEADER)
             self._phase_file.flush()
+
+    def _upgrade_phase_header(self):
+        """Give a phase log from an older version the current header before appending to it."""
+        try:
+            lines = self._phase_log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except OSError:
+            return
+        header = ",".join(self.PHASE_CSV_HEADER)
+        if not lines or lines[0].strip() == header:
+            return
+        if [name.strip() for name in lines[0].split(",")] != self.PHASE_CSV_HEADER[:-1]:
+            return
+        atomic_write_text(self._phase_log_path, header + "\n" + "".join(lines[1:]))
 
     def set_cycle(self, cycle):
         """Update the active self-calibration cycle tag.
@@ -207,14 +290,16 @@ class ResourceMonitor:
             self._cycle = cycle
             self._cycle_started = True
 
-    def _record_phase_event(self, epoch, cycle, phase, event):
+    def _record_phase_event(self, epoch, cycle, phase, event, detail=None):
         timestamp = datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+        detail = " ".join(str(detail or "").split())
         record = {
             "timestamp": timestamp,
             "epoch": epoch,
             "cycle": cycle,
             "phase": phase,
             "event": event,
+            "detail": detail,
         }
         self._phase_events.append(record)
         if self._phase_csv_writer is not None:
@@ -226,6 +311,7 @@ class ResourceMonitor:
                         "" if cycle is None else str(cycle),
                         phase,
                         event,
+                        detail,
                     ]
                 )
                 self._phase_file.flush()
@@ -249,7 +335,7 @@ class ResourceMonitor:
             )
         return normalized_phases
 
-    def begin_phase_intervals(self, phases, start_epoch=None):
+    def begin_phase_intervals(self, phases, start_epoch=None, detail=None):
         """Open overlapping phases that share a command's start time.
 
         The start events are written immediately, so the chart shows the
@@ -270,7 +356,7 @@ class ResourceMonitor:
                 return None
             cycle = self._cycle if self._cycle_started else None
             for phase in normalized_phases:
-                self._record_phase_event(start_epoch, cycle, phase, "start")
+                self._record_phase_event(start_epoch, cycle, phase, "start", detail)
         self._write_live_page(phase_only=True)
         return {"phases": normalized_phases, "cycle": cycle, "start_epoch": start_epoch}
 
@@ -308,7 +394,9 @@ class ResourceMonitor:
             previous_phase = self._phase
             if self._stopped and phase is not None:
                 return previous_phase
-            if phase == self._phase:
+            # phases set before the first cycle (setup) have no cycle, like the DP3 step bars
+            cycle = self._cycle if self._cycle_started else None
+            if phase == self._phase and (phase is None or cycle == self._phase_cycle):
                 return previous_phase
 
             if self._phase is not None:
@@ -319,14 +407,60 @@ class ResourceMonitor:
             self._phase = phase
             if phase is None:
                 self._phase_cycle = None
+                self._phase_started = None
             else:
-                self._phase_cycle = self._cycle
+                self._phase_cycle = cycle
+                self._phase_started = now
                 self._record_phase_event(
-                    now, self._phase_cycle, phase, "start"
+                    now, self._phase_cycle, phase, "start",
+                    self._steps[-1][0] if self._steps else None,
                 )
 
         self._write_live_page(phase_only=True)
         return previous_phase
+
+    def push_step(self, text):
+        """Start a named sub-step (shown live and in the hover label of the open phase bar).
+
+        Returns a token for :meth:`pop_step`.
+        """
+        text = " ".join(str(text or "").split())
+        if not text or os.getpid() != self._owner_pid:
+            return None
+        now = time.time()
+        with self._cycle_lock:
+            if self._stopped:
+                return None
+            token = (text, now)
+            self._steps.append(token)
+            if self._phase is not None:
+                self._record_phase_event(now, self._phase_cycle, self._phase, "step", text)
+        self._write_live_page(phase_only=True)
+        return token
+
+    def pop_step(self, token):
+        """End a sub-step started with :meth:`push_step`."""
+        if token is None:
+            return
+        with self._cycle_lock:
+            # steps of other threads can end in any order
+            for index in range(len(self._steps) - 1, -1, -1):
+                if self._steps[index] is token:
+                    del self._steps[index]
+                    break
+            else:
+                return
+        self._write_live_page(phase_only=True)
+
+    def current_activity(self):
+        """Return (phase label, step text, start epoch) of what the run is doing now."""
+        with self._cycle_lock:
+            phase_label = RESOURCE_PHASE_STYLES.get(self._phase, (None, None))[0]
+            if self._steps:
+                step, started = self._steps[-1]
+            else:
+                step, started = None, self._phase_started
+        return phase_label, step, started
 
     def _write_live_page(self, refresh=True, message=None, phase_only=False):
         # Serialize snapshot capture, rendering and both replacements, not just writes.
@@ -357,7 +491,12 @@ class ResourceMonitor:
             latest_sample = self._latest_sample
             resource_samples = list(self._resource_samples) if update_chart else []
             phase_events = list(self._phase_events) if update_chart else []
-            current_phase = self._phase
+        phase_label, step_text, step_started = self.current_activity()
+        cycle_started = self._cycle_started
+        activity_parts = [part for part in (phase_label, step_text) if part]
+        if activity_parts and step_started is not None:
+            activity_parts.append(_elapsed_text(time.time() - step_started))
+        step_key = "|".join((phase_label or "", step_text or "", str(step_started or "")))
 
         refresh_meta = ""
         if refresh:
@@ -372,38 +511,56 @@ class ResourceMonitor:
             )
         else:
             sample = latest_sample
-            cards = (
+            items = [
                 ("Process CPU", "{:.0f}%".format(sample["tree_cpu_pct"])),
-                ("Process RAM", "{:.2f} GiB".format(sample["tree_rss_gib"])),
+                ("Process RAM", _size_text(sample["tree_rss_gib"])),
                 ("System CPU", "{:.0f}%".format(sample["sys_cpu_pct"])
-                 if sample["sys_cpu_pct"] is not None else "Unavailable"),
+                 if sample["sys_cpu_pct"] is not None else "n/a"),
                 (
-                    "System RAM used / total",
-                    "{:.1f} / {:.1f} GiB".format(
-                        sample["sys_ram_used_gib"], sample["sys_ram_total_gib"]
+                    "System RAM",
+                    "{} / {}".format(
+                        _size_text(sample["sys_ram_used_gib"]), _size_text(sample["sys_ram_total_gib"])
                     ) if sample["sys_ram_used_gib"] is not None
-                    and sample["sys_ram_total_gib"] is not None else "Unavailable",
+                    and sample["sys_ram_total_gib"] is not None else "n/a",
                 ),
+            ]
+            if sample.get("disk_used_gib") is not None:
+                items.append(("Disk used / free", "{} / {}".format(
+                    _size_text(sample["disk_used_gib"]), _size_text(sample["disk_free_gib"]))))
+            meta = " \u00b7 ".join(
+                ["Cycle {}".format(sample["cycle"]) if cycle_started else "Setup"] + activity_parts
+                + ["updated {}".format(str(sample["timestamp"])[-8:])]
             )
-            live_content = '<div class="resource-live-grid">{}</div>'.format(
+            live_content = (
+                '<div class="resource-live-strip">{}'
+                '<span class="resource-live-meta-inline" title="{}">'
+                '<span class="resource-live-dot{}"></span>'
+                '<span class="live-step" data-step-key="{}">{}</span></span></div>'
+            ).format(
                 "".join(
-                    '<div class="resource-live-card"><span>{}</span><strong>{}</strong></div>'.format(
+                    '<span class="resource-live-item"><span>{}</span><strong>{}</strong></span>'.format(
                         html.escape(label), html.escape(value)
                     )
-                    for label, value in cards
-                )
+                    for label, value in items
+                ),
+                html.escape(self._live_message or meta),
+                "" if refresh else " stopped",
+                html.escape(step_key),
+                html.escape(meta),
             )
-            phase_label = RESOURCE_PHASE_STYLES.get(current_phase, (None, None))[0]
-            phase_text = " - {}".format(html.escape(phase_label)) if phase_label else ""
-            live_content += '<p class="resource-live-meta">Cycle {}{} - Updated {}</p>'.format(
-                html.escape(str(sample["cycle"])),
-                phase_text,
-                html.escape(sample["timestamp"]),
+
+        if not refresh:
+            status_text = "Monitoring stopped"
+        elif latest_sample is None:
+            status_text = "Starting"
+        else:
+            status_text = " \u00b7 ".join(
+                ["Cycle {}".format(latest_sample["cycle"]) if cycle_started else "Setup"] + activity_parts
             )
-            if self._live_message:
-                live_content += '<p class="resource-live-message">{}</p>'.format(
-                    html.escape(self._live_message)
-                )
+        status_content = (
+            '<p class="status-live"><span class="resource-live-dot{}"></span>'
+            '<span class="live-step" data-step-key="{}">{}</span></p>'
+        ).format("" if refresh else " stopped", html.escape(step_key), html.escape(status_text))
 
         chart_content = ""
         if not update_chart:
@@ -439,17 +596,17 @@ class ResourceMonitor:
             )
             chart_content = (
                 '<div class="resource-live-chart">{}'
-                '<div class="resource-live-chart-plot" data-resource-chart-live>'
+                '<div class="resource-live-chart-plot" data-resource-chart-live{}>'
                 '<div data-resource-chart-target>{}</div>'
                 '<script type="application/json" data-resource-chart-data>{}</script>'
                 '</div></div>'.format(
                     chart_legend,
+                    ' data-live-updated="{:.0f}"'.format(time.time()) if refresh else "",
                     generate_resource_svg(recent_samples, phase_intervals),
                     chart_data,
                 )
             )
-            phase_label = RESOURCE_PHASE_STYLES.get(current_phase, (None, None))[0]
-            phase_text = " - {}".format(html.escape(phase_label)) if phase_label else ""
+            phase_text = " - {}".format(html.escape(" \u00b7 ".join(activity_parts))) if activity_parts else ""
             chart_content += '<p class="resource-live-meta">Cycle {}{} - Updated {}</p>'.format(
                 html.escape(str(sample["cycle"])),
                 phase_text,
@@ -468,7 +625,8 @@ class ResourceMonitor:
             )
 
         def make_page(
-            title, content, fit_to_parent=False, include_chart_script=False
+            title, content, fit_to_parent=False, include_chart_script=False, body_class="",
+            step_flash=False,
         ):
             fit_script = ""
             if fit_to_parent:
@@ -530,20 +688,37 @@ class ResourceMonitor:
                 ".resource-live-chart-plot { width: 100%; overflow: hidden; }",
                 ".resource-live-chart-plot svg { display: block; max-width: 100%; }",
                 ".resource-live-meta, .resource-live-message { margin: 8px 0 0; color: #64748b; font-size: 11px; }",
+                "body.compact { padding: 4px 0; background: transparent; }",
+                "body.compact .resource-live-message { margin: 0; padding: 6px 10px; }",
+                ".resource-live-strip { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; font-variant-numeric: tabular-nums; }",
+                ".resource-live-item { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }",
+                ".resource-live-item span { color: #64748b; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }",
+                ".resource-live-item strong { color: #0f172a; font-size: 14px; font-weight: 650; }",
+                ".resource-live-meta-inline { display: inline-flex; flex: 1 1 0; justify-content: flex-end; align-items: center; gap: 6px; min-width: 160px; margin-left: auto; color: #64748b; font-size: 11.5px; white-space: nowrap; overflow: hidden; }",
+                ".resource-live-meta-inline .live-step { min-width: 0; overflow: hidden; text-overflow: ellipsis; }",
+                *_LIVE_DOT_CSS,
+                "body.compact:has(.status-live) { padding: 0; overflow: hidden; }",
+                ".status-live { display: flex; align-items: center; gap: 8px; height: 28px; margin: 0; padding: 0 6px; color: #0f172a; font-size: 13px; line-height: 28px; white-space: nowrap; overflow: hidden; }",
+                ".status-live .live-step { overflow: hidden; text-overflow: ellipsis; padding: 1px 3px; }",
                 ".resource-live-message { padding: 12px; border: 1px dashed #cbd5e1; border-radius: 4px; background: #fff; }",
                 "</style>",
                 "</head>",
-                "<body>",
+                '<body class="{}">'.format(body_class) if body_class else "<body>",
                 "<main>{}</main>".format(content),
                 chart_script,
                 fit_script,
+                _LIVE_STEP_FLASH_SCRIPT if step_flash else "",
+                _LIVE_HEARTBEAT_SCRIPT.replace("__LIVE__", "true" if refresh else "false").replace(
+                    "__UPDATED__", "{:.0f}".format(time.time())),
                 "</body>",
                 "</html>",
             )
             )
 
-        live_page = make_page("Live resource usage", live_content)
+        live_page = make_page("Live resource usage", live_content, body_class="compact", step_flash=True)
         live_written = self._write_live_snapshot(self._live_page_path, live_page)
+        status_page = make_page("Current step", status_content, body_class="compact", step_flash=True)
+        self._write_live_snapshot(self._live_status_path, status_page)
         chart_written = True
         if update_chart:
             chart_page = make_page(
@@ -601,11 +776,16 @@ class ResourceMonitor:
         try:
             atomic_write_text(page_path, page)
             self._live_page_started = True
-            return True
         except OSError as exc:
             logger.warning("Could not update live resource page %s: %s", page_path, exc)
             self._live_message = "Could not update live resource page: {}".format(exc)
             return False
+        if self.html_mirror is not None:
+            try:
+                mirror_live_page(self.html_mirror, Path(page_path).name, page)
+            except OSError as exc:  # the run directory copy is written; the mirror catches up later
+                logger.warning("Could not update the mirrored live page %s: %s", Path(page_path).name, exc)
+        return True
 
     def _get_tree_cpu_time_and_rss(self):
         """Calculate total cumulative CPU time and resident memory of the process tree.
@@ -694,6 +874,13 @@ class ResourceMonitor:
         except Exception as exc:
             logger.warning("System RAM metrics unavailable: %s", exc)
             system_errors.append("System RAM metrics unavailable: {}".format(exc))
+        disk_used_gib = disk_free_gib = None
+        try:
+            disk = psutil.disk_usage(str(self.log_dir.parent))
+            disk_used_gib = disk.used / (1024.0 ** 3)
+            disk_free_gib = disk.free / (1024.0 ** 3)
+        except Exception as exc:  # live page only: no warning per sample
+            system_errors.append("Disk usage unavailable: {}".format(exc))
         if system_errors:
             self._live_message = " ".join(system_errors)
 
@@ -726,6 +913,8 @@ class ResourceMonitor:
             "sys_cpu_pct": sys_cpu_pct,
             "sys_ram_used_gib": sys_ram_used_gib,
             "sys_ram_total_gib": sys_ram_total_gib,
+            "disk_used_gib": disk_used_gib,
+            "disk_free_gib": disk_free_gib,
         }
         with self._cycle_lock:
             self._latest_sample = latest_sample
@@ -788,6 +977,8 @@ class ResourceMonitor:
                     )
                     self._phase = None
                     self._phase_cycle = None
+                self._phase_started = None
+                self._steps = []
             self._close_files()
             self._state = "stopped"
             message = "Resource monitoring stopped."

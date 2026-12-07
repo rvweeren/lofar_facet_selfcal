@@ -12,6 +12,7 @@ from submods.applycal import applycal_dp3_steps
 from submods.meerkat_cal.solve import nthreads
 from submods.ms_fixes import fix_twopol_ms, is_two_pol_ms
 from submods.runtime_utils import run, terminal_print
+from submods.table_columns import removecols
 from submods.vla_cal.gaincurve import write_gaincurve_h5
 
 SUBMODPATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,13 +49,13 @@ def _fourpol_weights(ms):
                 desc['ndim'] = 1
                 desc.pop('dataManagerGroup', None)
                 desc.pop('dataManagerType', None)
-                t.removecols(col)
+                removecols(t, col)
                 t.addcols(makecoldesc(col, desc))
                 t.putcol(col, v[:, [0, 0, 1, 1]])
         stale = [c for c in ('MODEL_DATA', 'CORRECTED_DATA') if c in t.colnames()
                  and t.getcell(c, 0).shape[-1] != 4]
         if stale:
-            t.removecols(stale)
+            removecols(t, stale)
 
 
 def quack_slots(ms, quack):

@@ -14,6 +14,10 @@ import subprocess
 import casacore.tables as pt
 import numpy as np
 from astropy.time import Time
+try:  # run as a script from the submods directory, or imported as submods.MSChunker
+    from dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, set_dysco_databitrate
+except ImportError:
+    from submods.dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, set_dysco_databitrate
 
 logging.basicConfig(
     format="%(levelname)s:%(asctime)s %(name)s ---- %(message)s",
@@ -443,7 +447,7 @@ msin.starttime = {stime}
 msin.endtime = {etime}
 
 msout = {name_out}
-msout.storagemanager = dysco
+{dysco}
 
 steps=[]
 """
@@ -457,6 +461,7 @@ steps=[]
                         stime=convert_mjd(obs.starttime),
                         etime=convert_mjd(obs.endtime),
                         name_out=obs.name,
+                        dysco='\n'.join(dp3_dysco_args(None).split()),
                     )
                     # self.mschunks[obs.name]['parsets'][obs.name + "_{:f}".format(obs.starttime)] = pname
                     self.mschunks[fobs.name]["parsets"].append(pname)
@@ -473,7 +478,7 @@ msin.startchan = {sfreq}
 msin.nchan = {nchan}
 
 msout = {name_out}
-msout.storagemanager = dysco
+{dysco}
 
 steps=[]
 """
@@ -487,6 +492,7 @@ steps=[]
                         sfreq=obs.startchan,
                         nchan=(obs.endchan - obs.startchan),
                         name_out=obs.name,
+                        dysco='\n'.join(dp3_dysco_args(None).split()),
                     )
                     # self.mschunks[obs.name]['parsets'][obs.name + "_{:f}".format(obs.starttime)] = pname
                     self.mschunks[fobs.name]["parsets"].append(pname)
@@ -601,7 +607,16 @@ if __name__ == "__main__":
         help="Chunk in time or frequency.",
     )
 
+    parser.add_argument(
+        "--dysco-databitrate",
+        type=int,
+        choices=DYSCO_DATABITRATES,
+        default=10,
+        help="Dysco bitrate of the visibilities. Default: 10",
+    )
+
     options = parser.parse_args()
+    set_dysco_databitrate(options.dysco_databitrate)
     if (options.timefraction < 1) and (options.chan_per_chunk > 0):
         print("Splitting time and frequency simultaneously is not supported.")
     elif options.timefraction < 1:
