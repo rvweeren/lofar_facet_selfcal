@@ -9,7 +9,7 @@ import ast
 from numpy import (
     zeros, ones, round, unique, array_equal, append, isfinite, complex128,
     expand_dims, pi, array, all, exp, angle, sort, sum, take,
-    diff, transpose, abs, cos, sin, float32, arange)
+    diff, transpose, abs, cos, sin, float32, arange, broadcast_to, repeat, asarray)
 from scipy.interpolate import interp1d
 import tables
 from astropy.coordinates import SkyCoord
@@ -294,6 +294,7 @@ class MergeH5:
         self.polarizations, polarizations = [], []
         self.doublefulljones = False
         self.tecnum, self.errornum = 0, 0  # to average in case of multiple tables
+        self.fulljones_h5num = None  # index in h5_tables of the (first) fulljones table
         for n, h5_name in enumerate(self.h5_tables):
             with tables.open_file(h5_name) as h5:
                 if 'phase000' in h5.root.sol000._v_children.keys() \
@@ -310,6 +311,9 @@ class MergeH5:
                 elif 'amplitude000' in h5.root.sol000._v_children.keys() \
                         and 'pol' in make_utf8(h5.root.sol000.amplitude000.val.attrs["AXES"]).split(','):
                     polarizations = h5.root.sol000.amplitude000.pol[:]
+
+                if len(polarizations) == 4 and self.fulljones_h5num is None:
+                    self.fulljones_h5num = n
 
                 # take largest polarization list/array
                 if len(polarizations) > len(self.polarizations):
@@ -348,9 +352,15 @@ class MergeH5:
 
         # directions in an ordered dictionary
         self.directions = OrderedDict()
-        if len(self.directions) > 1 and self.doublefulljones:
-            sys.exit(
-                "ERROR: Merging not compatitable with multiple directions and double fuljones merge")  # TODO: update
+        if self.doublefulljones:
+            # the matrix product of two fulljones tables (matrix_multiplication) has no direction axis
+            for h5_name in self.h5_tables:
+                with tables.open_file(h5_name) as h5:
+                    for st in ('phase000', 'amplitude000'):
+                        if st in h5.root.sol000._v_children.keys() \
+                                and len(h5.root.sol000._f_get_child(st).dir[:]) > 1:
+                            sys.exit('ERROR: merging two fulljones tables is only supported for one direction; '
+                                     + h5_name + ' has several')
 
     @property
     def have_same_antennas(self):
@@ -810,14 +820,14 @@ class MergeH5:
 
                 if 'tec' in soltab and self.convert_tec:
                     for st_group in self.all_soltabs:
-                        if soltab in st_group and ('phase000' not in st_group and 'phase{n}'.format(n=soltab[-3:])):
+                        if soltab in st_group and 'phase000' not in st_group and soltab == st_group[0]:
                             self._make_template_values(soltab)
                             self.axes_final = [an for an in self.solaxnames if an in st.getAxesNames()]
                             if len(self.polarizations) > 1 and 'pol' not in st.getAxesNames():
                                 self.axes_final = ['pol'] + self.axes_final
                 elif 'delay' in soltab and self.convert_delay:
                     for st_group in self.all_soltabs:
-                        if soltab in st_group and ('phase000' not in st_group and 'phase{n}'.format(n=soltab[-3:])):
+                        if soltab in st_group and 'phase000' not in st_group and soltab == st_group[0]:
                             self._make_template_values(soltab)
                             self.axes_final = [an for an in self.solaxnames if an in st.getAxesNames()]
                             if len(self.polarizations) > 1 and 'pol' not in st.getAxesNames():
@@ -968,9 +978,6 @@ class MergeH5:
         :param soltab: solution table name
         """
 
-        # flag necessary to track merge order (important because of matrix commutations)
-        fulljones_done = False
-
         # loop over all tables
         for h5num, h5_name in enumerate(self.h5_tables):
 
@@ -1105,19 +1112,20 @@ class MergeH5:
 
                     # add values
                     if self.fulljones and not self.doublefulljones:
-
-                        if 'pol' in st.getAxesNames() and not fulljones_done:
-                            if st.getAxisLen('pol') == 4:
-                                self.phases[1, idx, ...] = self.phases[0, idx, ...] + values[
-                                    1, ...]  # Axx * Bxy
-                                self.phases[2, idx, ...] = self.phases[-1, idx, ...] + values[
-                                    2, ...]  # Ayy * Byx
-                                fulljones_done = True
-                                print(diagfull_math)
-
-                        elif fulljones_done:
-                            self.phases[1, idx, ...] += values[-1, ...]  # Axy * Byy
-                            self.phases[2, idx, ...] += values[0, ...]  # Ayx * Bxx
+                        # Phases add, so each table's contribution to the off-diagonal terms
+                        # follows from its place in h5_tables relative to the fulljones table B,
+                        # also for tec/delay tables, which are merged in a later merge_tables call
+                        # than phase000.
+                        if 'pol' in st.getAxesNames() and st.getAxisLen('pol') == 4:
+                            self.phases[1, idx, ...] += values[1, ...]  # Bxy
+                            self.phases[2, idx, ...] += values[2, ...]  # Byx
+                        elif self.fulljones_h5num is None or h5num <= self.fulljones_h5num:
+                            self.phases[1, idx, ...] += values[0, ...]  # Axx * Bxy
+                            self.phases[2, idx, ...] += values[-1, ...]  # Ayy * Byx
+                            print(diagfull_math)
+                        else:
+                            self.phases[1, idx, ...] += values[-1, ...]  # Bxy * Cyy
+                            self.phases[2, idx, ...] += values[0, ...]  # Byx * Cxx
                             print(fulldiag_math)
 
                         self.phases[0, idx, ...] += values[0, ...]  # Axx * Bxx
@@ -1172,16 +1180,16 @@ class MergeH5:
                     # add values
                     if self.fulljones and not self.doublefulljones:
 
-                        if 'pol' in st.getAxesNames() and not fulljones_done:
-                            if st.getAxisLen('pol') == 4:
-                                self.amplitudes[1, idx, ...] = self.amplitudes[0, idx, ...] * values[
-                                    1, ...]  # Axx * Bxy
-                                self.amplitudes[2, idx, ...] = self.amplitudes[-1, idx, ...] * values[
-                                    2, ...]  # Ayy * Byx
-                                fulljones_done = True
-                                print(diagfull_math)
+                        # the position relative to the fulljones table decides the off-diagonal
+                        # terms (per table, not per direction: every direction of a table passes here)
+                        if 'pol' in st.getAxesNames() and st.getAxisLen('pol') == 4:
+                            self.amplitudes[1, idx, ...] = self.amplitudes[0, idx, ...] * values[
+                                1, ...]  # Axx * Bxy
+                            self.amplitudes[2, idx, ...] = self.amplitudes[-1, idx, ...] * values[
+                                2, ...]  # Ayy * Byx
+                            print(diagfull_math)
 
-                        elif fulljones_done:
+                        elif self.fulljones_h5num is not None and h5num > self.fulljones_h5num:
                             self.amplitudes[1, idx, ...] *= values[-1, ...]  # Axy * Byy
                             self.amplitudes[2, idx, ...] *= values[0, ...]  # Ayx * Bxx
                             print(fulldiag_math)
@@ -2033,8 +2041,10 @@ def split_rotation(h5_in, freqs=None):
         if len(rotnames) != 1:
             sys.exit(f'ERROR: expected exactly one rotation table in {h5_in}, found {rotnames}')
         rotname = rotnames[0]
-        if not 'phase000' in H.root.sol000._v_children.keys() \
-                and not 'amplitude000' in H.root.sol000._v_children.keys():
+        # the other soltabs (phase, amplitude, tec, delay, ...) go into the copy without the
+        # rotation; the rotation copy keeps only the phase/amplitude built from the rotation
+        others = [st for st in H.root.sol000._v_groups.keys() if st != rotname]
+        if not others:
             phaseamp_h5 = None
             hasphase = False
             hasamp = False
@@ -2061,6 +2071,7 @@ def split_rotation(h5_in, freqs=None):
         axlist = make_utf8(rt.val.attrs["AXES"]).split(',')
         rot = rt.val[:]
         rot_freq = rt.freq[:]
+        rot_w = rt.weight[:] if 'weight' in rt._v_children.keys() else ones(rot.shape)
 
         # rotation measure --> rotation angle per frequency
         if 'rotationmeasure' in rotname:
@@ -2074,6 +2085,7 @@ def split_rotation(h5_in, freqs=None):
                           f'using its reference frequency only. Better provide --ms.')
                     freqs = rot_freq
                 rot = rot[..., None] * (299792458.0 / array(freqs)) ** 2
+                rot_w = broadcast_to(rot_w[..., None], rot.shape)
                 axlist.append('freq')
                 rot_freq = array(freqs)
 
@@ -2117,9 +2129,14 @@ def split_rotation(h5_in, freqs=None):
             H.create_array(f'/sol000/{st_name}', 'dir', rt.dir[:])
 
         H.remove_node("/sol000", rotname, recursive=True)
+        for st_name in list(H.root.sol000._v_groups.keys()):
+            if st_name not in ('phase000', 'amplitude000'):
+                H.remove_node("/sol000", st_name, recursive=True)
 
-        H.create_array('/sol000/phase000', 'weight', ones(newphase.shape))
-        H.create_array('/sol000/amplitude000', 'weight', ones(newamps.shape))
+        # the rotation's weights (flags) on all four correlations
+        neww = repeat(asarray(rot_w, dtype=float)[..., None], 4, axis=-1)
+        H.create_array('/sol000/phase000', 'weight', neww)
+        H.create_array('/sol000/amplitude000', 'weight', neww.copy())
         H.create_array('/sol000/phase000', 'val', newphase)
         H.create_array('/sol000/amplitude000', 'val', newamps)
         H.create_array('/sol000/phase000', 'pol', array([b'XX', b'XY', b'YX', b'YY']))

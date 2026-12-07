@@ -366,6 +366,29 @@ def remove_model_columns(mslist):
     return
 
 
+def remove_wrnnls_scratch_columns(mslist, keep_residual=False):
+    """
+    Remove the WR-NNLS scratch columns WRNNLS_DATA and RESIDUAL_DATA at the end of a run.
+
+    WR-NNLS rewrites both columns in every cycle that uses it (they are made with DP3 when
+    missing, also after a restart with --start), so they only take disk space after the run.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets.
+    keep_residual : bool
+        Keep RESIDUAL_DATA (requested with --createresidualdatacolumn).
+    """
+    names = ['WRNNLS_DATA'] + ([] if keep_residual else ['RESIDUAL_DATA'])
+    for ms in mslist:
+        with table(ms, ack=False) as t:
+            present = [c for c in names if c in t.colnames()]
+        for colname in present:
+            terminal_print('Removing the scratch column ' + colname + ' from ' + ms)
+            remove_column_ms(ms, colname)
+
+
 # fewest channels per MS for which --modelstoragemanager=auto uses Sisco compression
 SISCO_MIN_CHANNELS = 4
 

@@ -30,13 +30,17 @@ from scipy.ndimage import gaussian_filter1d as gfilter
 import casacore.tables as pt
 
 from lib_multiproc import multiprocManager
+try:  # run as a script from the submods directory, or imported as submods.BLsmooth
+    from dysco_settings import dysco_dminfo
+except ImportError:
+    from submods.dysco_settings import dysco_dminfo
 
 
 def addcol(ms, incol, outcol):
     """ Add a new column to a MS. """
     if outcol not in ms.colnames():
         logging.info('Adding column: ' + outcol)
-        coldmi = ms.getdminfo(incol)
+        coldmi = dysco_dminfo(ms.getdminfo(incol))  # Dysco: the data bitrate of the facetselfcal run
         coldmi['NAME'] = outcol
         ms.addcols(pt.makecoldesc(outcol, ms.getcoldesc(incol)), coldmi)
     if (outcol != incol):

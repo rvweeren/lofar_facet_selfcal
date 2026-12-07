@@ -9,18 +9,26 @@ import numpy as np
 from casacore.tables import makecoldesc, maketabdesc, table, taql  # type: ignore
 
 from submods.applycal import applycal_dp3_steps
+from submods.dysco_settings import dp3_dysco_args
 from submods.flagging import (MEERKAT_RFIMASK_MAXBL, aoflagger_column, meerkat_rfi_ranges,
                               meerkat_static_rfimask)
 from submods.ms_fixes import check_equidistant_times, fix_uvw
 from submods.runtime_utils import run, terminal_print
+from submods.table_columns import removecols
 
 # DP3 output storage of the meerkatcal calibrator MSs: Dysco for the data, the weights uncompressed.
 # Dysco stores one weight for all correlations, which replaces the different XX/YY weights of MeerKAT
 # data: that reweighting moved leakage solutions by up to 5e-3, the data compression alone by ~2e-6.
-DYSCO_ARGS = 'msout.storagemanager=dysco msout.storagemanager.weightbitrate=0 '
+def dysco_args():
+    """DP3 output options of the calibrator MSs (data bitrate of the run, weights uncompressed)."""
+    return dp3_dysco_args(0)
+
+
 # the target MSs: also the weights compressed, as facetselfcal writes its MSs (about half the size;
 # for imaging the shared weight only costs a little S/N), unless --meerkatcal-target-exactweights
-DYSCO_ARGS_TARGET = 'msout.storagemanager=dysco msout.storagemanager.weightbitrate=16 '
+def dysco_args_target():
+    """DP3 output options of the target MSs (data bitrate of the run, weights at 16 bits)."""
+    return dp3_dysco_args(16)
 
 SUBMODPATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -232,7 +240,7 @@ def average_frequency(ms, maxnchan):
     """
     Average an MS in place in frequency by the smallest integer factor that gives at most maxnchan
     channels (DP3 averager, flags and weights are handled by DP3), and store its data with Dysco
-    (DYSCO_ARGS; also without averaging, if the data are not compressed yet).
+    (dysco_args(); also without averaging, if the data are not compressed yet).
 
     Parameters
     ----------
@@ -259,7 +267,7 @@ def average_frequency(ms, maxnchan):
     nread = nchan_divisible(nchan, factor)
     cmd = (f'DP3 msin={ms} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM msout={tmp} '
            + (f'msin.nchan={nread} ' if nread != nchan else '')
-           + f'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False {DYSCO_ARGS}'
+           + f'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False {dysco_args()}'
            f'steps=[avg] avg.type=averager avg.freqstep={factor}')
     terminal_print('Command:', cmd)
     run(cmd, log=True)
@@ -307,7 +315,7 @@ def flag_guard(ms, max_new=FLAG_GUARD_MAX_NEW, label='flag pass'):
     """
     with table(ms, ack=False, readonly=False) as t:
         if FLAG_GUARD_COLUMN in t.colnames():  # left by an interrupted run
-            t.removecols(FLAG_GUARD_COLUMN)
+            removecols(t, FLAG_GUARD_COLUMN)
         t.addcols(makecoldesc(FLAG_GUARD_COLUMN, t.getcoldesc('FLAG')))
         flag_row = t.getcol('FLAG_ROW') if 'FLAG_ROW' in t.colnames() else None
     taql(f'update {ms} set {FLAG_GUARD_COLUMN} = FLAG')  # in casacore, not via a (GB-sized) numpy array
@@ -331,7 +339,7 @@ def flag_guard(ms, max_new=FLAG_GUARD_MAX_NEW, label='flag pass'):
     finally:
         with table(ms, ack=False, readonly=False) as t:
             if FLAG_GUARD_COLUMN in t.colnames():
-                t.removecols(FLAG_GUARD_COLUMN)
+                removecols(t, FLAG_GUARD_COLUMN)
 
 
 def flag_residual(ms, datacolumn='CORRECTED_DATA', modelcolumn='MODEL_DATA',
@@ -375,7 +383,7 @@ def flag_residual(ms, datacolumn='CORRECTED_DATA', modelcolumn='MODEL_DATA',
     finally:
         with table(ms, ack=False, readonly=False) as t:
             if 'RESIDUAL_DATA' in t.colnames():
-                t.removecols('RESIDUAL_DATA')  # only needed for the flagging
+                removecols(t, 'RESIDUAL_DATA')  # only needed for the flagging
     return res
 
 
@@ -405,7 +413,7 @@ def snapshot_flags(ms, stage, stages=SNAPSHOT_STAGES):
     with table(ms, ack=False, readonly=False) as t:
         stale = [c for c in later if c in t.colnames()]
         if stale:
-            t.removecols(stale)
+            removecols(t, stale)
         if col in t.colnames():
             terminal_print(f'{ms}: restoring the flags from the start of the {stage} stage ({col})')
             t.putcol('FLAG', t.getcol(col))

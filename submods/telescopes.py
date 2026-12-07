@@ -5,16 +5,30 @@ telescope of each MS (read from its OBSERVATION table), so that per-MS steps fol
 that MS and joint steps (imaging with WSClean) can decide on the set of telescopes in the run.
 """
 
+import os
 import re
+import subprocess
+import tempfile
 from collections import Counter
 
 import numpy as np
 from casacore.tables import table  # type: ignore
 
-# telescopes with a primary beam model in EveryBeam that WSClean can apply (-apply-primary-beam,
-# -apply-facet-beam). Historical VLA data (TELESCOPE_NAME 'VLA', CASA importvla) are not supported by
-# EveryBeam ("telescope type VLA is not implemented") and are corrected afterwards with VLA_pbcor.
+from submods.runtime_utils import get_logger, terminal_print
+
+# telescopes with a primary beam model in every EveryBeam version that facetselfcal supports, which
+# WSClean can apply (-apply-primary-beam, -apply-facet-beam)
 EVERYBEAM_TELESCOPES = frozenset({'LOFAR', 'MeerKAT', 'GMRT', 'EVLA', 'MWA'})
+
+# telescopes with a beam model only in recent EveryBeam versions; whether the installed EveryBeam has
+# it is tested on an MS of the telescope (everybeam_telescopes). Historical VLA data (TELESCOPE_NAME
+# 'VLA', CASA importvla) have a beam model (the AIPS PBCOR polynomials) in recent EveryBeam versions;
+# with an older EveryBeam ("telescope type VLA is not implemented") the images are corrected with
+# VLA_pbcor.
+EVERYBEAM_OPTIONAL_TELESCOPES = frozenset({'VLA'})
+
+# result of the EveryBeam test per telescope, for this process
+_everybeam_support = {}
 
 # telescopes for which facetselfcal can do a primary beam correction of the image itself
 # (manual pbcor), mapped to the name of the correction function in submods/primary_beam.py.
@@ -63,6 +77,79 @@ def telescopes_of(mslist):
         One telescope name per MS, in the order of ``mslist``.
     """
     return [telescope_of(ms) for ms in _as_list(mslist)]
+
+
+def _everybeam_loads(ms):
+    """
+    Whether WSClean (EveryBeam) can apply the primary beam of a Measurement Set.
+
+    WSClean makes a small Stokes I image with -apply-primary-beam from the first time steps of ``ms``
+    (without reordering, in a temporary directory that is removed afterwards). The EveryBeam Python
+    bindings cannot be used for this test: they only load aperture arrays (LOFAR, MWA, ...).
+
+    Parameters
+    ----------
+    ms : str
+        Path to the Measurement Set (only read).
+
+    Returns
+    -------
+    tuple of (bool, str)
+        Whether WSClean applied the beam, and the error message if it did not.
+    """
+    with tempfile.TemporaryDirectory(prefix='everybeam_check_', dir=os.getcwd()) as tmpdir:
+        cmd = ['wsclean', '-no-reorder', '-no-update-model-required', '-interval', '0', '2',
+               '-channel-range', '0', '1', '-size', '32', '32', '-scale', '20asec', '-pol', 'i',
+               '-niter', '0', '-apply-primary-beam', '-j', '4', '-temp-dir', tmpdir,
+               '-name', os.path.join(tmpdir, 'check'), os.path.abspath(str(ms))]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+    if proc.returncode == 0:
+        return True, ''
+    lines = [line.strip(' +>') for line in ((proc.stdout or '') + (proc.stderr or '')).splitlines()
+             if line.strip(' +')]
+    errors = [line for line in lines if 'exception' not in line.lower()]
+    return False, errors[-1] if errors else 'exit code ' + str(proc.returncode)
+
+
+def everybeam_telescopes(mslist):
+    """
+    Telescopes of a list of Measurement Sets that have a primary beam model in the installed EveryBeam.
+
+    The telescopes in EVERYBEAM_TELESCOPES are always included. A telescope in
+    EVERYBEAM_OPTIONAL_TELESCOPES (historical VLA) is included if WSClean applies the beam of the first
+    MS of that telescope in ``mslist`` (_everybeam_loads); the result is kept for the rest of the run.
+
+    Parameters
+    ----------
+    mslist : str or list of str
+        Measurement Set path(s).
+
+    Returns
+    -------
+    frozenset of str
+        Telescope names with an EveryBeam beam model, for comparison with unique_telescopes(mslist).
+    """
+    supported = set(EVERYBEAM_TELESCOPES)
+    for telescope, msgroup in group_by_telescope(mslist).items():
+        if telescope not in EVERYBEAM_OPTIONAL_TELESCOPES:
+            continue
+        if telescope not in _everybeam_support:
+            ok, error = _everybeam_loads(msgroup[0])
+            _everybeam_support[telescope] = ok
+            if ok:
+                terminal_print('EveryBeam has a primary beam model for ' + telescope
+                               + ': WSClean applies the beam')
+                get_logger().info('EveryBeam primary beam model available for ' + telescope)
+            else:
+                terminal_print('EveryBeam has no primary beam model for ' + telescope
+                               + ' (' + error + '): manual primary beam correction of the images')
+                get_logger().info('No EveryBeam primary beam model for ' + telescope + ': ' + error)
+        if _everybeam_support[telescope]:
+            supported.add(telescope)
+    return frozenset(supported)
 
 
 def unique_telescopes(mslist):

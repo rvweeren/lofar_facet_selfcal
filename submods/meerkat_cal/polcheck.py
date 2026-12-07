@@ -22,7 +22,7 @@ from casacore.tables import table  # noqa: E402
 
 from submods.applycal import applycal_dp3_steps  # noqa: E402
 from submods.calibrator_models import POLARISED_CALIBRATOR_MODELS  # noqa: E402
-from submods.meerkat_cal.prepare import DYSCO_ARGS, nchan_divisible  # noqa: E402
+from submods.meerkat_cal.prepare import dysco_args, nchan_divisible  # noqa: E402
 from submods.ms_fixes import fix_uvw  # noqa: E402
 from submods.runtime_utils import run, terminal_print  # noqa: E402
 
@@ -31,6 +31,14 @@ C = 299792458.
 EVPA_TOLERANCE = {'UHF': 5., 'L': 3.}  # degrees, median |measured - model|; S-band uses the L value
 VFRAC_TOLERANCE = 0.01
 PFRAC_TOLERANCE = 0.2  # relative
+# Handedness error: an X/Y swap flips the sign of feed-frame Stokes Q (an R/L swap that of Stokes U),
+# which mirrors the EVPA (EVPA = const - EVPA_model instead of EVPA_model + const). Warn when the mirrored model fits the measured
+# EVPAs MIRROR_FACTOR times better (rms) than the model, the model fit is worse than MIRROR_MIN_RMS
+# degrees, and there are at least MIRROR_MIN_CHUNKS chunks. Both fits have an offset and a lambda^2 term
+# (ionospheric RM). For a model EVPA that hardly changes over the band the two fits are alike: no warning.
+MIRROR_FACTOR = 3.
+MIRROR_MIN_RMS = 3.  # degrees
+MIRROR_MIN_CHUNKS = 4
 # Flux aperture: the restoring-beam ellipse with semi-axes APERTURE_FWHM times the beam FWHM (it holds
 # 1 - 2**(-4 APERTURE_FWHM**2) = 99.8% of the flux of a point source), each axis widened by SOURCE_EXTENT
 # arcsec for the arcsecond-scale structure of the calibrators, which the VLA resolves in its extended
@@ -57,7 +65,7 @@ def calibrated_scan(ms, h5chain, out, freqstep=4, nthreads=24, dysco=True):
     nthreads : int, optional
         DP3 threads. Default 24.
     dysco : bool, optional
-        Dysco compression of the output data (DYSCO_ARGS, exact weights). Default True.
+        Dysco compression of the output data (dysco_args(), exact weights). Default True.
     """
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -70,7 +78,7 @@ def calibrated_scan(ms, h5chain, out, freqstep=4, nthreads=24, dysco=True):
     cmd = (f'DP3 numthreads={nthreads} msin={ms} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM msout={out} '
            + (f'msin.nchan={nread} ' if nread != nchan else '')
            + 'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False '  # fix_uvw rewrites UVW
-           + (DYSCO_ARGS if dysco else '') + acargs + 'pa.type=PythonDPPP pa.python.module=parang pa.python.class=ParAng pa.mode=correct '
+           + (dysco_args() if dysco else '') + acargs + 'pa.type=PythonDPPP pa.python.module=parang pa.python.class=ParAng pa.mode=correct '
            f'pa.receptorangle=0 avg.type=averager avg.freqstep={freqstep} steps=[' + ','.join(steps) + ']')
     terminal_print('Calibrated polarisation calibrator scan:', cmd)
     run(cmd, log=True)
@@ -262,6 +270,10 @@ def measure(prefix, source, nchunks, rm=None):
         dev = np.radians([r['dev_evpa'] for r in rows])
         cdev, *_ = np.linalg.lstsq(A * np.sqrt(w)[:, None], dev * np.sqrt(w), rcond=None)
         result.update(rm=float(coef[0]), evpa0_deg=float(np.degrees(coef[1])), residual_rm=float(cdev[0]))
+        if len(rows) >= 3:  # the offset + lambda^2 fits need a third chunk for a residual
+            evpam = np.radians([r['evpa_model'] for r in rows])
+            result.update(evpa_fit_rms_deg=_fit_rms(lam2, evpa - evpam, w),
+                          evpa_mirror_fit_rms_deg=_fit_rms(lam2, evpa + evpam, w))
     if rows:
         if rm is not None:
             result.update(median_abs_dev_evpa_uncorr=float(np.median([abs(r['dev_evpa_uncorr']) for r in rows])))
@@ -272,6 +284,25 @@ def measure(prefix, source, nchunks, rm=None):
     return result
 
 
+def _fit_rms(lam2, angle, w):
+    """
+    Rms (degrees) of the residuals of a weighted offset + lambda^2 fit to an angle (radians, period 180 deg:
+    unwrapped along lambda^2 first).
+    """
+    angle = 0.5 * np.unwrap(2 * ((angle + np.pi / 2) % np.pi - np.pi / 2))
+    A = np.vstack([lam2, np.ones_like(lam2)]).T
+    coef, *_ = np.linalg.lstsq(A * np.sqrt(w)[:, None], angle * np.sqrt(w), rcond=None)
+    return float(np.degrees(np.sqrt(np.mean((angle - A @ coef) ** 2))))
+
+
+def mirrored_evpa(result):
+    """Whether the measured EVPA follows the mirrored model (X/Y feed swap mismatch, see MIRROR_FACTOR)."""
+    rms, mirror = result.get('evpa_fit_rms_deg'), result.get('evpa_mirror_fit_rms_deg')
+    if rms is None or mirror is None or len(result['chunks']) < MIRROR_MIN_CHUNKS:
+        return False
+    return rms > MIRROR_MIN_RMS and mirror * MIRROR_FACTOR < rms
+
+
 def verdict(result, band):
     """Warnings for a polcheck result (empty list: pass)."""
     warnings = []
@@ -280,6 +311,15 @@ def verdict(result, band):
     tol = EVPA_TOLERANCE.get(band, EVPA_TOLERANCE['L'])
     if result['median_abs_dev_evpa'] > tol:
         warnings.append(f"EVPA differs from the model by {result['median_abs_dev_evpa']:.1f} deg (median, tolerance {tol})")
+    if mirrored_evpa(result):
+        warnings.append(
+            f"the EVPA follows the mirrored model (constant - model EVPA, fit rms "
+            f"{result['evpa_mirror_fit_rms_deg']:.1f} deg) better than the model (constant + model EVPA, fit rms "
+            f"{result['evpa_fit_rms_deg']:.1f} deg; both with an RM term). This is the signature of a handedness "
+            "error: feeds swapped in the data but not in the calibration or vice versa (MeerKAT: an input MS "
+            "that is not raw archive data with FEED RECEPTOR_ANGLE -90 deg; circular feeds: R and L exchanged). "
+            "The polarisation angle is then wrong, and so is the target calibration if the calibrators and "
+            "targets were treated differently")
     if result['median_abs_vfrac'] > VFRAC_TOLERANCE:
         warnings.append(f"|V/I| = {100 * result['median_abs_vfrac']:.2f}% (median, tolerance {100 * VFRAC_TOLERANCE:.0f}%)")
     if result['median_rel_dev_pfrac'] > PFRAC_TOLERANCE:

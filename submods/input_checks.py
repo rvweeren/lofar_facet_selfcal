@@ -15,6 +15,7 @@ from casacore.tables import table  # type: ignore
 
 from submods.antenna_constraints import available_antennaconstraints, max_in_str
 from submods.facet_directions import parse_facetdirections, read_extract_region
+from submods.imaging_params import WRNNLS_DDE_MIN_DDPSFGRID, auto_wrnnls_blocker
 from submods.ms_info import check_phaseup_station, checklongbaseline
 from submods.runtime_utils import get_logger, terminal_print, which
 from submods.smearing import compute_distance_to_pointingcenter
@@ -238,6 +239,8 @@ def is_stokesdiagonal_modeltype_allowed(args, telescope):
                        'faradayrotation+scalarphase', 'leakage', 'leakageamplitude']
     if not args['docircular']:  # a phase-difference solve on linear data is applied as a full-Jones matrix
         notallowed_list += ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff']
+        if str(args.get('treemf_fr', 'none')) != 'none':  # a rotation on linear data
+            notallowed_list += ['treemf']
     for soltype in args['soltype_list']:
         if soltype in notallowed_list: return False
     return True
@@ -268,11 +271,13 @@ def is_stokesi_modeltype_allowed(args, telescope):
     notallowed_list = ['complexgain', 'amplitudeonly', 'phaseonly', 'fulljones', 'rotation', \
                        'rotation+diagonal', 'rotation+diagonalphase', 'rotation+diagonalamplitude', \
                        'rotation+scalar', 'rotation+scalaramplitude', 'rotation+scalarphase', \
-                       'phaseonly_phmin', 'rotation_phmin', 'phaseonly_slope', 'scalarphasediff', \
-                       'scalarphasediffFR', 'treemfphasediff', 'faradayrotation', 'faradayrotation+diagonal', \
+                       'phaseonly_phmin', 'rotation_phmin', 'scalarphasediff', 'scalarphasediffFR', \
+                       'treemfphasediff', 'faradayrotation', 'faradayrotation+diagonal', \
                        'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', \
                        'faradayrotation+scalar', 'faradayrotation+scalaramplitude', \
                        'faradayrotation+scalarphase', 'leakage', 'leakageamplitude']
+    if str(args.get('treemf_fr', 'none')) != 'none':  # a rotation, or different RR and LL phases
+        notallowed_list += ['treemf']
     for soltype in args['soltype_list']:
         if soltype in notallowed_list: return False
     return True
@@ -622,6 +627,112 @@ def check_faradayrotation_basis(args, mslist):
     return
 
 
+def check_dde_circular_beam(args, mslist):
+    """
+    --DDE on circular LOFAR data (input in circular basis, or --docircular) needs
+    --disable-primary-beam: the LOFAR facet beam in WSClean (-apply-facet-beam) needs linear
+    correlations.
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    mslist : list of str
+        Measurement Sets.
+    """
+    if not args['DDE'] or args['disable_primary_beam'] or args['dolinear']:
+        return
+    for ms in mslist:
+        if telescope_of(ms) != 'LOFAR':
+            continue
+        with table(ms + '::POLARIZATION', ack=False) as t:
+            corr_type = t.getcol('CORR_TYPE')
+        if args['docircular'] or np.array_equal(np.array([[5, 6, 7, 8]]), corr_type):
+            raise Exception(ms + ': --DDE on circular data needs --disable-primary-beam (the LOFAR facet beam in '
+                            'WSClean needs linear correlations; correct the beam on the image instead)')
+
+
+def check_treemf_fr(args, mslist):
+    """
+    Checks for the joint TEC + Faraday rotation fit of soltype treemf (--treemf-fr).
+
+    - --treemf-fr needs a treemf solve in --soltype-list. With --DDE the facet solutions are
+      full-Jones on linear data and RR/LL phases on circular data (which need
+      --disable-primary-beam on LOFAR data, check_dde_circular_beam).
+    - 'tied' replaces the phase-difference solve: a phase-difference solve in the same list removes
+      part of the rotation before the treemf solve and breaks the tie, so the combination is
+      refused.
+    - --treemf-fr-kappa: 'spinifex', 'auto', a number or an existing file; 'auto' needs
+      --treemf-fr-npass >= 2.
+    - --treemf-fr-applied: h5parms must exist and hold a rotationmeasure soltab. Without it a
+      warning for LOFAR data (which usually carry the RMextract correction of the pipeline) and
+      for preapplied h5parms with a rotationmeasure soltab.
+    - RR and LL are formed per visibility: linear data need all four correlations.
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    mslist : list of str
+        Measurement Sets.
+    """
+    from submods.treemf.command import fr_applied_value
+    fr = str(args.get('treemf_fr', 'none')).lower()
+    if fr == 'none':
+        return
+    if 'treemf' not in args['soltype_list']:
+        raise Exception('--treemf-fr ' + fr + ' needs a treemf solve in --soltype-list')
+    if fr == 'tied':
+        pdiff = [s for s in args['soltype_list'] if s in ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff']]
+        if pdiff:
+            raise Exception('--treemf-fr tied replaces the phase-difference solve: remove ' + ', '.join(pdiff)
+                            + ' from --soltype-list. A phase-difference solve before it removes part of the '
+                            'Faraday rotation that the tie describes. To use the solutions of an earlier '
+                            'phase-difference solve, preapply its h5parm and pass it in --treemf-fr-applied.')
+        kappa = str(args['treemf_fr_kappa']).strip()
+        if kappa.lower() not in ('spinifex', 'auto') and not os.path.isfile(kappa):
+            try:
+                float(kappa)
+            except ValueError:
+                raise Exception("--treemf-fr-kappa should be 'spinifex', 'auto', a number or a file, got " + kappa)
+        if kappa.lower() == 'auto' and args['treemf_fr_npass'] < 2:
+            raise Exception('--treemf-fr-kappa auto needs --treemf-fr-npass >= 2 (the factor is fitted between '
+                            'the tied passes)')
+        if args['treemf_fr_slowblock'] <= 0 or args['treemf_fr_npass'] < 1:
+            raise Exception('--treemf-fr-slowblock should be > 0 and --treemf-fr-npass >= 1')
+        applied = fr_applied_value(args.get('treemf_fr_applied'))
+        if isinstance(applied, list):
+            for h5 in applied:
+                if not os.path.isfile(h5):
+                    raise Exception('--treemf-fr-applied: ' + h5 + ' does not exist')
+                if not h5_has_rotationmeasure(h5):
+                    raise Exception('--treemf-fr-applied: ' + h5 + ' has no rotationmeasure soltab')
+        if applied is None:
+            if any(telescope_of(ms) == 'LOFAR' for ms in mslist):
+                get_logger().warning('--treemf-fr tied without --treemf-fr-applied: LOFAR data usually carry the '
+                               'RMextract Faraday-rotation correction of the pipeline, which breaks the tie unless '
+                               'it is added back. Pass its h5parm in --treemf-fr-applied, or --treemf-fr-applied '
+                               'none if the data are not corrected.')
+            pre = [h5 for key in ('preapplyH5_list', 'preapplybandpassH5_list') for h5 in (args[key] or [])
+                   if h5 is not None and os.path.isfile(h5) and h5_has_rotationmeasure(h5)]
+            if pre:
+                get_logger().warning('--treemf-fr tied: the preapplied ' + ', '.join(pre) + ' contain a rotationmeasure '
+                               'soltab, which removes part of the rotation that the tie describes; pass them in '
+                               '--treemf-fr-applied.')
+    if args['treemf_fr_rmmax'] <= 0:
+        raise Exception('--treemf-fr-rmmax should be > 0')
+    for ms in mslist:
+        with table(ms + '::POLARIZATION', ack=False) as t:
+            corr_type = np.asarray(t.getcol('CORR_TYPE')).ravel()
+        if set(corr_type.tolist()) & {9, 12} and len(corr_type) != 4:
+            raise Exception(ms + ': --treemf-fr forms RR and LL from the linear correlations and needs all four '
+                            '(CORR_TYPE ' + str(corr_type) + ')')
+        if not ({5, 8} <= set(corr_type.tolist()) or {9, 12} <= set(corr_type.tolist())):
+            raise Exception(ms + ': --treemf-fr needs RR and LL or the four linear correlations (CORR_TYPE '
+                            + str(corr_type) + ')')
+    return
+
+
 def check_mixed_telescope_options(args, telescopes):
     """
     Refuse options that only work for data from one telescope, when the MSs come from several.
@@ -693,6 +804,35 @@ def check_blcal_options(args, telescopes):
         fail("--blcal-solint must be a number of time slots or a time like '30min', '120s' or '2h'")
 
 
+def check_wrnnls_ddpsfgrid(args):
+    """
+    Check --ddpsfgrid for WR-NNLS-CLEAN in a --DDE run.
+
+    With facet solutions WSClean makes its single PSF without the solutions, while the data are
+    weighted by them. The WR-NNLS fit uses the PSF directly on the brightest source, so it needs
+    the direction-dependent PSF of the grid cell of that source: --ddpsfgrid must be an odd number
+    of at least WRNNLS_DDE_MIN_DDPSFGRID (odd, so that the image centre is the centre of a cell).
+    When --ddpsfgrid is not set it is set once WR-NNLS-CLEAN is used (ensure_wrnnls_ddpsfgrid).
+
+    Parameters
+    ----------
+    args : dict
+        Parsed facetselfcal options.
+    """
+    if not (args['DDE'] and args['auto_wrnnls']) or args['ddpsfgrid'] is None:
+        return
+    if auto_wrnnls_blocker(args) is not None:  # WR-NNLS-CLEAN is not used in this run
+        return
+    n = int(args['ddpsfgrid'])
+    if n < WRNNLS_DDE_MIN_DDPSFGRID or n % 2 == 0:
+        msg = ('--ddpsfgrid must be an odd number of at least %d with --DDE and --auto-wrnnls (got %d): the '
+               'WR-NNLS fit needs a PSF that includes the facet solutions, and WSClean makes its single PSF '
+               'without them; an odd grid puts a cell centre on the image centre. Leave --ddpsfgrid unset '
+               'to get %d.' % (WRNNLS_DDE_MIN_DDPSFGRID, n, WRNNLS_DDE_MIN_DDPSFGRID))
+        terminal_print(msg)
+        raise Exception(msg)
+
+
 def inputchecker(args, mslist):
     """
     Check input validity.
@@ -709,6 +849,7 @@ def inputchecker(args, mslist):
     telescopes = set([args['telescope']] if isinstance(args['telescope'], str) else args['telescope'])
     check_mixed_telescope_options(args, telescopes)
     check_blcal_options(args, telescopes)
+    check_wrnnls_ddpsfgrid(args)
 
     if args['remove_outside_center_box'] is not None:
          # carry out checks to see if args['remove_outside_center_box'] is correctly set by user
@@ -725,9 +866,20 @@ def inputchecker(args, mslist):
                 # one box, circle, ellipse or polygon in sky coordinates; fail here rather than after imaging
                 read_extract_region(args['remove_outside_center_box'])
 
+    if args['channel_image_quantize_level'] < 0:
+        terminal_print('--channel-image-quantize-level must be >= 0 (0 means lossless)')
+        raise Exception('--channel-image-quantize-level must be >= 0 (0 means lossless)')
+
     if args['remove_outside_center_predict_maxms'] is not None and args['remove_outside_center_predict_maxms'] < 1:
         terminal_print('--remove-outside-center-predict-maxms must be at least 1')
         raise Exception('--remove-outside-center-predict-maxms must be at least 1')
+
+    if args['remove_outside_center_reuse_image']:
+        if not args['remove_outside_center'] or args['start'] < 1 or args['stop'] != args['start'] or args['stack']:
+            msg = ('--remove-outside-center-reuse-image needs --remove-outside-center and --start=N --stop=N with '
+                   'N > 0 (and no --stack)')
+            terminal_print(msg)
+            raise Exception(msg)
 
     # if args['smoothnessrefdistance_list'] contains a number higher than 0.0
     if any(x > 0.0 for x in args['smoothnessrefdistance_list']):
@@ -741,6 +893,10 @@ def inputchecker(args, mslist):
         if args['ncpu_max_WSClean'] < 1:
             terminal_print('--ncpu-max-WSClean must be >= 1')
             raise Exception('--ncpu-max-WSClean must be >= 1')
+
+    if args.get('max_memory_GB') is not None and args['max_memory_GB'] <= 0:
+        terminal_print('--max-memory-GB must be > 0')
+        raise Exception('--max-memory-GB must be > 0')
 
     # check that the number of CPUs is >= 1 for DP3
     if args['ncpu_max_DP3solve'] is not None:
@@ -941,6 +1097,10 @@ def inputchecker(args, mslist):
         terminal_print('--DDE and --preapplyH5-list cannot be used together')
         raise Exception('--DDE and --preapplyH5_list cannot be used together')
 
+    if args['DDE'] and args['startfromcorrecteddata']:
+        terminal_print('--DDE and --startfromcorrecteddata cannot be used together')
+        raise Exception('--DDE and --startfromcorrecteddata cannot be used together')
+
     if args['DDE']:
         for ms in mslist:
             with table(ms, readonly=True, ack=False) as t:
@@ -1015,6 +1175,9 @@ def inputchecker(args, mslist):
         if args['uvminim'] <= 0.0:
             terminal_print('--uvminim needs to be positive and non-zero')
             raise Exception('--uvminim needs to be positive')
+    if args['wrnnls_min_dr'] is not None and args['wrnnls_min_dr'] <= 0.0:
+        terminal_print('--wrnnls-min-dr needs to be positive')
+        raise Exception('--wrnnls-min-dr needs to be positive')
     if args['tapergaussian'] is not None:
         if args['tapergaussian'] <= 0.0:
             terminal_print('--tapergaussian needs to be positive')
@@ -1145,6 +1308,10 @@ def inputchecker(args, mslist):
                 raise Exception(msg)
 
     for soltype in args['soltype_list']:
+        if soltype in ['phaseonly_slope', 'scalarphase_slope']:
+            msg = "soltype '%s' is not available; use 'treemf' (tec+phase+delay with the Python treeMF solver)" % soltype
+            terminal_print(msg)
+            raise Exception(msg)
         if soltype not in ['complexgain', 'scalarcomplexgain', 'scalaramplitude',
                            'amplitudeonly', 'phaseonly', 'fulljones', 'rotation',
                            'rotation+diagonal', 'rotation+diagonalphase',
@@ -1153,8 +1320,8 @@ def inputchecker(args, mslist):
                            'tecandphase', 'scalarphase',
                            'scalarphasediff', 'scalarphasediffFR', 'phaseonly_phmin',
                            'rotation_phmin', 'tec_phmin',
-                           'tecandphase_phmin', 'scalarphase_phmin', 'scalarphase_slope',
-                           'phaseonly_slope', 'faradayrotation', 'faradayrotation+diagonal',
+                           'tecandphase_phmin', 'scalarphase_phmin',
+                           'faradayrotation', 'faradayrotation+diagonal',
                            'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude',
                            'faradayrotation+scalar', 'faradayrotation+scalaramplitude',
                            'faradayrotation+scalarphase', 'leakage', 'leakageamplitude',
@@ -1260,6 +1427,7 @@ def inputchecker(args, mslist):
             raise Exception('--facetdirections needs to be a string or a list of strings')            
 
     if args['DDE']:
+        check_dde_circular_beam(args, mslist)
         if 'fulljones' in args['soltype_list']:
             terminal_print('Invalid soltype input in combination with --DDE')
             raise Exception('Invalid soltype input in combination with --DDE')
@@ -1459,6 +1627,30 @@ def inputchecker(args, mslist):
                 pass
             if wronginput:
                 raise Exception('smoothnessconstraint should be 0.0 for a tec/delay/faradayrotation-like solve')
+
+    if 'treemf' in args['soltype_list']:
+        tec3 = str(args.get('treemf_tec3', '0')).strip().lower()
+        if tec3 != 'auto':
+            try:
+                tec3ok = float(tec3) >= 0.0
+            except ValueError:
+                tec3ok = False
+            if not tec3ok:
+                raise Exception("--treemf-tec3 should be 'auto' or a number >= 0 (MHz^2), got " + str(args['treemf_tec3']))
+        if args.get('treemf_tec3_fof2file') is not None:
+            if tec3 != 'auto':
+                raise Exception('--treemf-tec3-fof2file needs --treemf-tec3 auto')
+            if not os.path.isfile(args['treemf_tec3_fof2file']):
+                raise Exception('--treemf-tec3-fof2file ' + args['treemf_tec3_fof2file'] + ' does not exist')
+        if tec3 == 'auto' and (args['treemf_tec3_max'] <= 0 or args['treemf_tec3_block'] <= 0
+                               or args['treemf_tec3_maxstep'] < 0):
+            raise Exception('--treemf-tec3-max and --treemf-tec3-block should be > 0, --treemf-tec3-maxstep >= 0')
+        if args['DDE']:
+            # the direction-dependent treeMF solve reads the facet model data columns
+            if args['DDE_predict'] != 'WSCLEAN':
+                raise Exception('soltype treemf with --DDE needs --DDE-predict=WSCLEAN (model data columns)')
+            if str(args.get('treemf_delaycentre', 'zero')) != 'zero' or args.get('treemf_delayadapt', 0) > 0:
+                raise Exception('--treemf-delaycentre and --treemf-delayadapt are not supported with --DDE')
 
     for smoothnessconstraint in args['smoothnessconstraint_list']:
         if smoothnessconstraint < 0.0:

@@ -22,11 +22,13 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 
 import numpy as np
 from casacore.tables import table  # type: ignore
 
+from facetselfcal.report_mirror import clear_mirror_subdirectory
 from submods.applycal import applycal, applycal_dp3_steps
 from submods.calibrator_models import setjy_dp3
 from submods.flagging import aoflagger_column
@@ -374,7 +376,7 @@ def stage_fluxcal(info, args):
                          for ms in _scans(info, info['roles']['fluxcal'], spw['spw'])})
 
 
-def _phasecal_model_selfcal(info, name, msin_per_spw, workdir):
+def _phasecal_model_selfcal(info, name, msin_per_spw, workdir, html_mirror=None):
     """
     Model of a phase calibrator from a short facetselfcal DI run on its bandpass-calibrated scans (one
     MS per spectral window, the scans concatenated in time). Returns the image name of the last cycle.
@@ -397,6 +399,8 @@ def _phasecal_model_selfcal(info, name, msin_per_spw, workdir):
            "--soltype-list=\"['scalarphase','scalarcomplexgain']\" --solint-list=\"['1min','10min']\" "
            "--soltypecycles-list=\"[0,1]\" --smoothnessconstraint-list=\"[0.,0.]\" "
            f'--refant={open("misc/refant.txt").read().strip()} --noarchive --skip-Ateam-plotting --dysco=False '
+           # --html-mirror: the nested report goes to the same place in the mirror (main report links work)
+           + (f'--html-mirror={shlex.quote(os.path.join(html_mirror, workdir))} ' if html_mirror else '')
            + ' '.join(concat))
     terminal_print('facetselfcal run on the phase calibrator:', cmd)
     run(cmd, log=True)
@@ -497,6 +501,8 @@ def stage_phasecal(info, args):
             if os.path.isdir(workdir):
                 shutil.rmtree(workdir)
             os.makedirs(workdir)
+            # a new run directory has a new run ID: remove the mirror of the earlier phase calibrator run
+            clear_mirror_subdirectory(args.get('html_mirror'), workdir)
             msB = {}
             for spw in info['spws']:
                 s = spw['spw']
@@ -518,7 +524,8 @@ def stage_phasecal(info, args):
                             out = ms.replace('.B.ms', '.BG.ms')
                             _selfapply(ms, [phaseinth5], 'DATA', 'DATA', msout=out)
                             msG[s].append(out)
-                    model, channelsout = _phasecal_model_selfcal(info, name, msG, workdir)
+                    model, channelsout = _phasecal_model_selfcal(info, name, msG, workdir,
+                                                                 html_mirror=args.get('html_mirror'))
                     state['model'], state['channelsout'] = model, channelsout
                 except Exception as exc:  # noqa: BLE001
                     _warn(f'the facetselfcal run on the phase calibrator {name} failed ({exc}), '

@@ -6,6 +6,7 @@ import shutil
 import numpy as np
 from casacore.tables import table  # type: ignore
 
+from submods.dysco_settings import dp3_dysco_args
 from submods.ms_fixes import get_telescope_from_ms, remove_syspower
 from submods.runtime_utils import run, terminal_print
 
@@ -225,7 +226,7 @@ def split_ms_spws(ms, dysco=True):
         cmddp3 = f"DP3 msin={ms} msout={output_ms} steps=[] msin.band={spw} "
         cmddp3 += "msout.uvwcompression=False msout.antennacompression=False "
         if dysco:
-            cmddp3 += f"msout.storagemanager=dysco msout.storagemanager.weightbitrate=16 "
+            cmddp3 += dp3_dysco_args(16)
         terminal_print('DP3 command:', cmddp3)
         run(cmddp3)
 

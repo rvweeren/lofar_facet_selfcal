@@ -4,16 +4,88 @@ import ast
 import argparse
 import numpy as np
 import re
+import sys
 
 
-def option_parser():
+def option_parser(argv=None):
     """
     Create the command-line parser and parse the supplied arguments.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        The options to parse (default: the command line).
 
     Returns
     -------
     argparse.Namespace
         Parsed command-line arguments.
+    """
+    parser = build_parser()
+    message = flag_value_error(parser, sys.argv[1:] if argv is None else argv)
+    if message:
+        parser.error(message)
+    return parser.parse_args(argv)
+
+
+_FLAG_ACTIONS = (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)
+_FLAG_LIKE_VALUES = ('true', 'false', 'yes', 'no', 'on', 'off', '0', '1', 'none')
+
+
+def _flag_option(parser, token):
+    """The flag action (store_true/store_false/--x/--no-x) that a command-line token names, or None.
+    Unique abbreviations count, as argparse accepts them."""
+    if not token.startswith('-') or token == '-':
+        return None
+    name = token.split('=', 1)[0]
+    actions = parser._option_string_actions
+    action = actions.get(name)
+    if action is None and parser.allow_abbrev and name.startswith('--'):
+        matches = {actions[option] for option in actions if option.startswith(name)}
+        action = matches.pop() if len(matches) == 1 else None
+    return action if isinstance(action, _FLAG_ACTIONS) else None
+
+
+def flag_value_error(parser, argv):
+    """
+    Why a flag option (an option without a value, such as --docircular) is given a value on the
+    command line, or None. A flag is switched on by giving it alone: '--docircular=False' and
+    '--docircular False' are refused (the second would otherwise read False as a measurement set).
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        The facetselfcal parser.
+    argv : list of str
+        The command-line options.
+    """
+    for index, token in enumerate(argv):
+        if token == '--':
+            break
+        action = _flag_option(parser, token)
+        if action is None:
+            continue
+        name = token.split('=', 1)[0]
+        if isinstance(action, argparse.BooleanOptionalAction):
+            usage = 'give {} or {} alone'.format(*action.option_strings[:2])
+        else:
+            usage = 'give {} alone to set it'.format(name)
+        if '=' in token:
+            return '{} takes no value ({}): {}'.format(name, token, usage)
+        following = argv[index + 1] if index + 1 < len(argv) else None
+        if following is not None and following.strip().lower() in _FLAG_LIKE_VALUES:
+            return '{} takes no value ({} {}): {}'.format(name, token, following, usage)
+    return None
+
+
+def build_parser():
+    """
+    Create the facetselfcal command-line parser.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The parser with all facetselfcal options.
     """
     parser = argparse.ArgumentParser(description='Self-Calibrate a facet from a LOFAR observation')
 
@@ -31,7 +103,15 @@ def option_parser():
                                help='Image size, required if boxfile is not used. The default is None. If a text file is provided it should contain a single integer which is the image size to use.',
                                type=str_or_int)
     imagingparser.add_argument('-n', '--niter',
-                               help='Number of iterations. This is computed automatically if None.',
+                               help='Number of iterations. This is computed automatically if None. With --auto-niter it is the starting value.',
+                               default=None,
+                               type=int)
+    imagingparser.add_argument('--auto-niter',
+                               help="Raise the WSClean niter automatically after each imaging cycle. The WSClean output of each selfcal image is read to find out why CLEAN stopped. When niter stopped it more than 1.15 times above the final threshold (-auto-threshold times the noise), the number of iterations needed is extrapolated from the earlier major cycles, and the next image uses that value plus 25%%, at least 1.5 and at most 8 times the niter used. niter is never lowered, not raised when the noise rose by more than 5%% since the previous cycle, and not raised beyond --auto-niter-max. On a restart (--start) the raised niter is kept if --niter and the CLEAN settings (image size, pixel scale, weighting, uv range, tapers, multiscale, parallel deconvolution, channels, auto-mask) are the same as in the earlier run, otherwise niter starts again from its starting value. Without a threshold (--automask-threshold 0.5 or lower) niter is not changed. The check itself is always done and shown in the log and the HTML report. On by default with --auto, unless --no-auto-niter is given; otherwise off. See submods/documentation/auto_niter.md.",
+                               default=None,
+                               action=argparse.BooleanOptionalAction)
+    imagingparser.add_argument('--auto-niter-max',
+                               help='Upper limit for niter with --auto-niter. The default is None, which means 10 times the starting niter.',
                                default=None,
                                type=int)
     imagingparser.add_argument('--maskthreshold',
@@ -72,7 +152,7 @@ def option_parser():
                                help='A DS9 region file (with WCS coordinates) that will exclude this region end up in the clean mask (i.e., to ensure that artefacts are not cleaned). Only works if the cleaning is employing a fitsmask, by default this is the case as we use breizorro to make masks automatically.',
                                type=str)                           
     imagingparser.add_argument('--robust',
-                               help='Briggs robust parameter for imaging. The default is -0.5. Also allowed are the strings uniform or natural which will override Briggs weighting.',
+                               help='Briggs robust parameter for imaging. The default is -0.5 for LOFAR, ASKAP, MWA, and MeerKAT UHF and L-band, and 0.0 for MeerKAT S-band, the GMRT, and the VLA. For a run that combines telescopes or bands (for example MeerKAT UHF, L, and S-band) the default is -0.5. Also allowed are the strings uniform or natural which will override Briggs weighting.',
                                default=None,
                                type=str_or_float)
     imagingparser.add_argument('--multiscale-start',
@@ -93,7 +173,8 @@ def option_parser():
                                HBA and LBA, respectively. For MeerKAT the defaults are 1.8, 1.0, and 0.5 for UHF, L, \
                                and S-band, respectively. For ASKAP the defaults are 1.5 and 1.0 for the lower and upper \
                                parts of the band, respectively. For the GMRT the defaults are 3, 1.25, 0.75, 0.35, for \
-                               band2, 3, 4, and 5, respectively.',
+                               band2, 3, 4, and 5, respectively. When the MSs cover several bands or telescopes, \
+                               the smallest default of the MSs is used.',
                                type=float)
     imagingparser.add_argument('--channelsout',
                                help='Number of channels out during imaging (see WSClean documentation). \
@@ -139,11 +220,11 @@ def option_parser():
                                default='auto',
                                type=str_or_int)
     imagingparser.add_argument('--auto-ddpsfgrid',
-                               help="Choose the WSClean -dd-psf-grid size automatically after each imaging cycle (off by default; --ddpsfgrid set by hand wins). A source at a distance dtheta from the centre of its PSF cell sees the uv coordinates shifted by w*dtheta (non-coplanar baselines), so its PSF differs by about 2 pi w_rms dtheta beam within the main lobe. The allowed error near the brightest source is (5/DR)^(1/3), because PSF errors are corrected iteratively (CLEAN major cycles). The grid size is the smallest odd number (at most 7) of cells of that size over the image; the parallel deconvolution sub-images are set to at most imsize/N, because WSClean only uses direction-dependent PSFs with parallel deconvolution. Without this option the suggested size is still written to the log after each imaging cycle and shown in the HTML report, with a warning if it differs from the size used.",
+                               help="Choose the WSClean -dd-psf-grid size automatically after each imaging cycle (off by default; --ddpsfgrid set by hand wins). A source at a distance dtheta from the centre of its PSF cell sees the uv coordinates shifted by w*dtheta (non-coplanar baselines), so its PSF differs by about 2 pi w_rms dtheta beam within the main lobe. The allowed error near the brightest source is (5/DR)^(1/3), because PSF errors are corrected iteratively (CLEAN major cycles, the next --auto-wrnnls fit). The grid size is the smallest odd number (at most 7) of cells of that size over the image; the parallel deconvolution sub-images are set to at most imsize/N, because WSClean only uses direction-dependent PSFs with parallel deconvolution. Without this option the suggested size is still written to the log after each imaging cycle and shown in the HTML report, with a warning if it differs from the size used. With --DDE and --auto-wrnnls the size is at least 3 once WR-NNLS-CLEAN is used (see --ddpsfgrid).",
                                default=False,
                                action=argparse.BooleanOptionalAction)
     imagingparser.add_argument('--ddpsfgrid',
-                               help="Value for option -dd-psf-grid with WSClean (integer, by default this value is None and the option is not used",
+                               help="Value for option -dd-psf-grid with WSClean (integer, by default this value is None and the option is not used). With --DDE and --auto-wrnnls it must be an odd number of at least 3: the WR-NNLS fit needs a PSF that includes the facet solutions, and WSClean makes its single PSF without them. If it is not set, 3 is used (with the parallel deconvolution sub-images at most imsize/3) once WR-NNLS-CLEAN is switched on.",
                                type=int, default=None)
     imagingparser.add_argument("--gapchanneldivision",
                                help='Use the -gap-channel-division option in wsclean imaging and predicts (default is not to use it)',
@@ -161,9 +242,32 @@ def option_parser():
                                default=None,
                                type=float)
     imagingparser.add_argument('--auto-tapertukey',
-                               help="Switch on an outer Tukey taper of the imaging weights automatically (see --tapertukey). After each imaging cycle the dynamic range of the MFS image (peak over clipped rms) is checked. Once it is at least 50000 and the Briggs robust value is 0 or lower (or uniform), the following images use --uvmaxim set to the longest uv distance in the data and --tapertukey set to a third of that, and --niter is doubled. Once switched on, the taper stays on. It is not used if --uvmaxim or --tapertukey is set by hand, with --stack, or with DDFacet. The default is off.",
+                               help="Switch on an outer Tukey taper of the imaging weights automatically (see --tapertukey). After each imaging cycle the dynamic range of the MFS image (peak over clipped rms) is checked. Once it is at least 50000 and the Briggs robust value is 0 or lower (or uniform), the following images use --uvmaxim set to the longest uv distance in the data and --tapertukey set to a third of that (--niter is not changed). Once switched on, the taper stays on. It is not used if --uvmaxim or --tapertukey is set by hand, with --stack, or with DDFacet. The default is off.",
                                default=False,
                                action=argparse.BooleanOptionalAction)
+    imagingparser.add_argument('--auto-wrnnls',
+                               help="Switch on WR-NNLS-CLEAN (wideband regional non-negative least squares + CLEAN) automatically. After each imaging cycle the dynamic range of the MFS image (peak over clipped rms) is checked. Once it is at least 75000 (see --wrnnls-min-dr), the following cycles fit a non-negative model (by default a multi-scale model of delta functions and Gaussians, see --wrnnls-multiscale; an independent model per output channel) in a region around the brightest emission, using a dirty image and PSF with the same weighting, uv range and taper as the image, on a grid shifted so that the brightest compact source falls on a pixel centre (see --wrnnls-gridshift). The data minus that model are CLEANed, the positive model is added to the CLEAN model for the predicts, and it is restored into the image with the restoring beam. This avoids the positive and negative CLEAN components (and the negative arcs they leave) around a bright compact source with diffuse surroundings. The region is selected again from the previous image in every cycle. It consists of the island of the brightest source and of every other source whose own peak/sigma also reaches the dynamic-range threshold (each island: its connected emission above 1 percent of its own peak, grown by 2 restoring beams, limited to the clean mask), or is set with --wrnnls-region; fainter sources are left to CLEAN. Several islands are fitted alternately, with the response of each island's model in the others subtracted; only the brightest source is put on a pixel centre (--wrnnls-gridshift). In each cycle the model is further limited to the emission above 5 sigma in the previous image (plus the island of the brightest source), which keeps the positivity bias for faint emission small. Once switched on, it stays on. Works in DI and --DDE runs (with --DDE-predict WSCLEAN), not with --stack, IDG or DDFacet. With --DDE it needs a direction-dependent PSF: --ddpsfgrid must be an odd number of at least 3, and 3 is used if it is not set. With --DDE, from the second WR-NNLS cycle on, the complete previous model is subtracted from the data (each source with the solutions of its own facet) and each island is fitted to that residual plus its own previous model: the sidelobes of a source in one facet are not PSF-shaped in another facet, so islands in different facets cannot be separated in the image plane. PSF errors are then also corrected from cycle to cycle. The default is off.",
+                               default=False,
+                               action=argparse.BooleanOptionalAction)
+    imagingparser.add_argument('--wrnnls-gridshift',
+                               help="With --auto-wrnnls, shift the image grid by a fraction of a pixel (WSClean -shift) so that the brightest compact source in the region falls on a pixel centre. A positive pixel model cannot represent a point source between pixel centres. The shift is determined once, in the first WR-NNLS cycle, and used for all later imaging; predicts take it from their model images. The default is on.",
+                               default=True,
+                               action=argparse.BooleanOptionalAction)
+    imagingparser.add_argument('--wrnnls-multiscale',
+                               help="With --auto-wrnnls, fit the positive model as a sum of delta functions and circular Gaussians (FWHM 1, 2 and 4 restoring beams) with non-negative amplitudes, instead of a non-negative pixel model. Each scale gets an L1 penalty of 10 times its noise (the residual image smoothed with that Gaussian), so smooth components are used where the data allow it. This avoids the speckle of a pixel model on smooth emission and reduces the artefacts around a slightly resolved bright source; where a pixel model already reaches the noise it makes no difference. Use --no-wrnnls-multiscale for the non-negative pixel model. The default is on.",
+                               default=True,
+                               action=argparse.BooleanOptionalAction)
+    imagingparser.add_argument('--wrnnls-centre-psf',
+                               help="With --auto-wrnnls, make the dirty image and PSF for the fit of the positive model on a grid moved by whole pixels so that the brightest source is at the image centre. WSClean computes the PSF only for the image centre, and away from it the PSF differs through the w-term (non-coplanar baselines): for a field observed at low elevation the dirty image of a source can differ from the image-centre PSF by a few times 1e-6 of its flux per arcsec of offset, which matters at high dynamic range. The fitted model is moved back to the image grid for the predict, the CLEAN and the restore. Not used with an even --ddpsfgrid. Use --no-wrnnls-centre-psf to fit on the image grid. The default is on.",
+                               action=argparse.BooleanOptionalAction, default=True)
+    imagingparser.add_argument('--wrnnls-region',
+                               help="DS9 region file for the positive model of --auto-wrnnls, instead of the automatic region. Each separate piece of the region (shapes that touch or overlap form one piece) is fitted as its own part, like the island of a source in the automatic region; draw one shape per bright source. The default is None.",
+                               default=None,
+                               type=str)
+    imagingparser.add_argument('--wrnnls-min-dr',
+                               help="With --auto-wrnnls, the dynamic range of the MFS image (peak over clipped rms) at which WR-NNLS-CLEAN is switched on. Other sources than the brightest get their own island when their own peak/sigma also reaches this value. A lower value is useful when CLEAN artefacts around a bright source with diffuse surroundings already limit the image at a lower dynamic range. The default is None, which means 75000.",
+                               default=None,
+                               type=float)
     imagingparser.add_argument('--makeimage-ILTlowres-HBA',
                                help='Make 1.2 arcsec tapered image as quality check of ILT 1 arcsec imaging.',
                                action='store_true')
@@ -189,6 +293,15 @@ def option_parser():
     imagingparser.add_argument('--ncpu-max-WSClean',
                                help='Maximum number of threads for WSClean, default=None. None means WSClean can use all available threads, i.e., all CPU cores.',
                                type=int,
+                               default=None)
+    imagingparser.add_argument('--wsclean-in-memory',
+                               help='Let WSClean keep the visibilities in memory during imaging (WSClean option -in-memory) instead of writing reordered copies to disk. The images are the same; reading into memory is slower than reordering, so -in-memory mainly saves the disk space of the reordered files and is faster only where reading those files back from disk is slow. "False" (default) never uses it. "True" always uses it; this needs a WSClean version newer than 3.8 (in 3.8 the option has no effect). "auto" uses it when the estimated memory fits in what is available on the node at the time of each imaging run, taking job limits (cgroup, SLURM allocation, ulimit -v, --max-memory-GB) into account, but only for a WSClean version in which -in-memory is known to be faster (none yet). It can be combined with the primary beam (-apply-primary-beam, -apply-facet-beam); it is not used with IDG.',
+                               type=str,
+                               choices=['auto', 'True', 'False'],
+                               default='False')
+    imagingparser.add_argument('--max-memory-GB',
+                               help='Memory (GB) facetselfcal may assume it has on the node. Only needed on systems where the job memory limit cannot be detected (it is read from cgroups, SLURM and ulimit). Used by --wsclean-in-memory auto. Default is None (no extra limit).',
+                               type=float,
                                default=None)
     imagingparser.add_argument('--enlarge-safe-FoV-diameter',
                                help='Expert option to enlarge the safe FoV diameter for -apply-facet-beam/-apply-primary-beam. Default is 1.0 (no enlargement).',
@@ -237,7 +350,7 @@ def option_parser():
                                    default=False,
                                    action=argparse.BooleanOptionalAction)
     calibrationparser.add_argument('--solve-imaging-weights',
-                                   help="Weight the visibilities in the self-calibration solves with the imaging weights, so that the solves fit the data with the same relative weights as the image. The solve weights are the noise weights times the factor of the imaging weighting (--robust, --uvminim, --uvmaxim, --tapergaussian, --taperinnertukey, --tapertukey, for the image size, pixel scale and output channels of the imaging), which WSClean computes for all MSs together (-store-imaging-weights). With a low robust value this can lower the residual errors around a bright source in a high dynamic-range image. Because the short baselines then get less weight, an image at lower resolution can get slightly worse; with natural weighting nothing changes. The weights are stored in the column WEIGHT_SPECTRUM_IMAGING (as large as WEIGHT_SPECTRUM) and recomputed when the imaging weighting changes. The cross-hand correlations get the weights of the parallel hands. Not used for the phase-difference and _slope solves, which have their own weights. Only with WSClean imaging, not with --stack. The default is False.",
+                                   help="Weight the visibilities in the self-calibration solves with the imaging weights, so that the solves fit the data with the same relative weights as the image. The solve weights are the noise weights times the factor of the imaging weighting (--robust, --uvminim, --uvmaxim, --tapergaussian, --taperinnertukey, --tapertukey, for the image size, pixel scale and output channels of the imaging), which WSClean computes for all MSs together (-store-imaging-weights). With a low robust value this can lower the residual errors around a bright source in a high dynamic-range image. Because the short baselines then get less weight, an image at lower resolution can get slightly worse; with natural weighting nothing changes. The weights are stored in the column WEIGHT_SPECTRUM_IMAGING (as large as WEIGHT_SPECTRUM) and recomputed when the imaging weighting changes. The cross-hand correlations get the weights of the parallel hands. Not used for the phase-difference solves, which have their own weights. Only with WSClean imaging, not with --stack. The default is False.",
                                    default=False,
                                    action=argparse.BooleanOptionalAction)
     calibrationparser.add_argument('--blcal-cycles',
@@ -297,7 +410,7 @@ def option_parser():
     calibrationparser.add_argument("--soltype-list",
                                    type=arg_as_list,
                                    default=['tecandphase', 'tecandphase', 'scalarcomplexgain'],
-                                   help="List with solution types. Possible input: 'complexgain', 'scalarcomplexgain', 'scalaramplitude', 'amplitudeonly', 'phaseonly', 'fulljones', 'rotation', 'rotation+diagonal', 'rotation+diagonalphase', 'rotation+diagonalamplitude', 'rotation+scalar', 'rotation+scalaramplitude', 'rotation+scalarphase', 'faradayrotation', 'faradayrotation+diagonal', 'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', 'faradayrotation+scalar', 'faradayrotation+scalaramplitude', 'faradayrotation+scalarphase' , 'tec', 'tecandphase', 'scalarphase', 'scalarphasediff', 'scalarphasediffFR', 'phaseonly_phmin', 'rotation_phmin', 'tec_phmin', 'tecandphase_phmin', 'scalarphase_phmin', 'scalarphase_slope', 'phaseonly_slope', 'leakage', 'leakageamplitude', 'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf' (tec+phase+delay solved with the Python treeMF solver instead of DP3, see the --treemf-* options), 'treemfphasediff' (in place of scalarphasediff: a per-station rotation measure fitted to RR-LL with the Python treeMF solver, see the --treemfphasediff-* options). Note: treemf and treemfphasediff are experimental, meant for expert testing, and will likely be replaced in a future version. The default is [tecandphase,tecandphase,scalarcomplexgain].")
+                                   help="List with solution types. Possible input: 'complexgain', 'scalarcomplexgain', 'scalaramplitude', 'amplitudeonly', 'phaseonly', 'fulljones', 'rotation', 'rotation+diagonal', 'rotation+diagonalphase', 'rotation+diagonalamplitude', 'rotation+scalar', 'rotation+scalaramplitude', 'rotation+scalarphase', 'faradayrotation', 'faradayrotation+diagonal', 'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', 'faradayrotation+scalar', 'faradayrotation+scalaramplitude', 'faradayrotation+scalarphase' , 'tec', 'tecandphase', 'scalarphase', 'scalarphasediff', 'scalarphasediffFR', 'phaseonly_phmin', 'rotation_phmin', 'tec_phmin', 'tecandphase_phmin', 'scalarphase_phmin', 'leakage', 'leakageamplitude', 'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf' (tec+phase+delay solved with the Python treeMF solver instead of DP3, also direction-dependent with --DDE, see the --treemf-* options), 'treemfphasediff' (in place of scalarphasediff: a per-station rotation measure fitted to RR-LL with the Python treeMF solver, see the --treemfphasediff-* options). Note: treemf and treemfphasediff are experimental, meant for expert testing, and will likely be replaced in a future version. The default is [tecandphase,tecandphase,scalarcomplexgain].")
     calibrationparser.add_argument("--solint-list",
                                    type=check_strlist_or_intlist,
                                    default=[1, 1, 120],
@@ -483,11 +596,11 @@ def option_parser():
                                    choices=['tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase', 'delay'],
                                    default='tec+phase+delay')
     calibrationparser.add_argument('--treemf-delaymax',
-                                   help='For soltype treemf: bound on |delay| relative to the reference station in ns. The default is 20.',
+                                   help='For soltype treemf: bound on |delay| relative to the reference station in ns. Residual clock delays after the calibrator transfer can reach several tens of ns on international stations; watch the delay bound check in the solver log for stations whose solutions pile up at the edge (raise the bound, or use --treemf-delaycentre track). A wider bound makes the solve slower. The default is 70.',
                                    type=float,
-                                   default=20.0)
+                                   default=70.0)
     calibrationparser.add_argument('--treemf-delaysigma',
-                                   help='For soltype treemf: width of an optional Gaussian delay prior in ns (in addition to --treemf-delaymax). The default is None (no Gaussian prior).',
+                                   help='For soltype treemf: width of an optional Gaussian delay prior in ns, in addition to --treemf-delaymax. The prior is centred on zero delay, or on the per-station centre with --treemf-delaycentre. At very low S/N a wide --treemf-delaymax lets noise peaks at large delays compete with the true delay, and a prior of about 20 ns reduces that. The prior can also pull real residual delays of several tens of ns towards zero, so use it only when the delays are known to be small or together with --treemf-delaycentre track. The default is None (no Gaussian prior).',
                                    type=float,
                                    default=None)
     calibrationparser.add_argument('--treemf-tecmax',
@@ -517,14 +630,20 @@ def option_parser():
     add_bool_arg(calibrationparser, 'treemf-tiecore',
                  help='For soltype treemf: solve all core stations (CS*) as one station; they share the clock and see the same ionosphere. The tied core is then the reference station. Core stations in an --antennaconstraint group stay in that group.',
                  default=True)
+    add_bool_arg(calibrationparser, 'treemf-delayshare',
+                 help='For soltype treemf in a direction-dependent solve (several facet directions, WSClean-predicted model columns): one delay per station for all directions, fitted from all directions together, with TEC and phase offset per direction. The delay is instrumental, so the bright directions constrain it for the faint ones.',
+                 default=True)
+    add_bool_arg(calibrationparser, 'treemf-offsetshare',
+                 help='For soltype treemf in a direction-dependent solve: one phase offset per station for all directions, fitted from all directions together. Without it each direction has its own offset.',
+                 default=False)
     calibrationparser.add_argument('--treemf-delaycentre',
                                    help="For soltype treemf: centre of each station's delay window (--treemf-delaymax applies around it). 'zero' centres the windows on zero delay; 'track' estimates a slowly varying delay per station from the data first (the delay likelihoods of all solution intervals stacked in --treemf-delaytrack-block minute blocks, with a test per station against shuffled data; stations that fail it keep zero), so that a narrow window can follow large and drifting residual clock delays; or an h5parm with a delay000 soltab (e.g. an earlier treemf solve) whose delays are used as centres. The default is 'zero'.",
                                    type=str,
                                    default='zero')
     calibrationparser.add_argument('--treemf-delaytrack-search',
-                                   help='For soltype treemf with --treemf-delaycentre track: half-width in ns of the delay range searched for the track. The default is 200.',
+                                   help='For soltype treemf with --treemf-delaycentre track: half-width in ns of the delay range searched for the track. It has to cover the residual clock delays of the stations against the reference, typically 100-250 ns for the international stations. The default is 500.',
                                    type=float,
-                                   default=200.0)
+                                   default=500.0)
     calibrationparser.add_argument('--treemf-delaytrack-tecwander',
                                    help='For soltype treemf with --treemf-delaycentre track: how far (TECU) the TEC of a solution interval may wander around that of its block when the delay likelihoods are stacked. The default is 0.1.',
                                    type=float,
@@ -541,6 +660,69 @@ def option_parser():
                                    help="For soltype treemf: number of rounds of the delay-bound check. Where a station's solutions pile up at one edge of its delay window within a block, the window there is moved by half of --treemf-delaymax towards the pile-up and that block is solved again. The default is 0 (only report pile-ups in the log).",
                                    type=int,
                                    default=0)
+    calibrationparser.add_argument('--treemf-tec3',
+                                   help="For soltype treemf: third-order ionospheric phase term for decameter data. The TEC phase -K TEC/nu gets a nu^-3 part tied to it, -K TEC C3/nu^3, with one coefficient C3 (MHz^2) for the whole array, so no extra parameter per station. A number fixes C3; 'auto' fits C3 from the data per block of --treemf-tec3-block minutes (whole-array fit quality over a grid of C3 values, summed over the solution intervals of a block, then a track through the blocks). C3 is typically a few MHz^2 at night and tens of MHz^2 by day; the term matters for long baselines at the lowest frequencies, where TEC, phase offset and delay cannot absorb it. With C3 not zero the solutions are written as per-channel phases (scalarphase layout, phase000), with the TEC, offset, delay and C3 per solution in <h5parm>.tec3.npz. The default is 0 (no term).",
+                                   type=str,
+                                   default='0')
+    calibrationparser.add_argument('--treemf-tec3-block',
+                                   help='For soltype treemf with --treemf-tec3 auto: block length in minutes over which C3 is taken as constant. Shorter blocks follow faster changes (sunrise, sunset) but are noisier. The default is 15.',
+                                   type=float,
+                                   default=15.0)
+    calibrationparser.add_argument('--treemf-tec3-max',
+                                   help='For soltype treemf with --treemf-tec3 auto: largest C3 of the search grid in MHz^2 (the grid starts at 0). The default is 40.',
+                                   type=float,
+                                   default=40.0)
+    calibrationparser.add_argument('--treemf-tec3-maxstep',
+                                   help='For soltype treemf with --treemf-tec3 auto: largest change of C3 between consecutive blocks in MHz^2. The default is 10.',
+                                   type=float,
+                                   default=10.0)
+    calibrationparser.add_argument('--treemf-tec3-fof2file',
+                                   help="For soltype treemf with --treemf-tec3 auto: optional ionosonde foF2 series used as a wide prior on C3. A text file with lines '<time> <foF2 in MHz>', time as ISO 8601 UTC (e.g. 2024-03-01T12:00:00) or MJD in days; '#' starts a comment. The prior mean is 1.5 (0.16 foF2^2 + 1.6) MHz^2 with a width of half of that. The default is None (no prior).",
+                                   type=str,
+                                   default=None)
+    calibrationparser.add_argument('--treemf-tec3-ddprofile',
+                                   help="For soltype treemf with --treemf-tec3 auto in a direction-dependent solve: which directions the C3 fit uses. 'bright' fits C3 on the brightest direction, with the other directions subtracted at their solutions. 'all' uses all directions together, with a pass over all of them at every C3 grid value. WARNING: 'all' is slow: its passes at every C3 grid value cost about as much as the rest of the solve, so the run takes about twice as long as with 'bright'. The default is 'bright'.",
+                                   type=str,
+                                   choices=['bright', 'all'],
+                                   default='bright')
+    calibrationparser.add_argument('--treemf-fr',
+                                   help="For soltype treemf: fit differential Faraday rotation together with TEC, on RR and LL against the Stokes I model (linear data are converted with all four correlations, so they need XY-phase calibration first, as for the phase-difference solves). 'none' fits TEC on Stokes I only; 'free' fits one rotation measure per station and solution interval; 'tied' takes the fast part of the rotation measure from the fitted TEC, RM = kappa TEC with kappa from the geomagnetic field (--treemf-fr-kappa), plus a slow rotation measure per station and block (--treemf-fr-slowblock), so the rotation needs no fast parameters of its own. 'tied' replaces the phase-difference solve: it cannot be combined with scalarphasediff, scalarphasediffFR or treemfphasediff in --soltype-list (to use the solutions of an earlier phase-difference solve, preapply its h5parm and pass it in --treemf-fr-applied). An RM correction already in the data (the RMextract correction of the LOFAR pipelines) must be given in --treemf-fr-applied for 'tied'. The rotation is written as a rotationmeasure000 soltab for linear data, and as per-channel RR and LL phases for circular data. The tie holds while the geomagnetic field is quiet; use 'free' during geomagnetic storms. It matters most at LBA and decameter frequencies, where the rotation changes fast. With --DDE the rotation is fitted per facet direction; the facet solutions are then full-Jones on linear data and RR and LL phases on circular data (circular LOFAR data need --disable-primary-beam, as the LOFAR facet beam needs linear correlations). The default is 'none'.",
+                                   type=str,
+                                   choices=['none', 'free', 'tied'],
+                                   default='none')
+    calibrationparser.add_argument('--treemf-fr-kappa',
+                                   help="For soltype treemf with --treemf-fr tied: kappa, the rotation measure per slant TECU (rad/m^2 per TECU), per station and time. 'spinifex' computes it from the geomagnetic field (IGRF) at each station's ionospheric pierce point (needs IONEX downloads, see --treemf-fr-ionexdir); 'auto' fits a factor on the spinifex kappa per block of --treemf-fr-slowblock, one factor for all stations (and directions), with a Gaussian prior around 1 of width --treemf-fr-kappasigma (this makes the solve about three times slower); a number uses one value for all stations. The default is 'spinifex'.",
+                                   type=str,
+                                   default='spinifex')
+    calibrationparser.add_argument('--treemf-fr-kappasigma',
+                                   help='For soltype treemf with --treemf-fr-kappa auto: width of the Gaussian prior on the kappa factor around 1. The default is 0.1.',
+                                   type=float,
+                                   default=0.1)
+    calibrationparser.add_argument('--treemf-fr-applied',
+                                   help="For soltype treemf with --treemf-fr tied: Faraday rotation already corrected in the data, which the tie has to add back. A list of h5parms with rotationmeasure soltabs (for example the RMextract h5parm of the pipeline, or the h5parm of an earlier phase-difference solve), summed; 'spinifex' recomputes the correction with spinifex as an approximation; 'none' states that the data carry the full Faraday rotation. The correction is taken as that of the phase centre for all directions. The default is None: no correction added back, with a warning for LOFAR data, which usually carry one.",
+                                   type=str,
+                                   default=None)
+    calibrationparser.add_argument('--treemf-fr-slowblock',
+                                   help='For soltype treemf with --treemf-fr tied: block length in minutes of the slow rotation measure per station, which takes up what the tie does not describe (the change of the geomagnetic field between the pierce points times the absolute TEC, errors of the IONEX map). The default is 30.',
+                                   type=float,
+                                   default=30.0)
+    calibrationparser.add_argument('--treemf-fr-term2',
+                                   help="For soltype treemf with --treemf-fr tied: 'spinifex' starts the slow rotation measure of each station from the part the interferometric TEC cannot carry, (kappa_station - kappa_reference) times the absolute slant TEC, from spinifex; 'none' leaves it to the slow rotation measure alone. The default is 'spinifex'.",
+                                   type=str,
+                                   choices=['spinifex', 'none'],
+                                   default='spinifex')
+    calibrationparser.add_argument('--treemf-fr-npass',
+                                   help='For soltype treemf with --treemf-fr tied: number of passes over all solutions with the tie, after a first pass with a free rotation measure; the slow rotation measure is updated between them. --treemf-fr-kappa auto needs at least 2. The default is 3.',
+                                   type=int,
+                                   default=3)
+    calibrationparser.add_argument('--treemf-fr-rmmax',
+                                   help='For soltype treemf with --treemf-fr: bound on the differential rotation measure in rad/m^2 relative to the reference station. The default is 0.5.',
+                                   type=float,
+                                   default=0.5)
+    calibrationparser.add_argument('--treemf-fr-ionexdir',
+                                   help='For soltype treemf with --treemf-fr tied: directory for the IONEX maps that spinifex downloads. The default is IONEXdata in the run directory.',
+                                   type=str,
+                                   default='IONEXdata')
     calibrationparser.add_argument('--treemfphasediff-model',
                                    help="For soltype treemfphasediff (used in place of scalarphasediff; experimental, for expert testing; likely to be replaced in a future version): the model fitted per station to the RR-LL phase difference. 'rm' is a differential Faraday rotation, 2 RM lambda^2; 'rm+phase' adds a constant R-L phase offset (a residual frame rotation, e.g. without the full beam applied). The default is 'rm+phase'.",
                                    type=str,
@@ -568,10 +750,10 @@ def option_parser():
                                    type=float,
                                    default=None)
     calibrationparser.add_argument('--treemfphasediff-amp',
-                                   help="For soltype treemfphasediff: 'unit' uses the phase of RR conj(LL) only (as scalarphasediff does), 'product' keeps its amplitude as a weight. The default is 'unit'.",
+                                   help="For soltype treemfphasediff: weighting of the RR conj(LL) phases. 'snr' weights each phase by its expected precision, from its own amplitudes and the signal-to-noise ratio measured from the data per baseline and 5 minutes; it suits both calibrated data and data whose weights follow an uncalibrated bandpass. 'unit' uses the phases with the data weights only (as scalarphasediff does), 'product' keeps the amplitude of RR conj(LL) as a weight. Without the circular correlations (only the phase-difference column) 'unit' is used. The default is 'snr'.",
                                    type=str,
-                                   choices=['unit', 'product'],
-                                   default='unit')
+                                   choices=['snr', 'unit', 'product'],
+                                   default='snr')
     add_bool_arg(calibrationparser, 'treemfphasediff-propagate',
                  help='For soltype treemfphasediff: use each solution interval as the prior mean for the next one (with width --treemfphasediff-propagate-rmsigma).',
                  default=False)
@@ -710,6 +892,9 @@ def option_parser():
                                   default='dp3')
     startmodelparser.add_argument('--keepusingstartingskymodel',
                                   help='Keep using the initial skymodel for each selfcalcycle. Can be useful for bandpass calibration where some extra flagging rounds on CORRECTED_DATA are done. Relevant for --wscleanskymodel, --skymodelsetjy, --skymodel, --skymodelpointsource, --startfromtgss, --startfromgsm, --startfromimage, --startfromvlass', action='store_true')
+    startmodelparser.add_argument('--startfromcorrecteddata',
+                                  help='With --start=0, make the first image (selfcal cycle 0) from the CORRECTED_DATA column that is already in the MS instead of from DATA. The starting model then comes from an earlier calibration, for example from a previous run with --skipbackup. Only use it when that CORRECTED_DATA is known to be good. Not for --DDE. By default a fresh run (--start=0) removes an existing CORRECTED_DATA column and makes the first image from DATA.',
+                                  action='store_true')
     
     startmodelparser.add_argument('--fix-model-frequencies',
                                   help='Force predict and imaging WSClean commands to divide on frequencies set by the WSClean skymodel',
@@ -793,6 +978,10 @@ def option_parser():
                         help='Expert option. Maximum number of MSs in one WSClean predict of the --remove-outside-center step. With more MSs the predict is run several times, each on a group of at most this many MSs (with --DDE each group gets its own h5parms). Use this when WSClean crashes on a long list of MSs. Every group must cover all channel frequencies of the full list, otherwise WSClean would divide the channels differently per group. The MSs are therefore dealt out over the groups in turn, after sorting them by their channel frequencies, so MSs with the same channels (e.g. time chunks of one observation) go to different groups. This works as long as every set of channels occurs in at least as many MSs as there are groups; otherwise the run stops with an error. The default is None (one predict for all MSs).',
                         type=int,
                         default=None)
+    parser.add_argument('--remove-outside-center-reuse-image',
+                        help='Redo only the extract of --remove-outside-center with an image that was already made, for example with other averaging, box or --dysco-databitrate settings. Use it with --start=N --stop=N (N > 0): image N is not made again; its model images and the solutions of selfcal cycle N-1 (with which image N was made) are used for the subtraction. The default is False.',
+                        type=ast.literal_eval,
+                        default=False)
     parser.add_argument('--single-dual-speedup',
                         help='Speed up calibration and imaging if possible using datause=single/dual in DP3 and -scalar/diagonal-visibilities in WSClean. Requires a recent (mid July 2024) DP3 and WSClean versions. Default is True. Set to --single-dual-speedup=False to disable to speed-up',
                         type=ast.literal_eval,
@@ -805,8 +994,25 @@ def option_parser():
                         help='Use Dysco data compression. The default is True.',
                         type=ast.literal_eval,
                         default=True)
+    parser.add_argument('--dysco-databitrate',
+                        help='Dysco bitrate of the visibilities in every column facetselfcal writes with Dysco (2, 3, 4, 6, 8, 10, 12 or 16). The Dysco error grows with the visibility amplitude, so data dominated by a very bright source can need 12 or 16 bits, the more so after extra time/frequency averaging (which lowers the noise per visibility but not the amplitude). submods/dysco_ms.py analyse recommends a bitrate for an MS. The default is 10, as in DP3.',
+                        type=int,
+                        choices=[2, 3, 4, 6, 8, 10, 12, 16],
+                        default=10)
     parser.add_argument('--metadata-compression',
                         help='Use MS metadata compression (flags, uvw coordinates, and antenna table). The default is True. Will be turned of always for non-LOFAR data.',
+                        type=ast.literal_eval,
+                        default=True)
+    parser.add_argument('--compress-channel-images',
+                        help='After every selfcal cycle, compress the per-channel images (<name>-NNNN-image.fits and -image-pb.fits, also of the core-subtracted WR-NNLS images) and the MFS beam images in fits_images/ with FITS tile compression, to <file>.fits.fz. The channel images are quantised (see --channel-image-quantize-level), the beam images are compressed losslessly. The MFS images and the model images are not changed. The compressed image is in the first FITS extension: astropy (fits.getdata) and ds9 read it directly, CASA and WSClean do not; funpack writes a plain FITS file again. The command compress_fits_images compresses the images of an existing run. The default is True.',
+                        type=ast.literal_eval,
+                        default=True)
+    parser.add_argument('--channel-image-quantize-level',
+                        help='Quantisation level q of --compress-channel-images: the pixel values are rounded (with dithering) to steps of the noise of an image row divided by q. The rms error is about noise/(q*sqrt(12)); relative to the image noise it is smaller, because that noise is estimated from pixel differences, which is below the image noise when the noise is correlated over the restoring beam. Higher values are more accurate and compress less (about one more bit per pixel for each doubling of q); 0 means lossless compression, which saves little on noise-like images. See submods/documentation/disk_space.md. The default is 4.',
+                        type=float,
+                        default=4.0)
+    parser.add_argument('--compress-h5',
+                        help='Compress the solution files in h5_solutions/ losslessly (HDF5 shuffle + gzip; files of at least 1 MB), right after the solutions of a cycle are merged and at the end of every cycle. DP3 (applycal, DDECal applycal and initial solutions), WSClean (-apply-facet-solutions), losoto and h5_merger read the compressed files. How much smaller the files get depends on the solutions: smooth or constant values compress well, noisy ones less. The default is True.',
                         type=ast.literal_eval,
                         default=True)
     parser.add_argument('--modelstoragemanager',
@@ -817,11 +1023,11 @@ def option_parser():
                         help='If you want to ignore weight_spectrum_solve.',
                         action='store_true')
     parser.add_argument('--start',
-                        help='Start selfcal cycle at this iteration number. The default is 0.',
+                        help='Start selfcal cycle at this iteration number, to restart an existing run in the same run directory (the preparation steps are skipped). After every cycle the command that continues the run is written to misc/restart_command.txt. See submods/documentation/run_control.md. The default is 0.',
                         default=0,
                         type=int)
     parser.add_argument('--stop',
-                        help='Stop selfcal cycle at this iteration number. If the value is not set, it defaults to 10. The exception is for MeerKAT data where it defaults to 2, or 6 in case of a --DDE solve.',
+                        help='Stop selfcal cycle at this iteration number. If the value is not set, it defaults to 10. The exception is for MeerKAT data where it defaults to 2, or 6 in case of a --DDE solve. On a restart (--start > 0) without --stop, the number of cycles of the earlier run is used (misc/restart_state.json). During a run, writing a number N to misc/stop in the run directory (or the --html-mirror directory) changes it to N at the end of the current cycle; an empty misc/stop stops the run after the current cycle. See submods/documentation/run_control.md.',
                         default=None,
                         type=int)
     parser.add_argument('--stopafterskysolve',
@@ -839,7 +1045,7 @@ def option_parser():
     meerkatcalparser = parser.add_argument_group(
         "-------------------------MeerKAT calibrator-based calibration (1GC, --meerkatcal) Settings-------------------------")
     meerkatcalparser.add_argument('--meerkatcal',
-                                  help='Calibrate MeerKAT data from the archive MS (all fields) without CASA: feed swap, flagging, delay (treeMF), bandpass, leakage and polarisation angle (cross-hand phase) calibration, transfer to the target(s), parallactic angle and (optionally) ionospheric Faraday rotation correction. Writes calibrated target MSs (sky frame) for a facetselfcal run. Give one archive MS with all fields (the field roles can be overridden with --meerkatcal-bpcal, --meerkatcal-phasecal, --meerkatcal-polcal and --meerkatcal-targets), or already split MSs: the calibrator MSs with --meerkatcal-bpcal-ms, --meerkatcal-phasecal-ms and --meerkatcal-polcal-ms and the target MSs as input.',
+                                  help='Calibrate MeerKAT data from the archive MS (all fields): feed swap, flagging, delay (treeMF), bandpass, leakage and polarisation angle (cross-hand phase) calibration, transfer to the target(s), parallactic angle and (optionally) ionospheric Faraday rotation correction. Writes calibrated target MSs (sky frame) for a facetselfcal run. Give one archive MS with all fields (the field roles can be overridden with --meerkatcal-bpcal, --meerkatcal-phasecal, --meerkatcal-polcal and --meerkatcal-targets), or already split MSs: the calibrator MSs with --meerkatcal-bpcal-ms, --meerkatcal-phasecal-ms and --meerkatcal-polcal-ms and the target MSs as input.',
                                   action='store_true')
     meerkatcalparser.add_argument('--meerkatcal-level', default='auto', type=str,
                                   choices=['auto', 'standard', 'leakage', 'full'],
@@ -908,7 +1114,7 @@ def option_parser():
     vlacalparser = parser.add_argument_group(
         "-------------------------Historical VLA calibrator-based calibration (1GC, --vlacal) Settings-------------------------")
     vlacalparser.add_argument('--vlacal',
-                              help='Calibrate historical (pre-2010, VA antennas) VLA data without CASA, from the MS that CASA importvla makes of the archive files (all fields and spectral windows): quack, flagging, VLA gain curve, flux scale and bandpass (Perley-Butler 2017), phase calibrator gains, transfer to the target(s) and parallactic angle correction; optionally (--vlacal-level) leakage with the calibrator polarisation (D+QU) and the polarisation angle (R-L phase) on 3C286/3C138. Writes one calibrated MS (sky frame, no Dysco compression) per target and spectral window for a facetselfcal run. L, C and X band.',
+                              help='Calibrate historical (pre-2010, VA antennas) VLA data from the MS that CASA importvla makes of the archive files (all fields and spectral windows): quack, flagging, VLA gain curve, flux scale and bandpass (Perley-Butler 2017), phase calibrator gains, transfer to the target(s) and parallactic angle correction; optionally (--vlacal-level) leakage with the calibrator polarisation (D+QU) and the polarisation angle (R-L phase) on 3C286/3C138. Writes one calibrated MS (sky frame, no Dysco compression) per target and spectral window for a facetselfcal run. L, C and X band.',
                               action='store_true')
     vlacalparser.add_argument('--vlacal-level', default='none', type=str, choices=['none', 'auto', 'leakage', 'full'],
                               help="Calibration level: 'none' (gains and flux scale only, no polarisation calibration), 'leakage' (also the leakage), 'full' (also the polarisation angle) or 'auto' (the highest level the observed calibrators allow). The default is 'none': polarisation calibration only when asked for, even if suitable calibrators were observed.")
@@ -950,7 +1156,7 @@ def option_parser():
                         help='Do not archive the data.',
                         action='store_true')
     parser.add_argument('--skipbackup',
-                        help='Leave the original MS intact and always work on a copy made by DP3.',
+                        help='Work directly on the input MS instead of on a copy. By default facetselfcal first copies the input MS with DP3 to <ms>.copy in the working directory and works on that copy, so the original MS is left intact. With --skipbackup the input MS itself is changed: facetselfcal writes CORRECTED_DATA, MODEL_DATA and other columns into it, and some options (for example --preapplyH5-list and --blcal-cycles) also change its DATA column.',
                         action='store_true')
     parser.add_argument('--skip-solution-plotting', action='store_true',
                  help='Skip creating solution plots of the solutions with losoto')
@@ -963,7 +1169,7 @@ def option_parser():
                         help='Skip creating UV-coverage plots for input measurement sets.',
                         action='store_true')
     parser.add_argument('--keepmodelcolumns',
-                        help='Leave the MODEL_DATA-type columns in the MS. By default these are removed to save disk space.',
+                        help='Leave the MODEL_DATA-type columns, and the WR-NNLS scratch columns WRNNLS_DATA and RESIDUAL_DATA (RESIDUAL_DATA is always kept with --createresidualdatacolumn), in the MS. By default these are removed at the end of the run to save disk space; WR-NNLS makes its columns again when they are needed, also after a restart with --start.',
                         action='store_true')
     parser.add_argument('--createresidualdatacolumn',
                         help='Create a RESIDUAL_DATA column in the MS at the last selfcal cycle.',
@@ -975,7 +1181,7 @@ def option_parser():
                         help='For finding only the phase difference, we want to stop after calibrating and before imaging',
                         action='store_true')
     parser.add_argument('--configpath',
-                        help='Path to user config file which will overwrite command line arguments',
+                        help='Path to user config file which will overwrite command line arguments. A switch without a value on the command line, such as --docircular, is set with docircular = True in the config file; any other value (such as False) is refused when the option has no off-switch, leave the line out to keep the option off. To change settings during a run, write them in the same format to misc/update_settings in the run directory: at the end of the cycle the run continues in a new process with the changed settings, which are written to misc/config_cycleNNN.txt. See submods/documentation/run_control.md.',
                         default='facetselfcal_config.txt',
                         type=str)
     parser.add_argument('--auto',
@@ -984,6 +1190,26 @@ def option_parser():
     parser.add_argument('--auto-directions',
                         help='Automatically determine directions for DD solves (under development).',
                         action='store_true')
+    reportparser = parser.add_argument_group("HTML report viewer")
+    reportparser.add_argument('--serve-html',
+                              help='Serve the read-only HTML report on 127.0.0.1 while this run is active.',
+                              action='store_true')
+    reportparser.add_argument('--serve-html-port',
+                              help='Local port for --serve-html (default: 8000).',
+                              type=_tcp_port,
+                              default=8000)
+    reportparser.add_argument('--html-mirror',
+                              help='Directory that receives a copy of the HTML report, with the plots it shows and the '
+                                   'live resource usage, at every report refresh. Use a directory on a shared filesystem '
+                                   'to follow a run from another node, e.g. a cluster job whose run directory is on '
+                                   'node-local disk: open <directory>/html_overview/index.html there. FITS images, '
+                                   'h5parms and measurement sets are not copied. The directory is created if it does '
+                                   'not exist. Each run needs its own directory, e.g. /shared/reports/<run name>: a '
+                                   'directory that holds the report of another run, or other files, is refused at '
+                                   'startup. A restart (--start) of the same run can use the same directory, also on '
+                                   'another host. See submods/documentation/html_report_remote.md. Default: no mirror.',
+                              type=str,
+                              default=None)
     parser.add_argument('--delaycal',
                         help='Trigger settings suitable for ILT delay calibration, HBA-ILT only - still under construction.',
                         action='store_true')
@@ -999,7 +1225,7 @@ def option_parser():
                         action='store_true')
     parser.add_argument('ms', nargs='+', help='msfile(s)')
 
-    return parser.parse_args()
+    return parser
 
 
 def add_bool_arg(parser, name, help, default=None, second_name=None):
@@ -1026,6 +1252,17 @@ def add_bool_arg(parser, name, help, default=None, second_name=None):
         group.add_argument('--' + name, dest=name.replace('-', '_'), action='store_true', help=help)
     group.add_argument('--no-' + name, dest=name.replace('-', '_'), action='store_false', help='Disable/set to False ' + name)
     parser.set_defaults(**{name.replace('-', '_'):default})
+
+
+def _tcp_port(value):
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
 
 def arg_as_list(s):
     """

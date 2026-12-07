@@ -37,7 +37,9 @@ Visibility data take up a lot of disk space. Uncompressed, every complex visibil
 in each of DATA, CORRECTED_DATA and MODEL_DATA, and WEIGHT_SPECTRUM adds 4 bytes per value. Dysco
 (Offringa 2016) quantises visibilities to a few bits after a smart normalisation. At its
 default 10 bits per float it shrinks the DATA column about 3.2×, while the error it adds is
-typically only a few percent of the thermal noise. That makes the extra noise negligible in images.
+typically only a few percent of the thermal noise. That makes the extra noise negligible in images,
+except when a very bright source dominates the visibilities: the error grows with the amplitude,
+so such data can need 12–16 bits (Section 5.4).
 
 The usual way to Dysco-compress an MS is DP3
 (`msout.storagemanager=dysco`). That works well for LOFAR-like data, but:
@@ -137,7 +139,7 @@ Output names in short:
 Typical output ends with a summary like:
 
 ```
-[  54.5s]   Dysco data: worst sampled typical eps/sigma = 0.1002 (noise increase 0.501%), ...
+[  54.5s]   Dysco data: worst sampled rms eps/sigma = 0.1002 (noise increase 0.501%, naturally weighted), ...
 [  54.5s] Size: input 13.6 GB -> output 7.3 GB (53.8%)
 [  54.5s] Verification passed
 [  54.5s] Settings used: databitrate=6 (auto), weightbitrate=12 (auto), distribution=TruncatedGaussian,
@@ -281,10 +283,21 @@ what Dysco can store at best, see Section 6.1) is at most `--weight-tolerance`.
    the real run. The table is built so that Dysco uses exactly the block layout and antenna count
    of the real output: the real first block comes first, and fake TIME values reproduce the block
    size. The data are then read back.
-4. **Error.** ε is the *typical* error: 1.4826 × MAD of the error per real component. A robust
-   measure is needed because strong unflagged outliers (RFI, band edges) are clipped by Dysco and
-   would dominate an rms. The rms error and the fraction of visibilities with error > 10σ are
-   reported as well. If that fraction exceeds 10⁻⁴, the tool advises flagging RFI first.
+4. **Error.** ε is the rms error per real component. It is computed without RFI-like amplitude
+   outliers: visibilities more than 5 times brighter than the median amplitude of their baseline
+   and correlation in the window (and more than 10σ above it). Dysco clips such outliers, and a
+   few of them would otherwise dominate the rms. Bright sky emission is smooth in time and
+   frequency, so the brightest visibilities of a bright source are not left out. This matters:
+   the Dysco error grows with the amplitude, so in a field with a bright source the few bright
+   visibilities (often the short baselines) carry most of the error power. A median-based error
+   is set by the many faint visibilities and can underestimate the rms several times. It is still
+   reported as the *typical* error, together with two fractions of visibilities with an error
+   above 10σ: the ones included in ε (with a bright source: its brightest visibilities, beyond the
+   Dysco truncation) and the excluded amplitude outliers (unflagged RFI; flag it first).
+
+   ε/σ is the extra noise of a naturally weighted image. Robust or uniform weighting gives less
+   weight to the short baselines, where a bright extended source puts its largest errors, so the
+   extra noise in such images is usually smaller.
 5. **Choice.** Per group, the median over its windows is used. Bit counts are tried in increasing
    order until the criterion holds.
 
@@ -315,8 +328,14 @@ Dysco's error scales with the data amplitude within a block, not with the noise.
 bitrate depends on the **signal-to-noise per visibility**:
 
 * noise-dominated target fields typically need **6–8 bits**;
-* bright calibrators, very bright targets (e.g. Hydra A), RFI-affected SPWs and uncalibrated or
-  unflagged data need **10–12 bits**.
+* bright calibrators, RFI-affected SPWs and uncalibrated or unflagged data need **10–12 bits**;
+* fields dominated by a source of tens of Jy can need **12–16 bits**, the more so after averaging:
+  averaging lowers the noise per visibility but not the amplitude, so the Dysco error grows
+  relative to the noise. In a test with such a field, averaging by 8 (4 in time, 2 in frequency)
+  raised the needed bitrate from 12 to 16 bits.
+
+facetselfcal writes its Dysco columns at 10 bits by default; `--dysco-databitrate` sets another
+bitrate for every column it writes with Dysco (or use `--dysco=False`).
 
 The strict default (every group must pass) therefore often lands at 10 bits, DP3's default.
 To gain more on the science data:
@@ -526,7 +545,7 @@ including uncompressed columns.
 | EVLA, 1 field | 63 SPWs × 64 ch | scalar flags off (per-correlation flags differ); antenna + UVW compression lossless | 2.5 GB → 0.90 GB |
 | EVLA, 3 fields | 65 SPWs × 64 ch | 150 padding rows; antenna/UVW compression refused (varying baselines) | 9.0 → 6.1 GB (MODEL_DATA uncompressed) |
 | MeerKAT, 3 fields | 1 SPW × 1861 ch | UVW compression lossless (max error 9×10⁻¹³ m) | 5.0 → 2.2 GB |
-| MeerKAT, full MS | 575k rows | auto: 10 bits (Hydra A is very bright) | 64.9 → 28.5 GB in 14 min |
+| MeerKAT, full MS | 575k rows | auto: 10 bits with the earlier median-based criterion (very bright source; the rms criterion asks for more) | 64.9 → 28.5 GB in 14 min |
 | uGMRT, 4 fields | 1 SPW × 2048 ch, RR/LL | scalar flags off (2 pol); unflagged RFI reported | 2.9 GB → 0.89 GB |
 | uGMRT, 1 field | 1 SPW × 292 ch | auto: 8 bits | 101 → 21 MB (auto) |
 | Mixed shapes | 2 SPWs: 292 and 146 ch | `--split-by-shape` → 2 MSs | ✔ |

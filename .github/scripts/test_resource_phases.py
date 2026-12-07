@@ -1,0 +1,207 @@
+"""Tests for the resource-monitor phases, step labels and phase coverage of the HTML report."""
+
+import csv
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from facetselfcal.monitor import ResourceMonitor  # noqa: E402
+from facetselfcal.report_support import read_phase_events  # noqa: E402
+from facetselfcal.resource_chart import (  # noqa: E402
+    GAP_WIDTH_PX,
+    _BrokenTimeAxis,
+    describe_command,
+    downsample_resource_samples,
+    find_resource_gaps,
+    generate_resource_svg,
+    phase_coverage,
+    phase_intervals_from_events,
+)
+
+
+class DescribeCommandTests(unittest.TestCase):
+    def test_labels(self):
+        cases = {
+            "DP3 msin=a.ms msout=. msin.datacolumn=CORRECTED_DATA msout.datacolumn=DATA steps=[]":
+                "DP3 copy column",
+            "DP3 numthreads=24 msin=a.ms msout=. steps=[beam] beam.type=applybeam":
+                "DP3 applybeam",
+            "DP3 msin=a steps=[av,ps] av.type=averager ps.type=phaseshifter":
+                "DP3 averager + phaseshifter",
+            "python /x/submods/treemf/DP3_Python_treeMF.py msin=a steps=[ddecal] ddecal.type=ddecal":
+                "treeMF ddecal",
+            "wsclean -predict -name img a.ms": "WSClean predict",
+            "wsclean -size 100 100 -name img a.ms": "WSClean imaging",
+            "losoto h5_solutions/x.h5 losoto_parsets/losoto_plotfastphase.parset":
+                "LoSoTo losoto_plotfastphase",
+            "taql 'update a.ms set FLAG=False'": "TaQL",
+            "python /x/submods/BLsmooth.py -r -s 0.1 a.ms": "python BLsmooth",
+            'python3 -c "import time; time.sleep(1)"': "python (inline code)",
+            "python -m losoto.something x": "python -m losoto.something",
+            "": "",
+        }
+        for command, label in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(describe_command(command), label)
+
+
+def _event(epoch, phase, event, cycle=0, detail=""):
+    return {"epoch": epoch, "cycle": cycle, "phase": phase, "event": event, "detail": detail}
+
+
+class PhaseIntervalTests(unittest.TestCase):
+    def test_step_details_in_interval(self):
+        events = [
+            _event(0, "prepare", "start", detail="Beam correction (MS 1/2)"),
+            _event(1, "prepare", "step", detail="DP3 applybeam"),
+            _event(2, "prepare", "step", detail="DP3 applybeam"),
+            _event(3, "prepare", "step", detail="LoSoTo losotobeam"),
+            _event(4, "prepare", "end"),
+        ]
+        intervals = phase_intervals_from_events(events)
+        self.assertEqual(len(intervals), 1)
+        self.assertEqual(
+            intervals[0]["detail"], "Beam correction (MS 1/2), DP3 applybeam, LoSoTo losotobeam"
+        )
+        svg = generate_resource_svg(
+            [{"epoch": 0, "cycle": 0, "tree_cpu_pct": 10.0, "tree_rss_gib": 1.0},
+             {"epoch": 4, "cycle": 0, "tree_cpu_pct": 10.0, "tree_rss_gib": 1.0}],
+            intervals,
+        )
+        self.assertIn("Preparation: Beam correction (MS 1/2), DP3 applybeam", svg)
+
+    def test_many_details_are_shortened(self):
+        events = [_event(0, "analysis", "start")]
+        events += [_event(1 + index, "analysis", "step", detail="step {}".format(index)) for index in range(7)]
+        events.append(_event(10, "analysis", "end"))
+        detail = phase_intervals_from_events(events)[0]["detail"]
+        self.assertTrue(detail.endswith("+3 more"), detail)
+
+    def test_interval_without_detail(self):
+        events = [_event(0, "imaging", "start"), _event(5, "imaging", "end")]
+        self.assertNotIn("detail", phase_intervals_from_events(events)[0])
+
+
+class PhaseCoverageTests(unittest.TestCase):
+    def test_coverage_and_restart_pause(self):
+        samples = [{"epoch": float(epoch)} for epoch in range(0, 301, 15)]
+        # a restart after a 2 h pause: the pause is not run time
+        samples += [{"epoch": 7500.0 + epoch} for epoch in range(0, 151, 15)]
+        intervals = [{"phase": "imaging", "start_epoch": 0.0, "end_epoch": 120.0},
+                     {"phase": "solve", "start_epoch": 7500.0, "end_epoch": 7650.0}]
+        coverage = phase_coverage(samples, intervals)
+        self.assertAlmostEqual(coverage["run_seconds"], 450.0)
+        self.assertAlmostEqual(coverage["labelled_seconds"], 270.0)
+        self.assertEqual(coverage["stretches"], [(120.0, 300.0)])
+
+    def test_too_few_samples(self):
+        self.assertIsNone(phase_coverage([{"epoch": 0.0}], []))
+
+
+def _gap_samples():
+    """Two stretches of 15 s samples with a 2-day stop between them (cycles 0 and 1)."""
+    first = [{"epoch": float(epoch), "cycle": 0, "tree_cpu_pct": 50.0, "tree_rss_gib": 2.0}
+             for epoch in range(0, 3601, 15)]
+    restart = 3600.0 + 2 * 86400.0
+    second = [{"epoch": restart + epoch, "cycle": 1, "tree_cpu_pct": 80.0, "tree_rss_gib": 3.0}
+              for epoch in range(0, 3601, 15)]
+    return first + second, restart
+
+
+class TimeAxisGapTests(unittest.TestCase):
+    def test_gap_found(self):
+        samples, restart = _gap_samples()
+        self.assertEqual(find_resource_gaps(samples), [(3600.0, restart)])
+
+    def test_short_pause_is_not_a_gap(self):
+        samples = [{"epoch": float(epoch)} for epoch in range(0, 3601, 15)]
+        samples += [{"epoch": 3600.0 + 300.0 + epoch} for epoch in range(0, 3601, 15)]
+        self.assertEqual(find_resource_gaps(samples), [])
+
+    def test_broken_axis(self):
+        axis = _BrokenTimeAxis(0.0, 1000.0, [(400.0, 900.0)], 100.0, 500.0)
+        self.assertAlmostEqual(axis.x(0.0), 100.0)
+        self.assertAlmostEqual(axis.x(1000.0), 600.0)
+        # 500 s of data on 500 - GAP_WIDTH_PX pixels; the gap takes GAP_WIDTH_PX
+        scale = (500.0 - GAP_WIDTH_PX) / 500.0
+        self.assertAlmostEqual(axis.x(400.0), 100.0 + 400.0 * scale)
+        self.assertAlmostEqual(axis.x(900.0), 100.0 + 400.0 * scale + GAP_WIDTH_PX)
+        self.assertIsNone(axis.epoch(100.0 + 400.0 * scale + GAP_WIDTH_PX / 2))
+        self.assertAlmostEqual(axis.epoch(axis.x(950.0)), 950.0)
+        self.assertEqual(axis.segments(), [(0.0, 400.0), (900.0, 1000.0)])
+
+    def test_svg_breaks_curves_and_bars(self):
+        samples, restart = _gap_samples()
+        intervals = [{"phase": "imaging", "cycle": 0, "start_epoch": 0.0, "end_epoch": restart + 100.0}]
+        svg = generate_resource_svg(samples, intervals)
+        self.assertIn("No resource samples for 2.0d", svg)
+        # CPU and RAM curves in two pieces each, the imaging bar in two pieces
+        self.assertEqual(svg.count("<polyline"), 4)
+        self.assertEqual(svg.count('fill="#2563EB"><title>'), 2)
+
+    def test_downsampled_chart_with_gaps_of_all_samples(self):
+        samples, restart = _gap_samples()
+        reduced = downsample_resource_samples(samples, 40)
+        self.assertIn(3600.0, [s["epoch"] for s in reduced])
+        self.assertIn(restart, [s["epoch"] for s in reduced])
+        svg = generate_resource_svg(reduced, None, find_resource_gaps(samples))
+        self.assertEqual(svg.count("<polyline"), 4)
+
+
+class PhaseLogTests(unittest.TestCase):
+    def test_old_log_is_upgraded_on_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_dir = Path(directory) / "logs"
+            log_dir.mkdir()
+            path = log_dir / "resource_phases.csv"
+            now = time.time()
+            path.write_text(
+                "timestamp,epoch,cycle,phase,event\n"
+                "2026-01-01 00:00:00,{:.2f},0,imaging,start\n"
+                "2026-01-01 00:00:10,{:.2f},0,imaging,end\n".format(now - 20, now - 10),
+                encoding="utf-8",
+            )
+            monitor = ResourceMonitor(log_dir=str(log_dir), start_cycle=1)
+            monitor._setup_phase_file()
+            try:
+                monitor.set_cycle(1)
+                monitor.set_phase("analysis")
+                token = monitor.push_step("Direction finding (error maps)")
+                monitor.pop_step(token)
+                monitor.set_phase(None)
+            finally:
+                monitor._phase_file.close()
+            with path.open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.reader(stream))
+            self.assertEqual(rows[0], ResourceMonitor.PHASE_CSV_HEADER)
+            events = read_phase_events(path)
+            self.assertEqual([event["event"] for event in events], ["start", "end", "start", "step", "end"])
+            self.assertEqual(events[3]["detail"], "Direction finding (error maps)")
+            intervals = phase_intervals_from_events(events)
+            self.assertEqual(intervals[-1]["detail"], "Direction finding (error maps)")
+
+    def test_steps_from_other_process_are_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = ResourceMonitor(log_dir=str(Path(directory) / "logs"))
+            monitor._owner_pid = os.getpid() + 1
+            self.assertIsNone(monitor.push_step("DP3 applybeam"))
+
+    def test_current_activity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = ResourceMonitor(log_dir=str(Path(directory) / "logs"))
+            monitor.set_phase("solutions")
+            token = monitor.push_step("Merge solutions")
+            label, step, started = monitor.current_activity()
+            self.assertEqual((label, step), ("Solutions", "Merge solutions"))
+            self.assertIsNotNone(started)
+            monitor.pop_step(token)
+            self.assertEqual(monitor.current_activity()[1], None)
+
+
+if __name__ == "__main__":
+    unittest.main()

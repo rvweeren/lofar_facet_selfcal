@@ -13,6 +13,14 @@ import subprocess
 import os.path
 import psutil
 from scipy.interpolate import InterpolatedUnivariateSpline
+try:  # run as a script from the submods directory, or imported as submods.sub_sources_outside_region
+    from dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, dysco_dminfo, set_dysco_databitrate
+except ImportError:
+    from submods.dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, dysco_dminfo, set_dysco_databitrate
+try:
+    from table_columns import removecols
+except ImportError:
+    from submods.table_columns import removecols
 
 
 def checklongbaseline(ms):
@@ -302,6 +310,7 @@ def addcol(t, incol, outcol, write_outcol=False, dysco=False):
         logging.info('Adding column: ' + outcol)
         coldmi = t.getdminfo(incol)
         if dysco:
+            coldmi = dysco_dminfo(coldmi)
             coldmi['NAME'] = 'Dysco' + outcol
         else:
             coldmi['NAME'] = outcol
@@ -434,7 +443,7 @@ def removecolumn(msfile, colname):
     colnames = t.colnames()
     if colname in colnames:
         print('Removing ', colname, 'from ', msfile)
-        t.removecols(colname)
+        removecols(t, colname)
     t.close()
     return
 
@@ -554,6 +563,7 @@ def ddfbootstrapcorrection(mslist, incol, outcol, dysco=True):
             newdesc = pt.makecoldesc(outcol, desc)
             newdmi = t.getdminfo(incol)
             if dysco:
+                newdmi = dysco_dminfo(newdmi)
                 newdmi['NAME'] = 'Dysco' + outcol
             else:
                 newdmi['NAME'] = outcol
@@ -619,6 +629,8 @@ def main():
                         help='Adjust box rotation for the local north to ensure consistency between different pointings (True/False, default=True)',
                         type=ast.literal_eval, default=True)
     parser.add_argument('--nodysco', help='Do not dysco compress output', action='store_false')
+    parser.add_argument('--dysco-databitrate', help='Dysco bitrate of the visibilities (default 10)', type=int,
+                        choices=DYSCO_DATABITRATES, default=10)
     parser.add_argument('--split', help='Do not concat but keep 10 SB blocks', action='store_true')
     parser.add_argument('--aoflaggerbefore', help='Do an extra round of AOflagger on input data', action='store_true')
     parser.add_argument('--aoflaggerafter', help='Do an extra round of AOflagger on averaged output data',
@@ -709,6 +721,7 @@ def main():
 
     aoflagger = args['aoflaggerbefore']
     dysco = args['nodysco']
+    set_dysco_databitrate(args['dysco_databitrate'])
     split = args['split']  # ouput seperate ms for DDF pipeline
     clustercat = args['clustercat']  # 'image_dirin_SSD_m.npy.ClusterCat.npy'
 
@@ -925,7 +938,7 @@ def main():
                     # Append new column containing all sources
                     desc = t.getcoldesc(args['column'])
                     newdesc = pt.makecoldesc(colname, desc)
-                    newdmi = t.getdminfo(args['column'])
+                    newdmi = dysco_dminfo(t.getdminfo(args['column']))
                     newdmi['NAME'] = 'Dysco' + colname
                     t.addcols(newdesc, newdmi)
 
@@ -969,7 +982,7 @@ def main():
                 cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM '
             else:
                 cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM_FROM_IMAGING_WEIGHT '
-            cmd += 'msout.storagemanager=dysco '
+            cmd += dp3_dysco_args(None)
             cmd += 'msout=' + msout1 + ' '
             cmd += 'msin.datacolumn=%s ' % colname
             print(cmd)
@@ -985,7 +998,7 @@ def main():
                 else:
                     cmd += 'steps=[average] '
                 cmd += 'average.timestep=' + str(timestepavg) + ' average.freqstep=' + str(freqstepavg) + ' '
-                cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM msout.storagemanager=dysco '
+                cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM ' + dp3_dysco_args(None)
                 cmd += 'msout=' + msout2 + ' '
                 cmd += 'msin.datacolumn=%s ' % colname
                 print(cmd)
@@ -1083,7 +1096,7 @@ def main():
 
             cmd += 'msin.datacolumn=%s msin.missingdata=True ' % colname
             if dysco:
-                cmd += 'msout.storagemanager=dysco '
+                cmd += dp3_dysco_args(None)
             if args['onlyuseweightspectrum']:
                 cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM '
             else:
@@ -1118,7 +1131,7 @@ def main():
                         cmd += 'steps=[phaseshift,average] '
                 cmd += 'msin.datacolumn=%s msin.missingdata=True ' % colname
                 if dysco:
-                    cmd += 'msout.storagemanager=dysco '
+                    cmd += dp3_dysco_args(None)
                 if not dophaseshift:
                     cmd = cmd.replace('phaseshift,', '')
 
@@ -1177,7 +1190,7 @@ def main():
 
                 cmd = 'DPPP msin=' + currentmsoutconcat + ' msout=' + msout + ' msin.datacolumn=DATA '
                 if dysco:
-                    cmd += 'msout.storagemanager=dysco '
+                    cmd += dp3_dysco_args(None)
                 cmd += 'msin.weightcolumn=WEIGHT_SPECTRUM_SOLVE '
                 cmd += 'steps=[] ' + 'msin.startchan=' + str(chan) + ' '
                 cmd += 'msin.nchan=' + str(nchanperblock) + ' ' + 'msout=' + msout + ' '

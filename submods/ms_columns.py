@@ -8,7 +8,9 @@ import time
 import numpy as np
 from casacore.tables import makecoldesc, table, taql  # type: ignore
 
+from submods.dysco_settings import dysco_dminfo
 from submods.runtime_utils import run, terminal_print
+from submods.table_columns import removecols
 
 
 def mscolexist(ms, colname):
@@ -47,74 +49,6 @@ def mscolexist(ms, colname):
     else:
         exist = False  # ms does not exist
     return exist
-
-
-def create_phase_slope(inmslist, incol='DATA', outcol='DATA_PHASE_SLOPE',
-                       ampnorm=False, dysco=False, testscfactor=1., crosshandtozero=True):
-    """
-    Creates a new column to solve for a phase slope from.
-
-    Parameters
-    ----------
-    inmslist : list
-        list of input measurement sets.
-    incol : str
-        name of the input column to copy (meta)data from.
-    outcol : str
-        name of the output column that will be created.
-    ampnorm : bool
-        If True, only takes phases from the input visibilities and sets their amplitude to 1.
-    dysco : bool
-        dysco compress the output column.
-    testscfactor : float, optional
-        Scale factor applied to adjacent-channel phase differences.
-    crosshandtozero : bool, optional
-        Set cross-hand correlations to zero in the output column.
-
-    Returns
-    -------
-    None
-    """
-    if not isinstance(inmslist, list):
-        inmslist = [inmslist]
-    for ms in inmslist:
-        with table(ms, readonly=False, ack=True) as t:
-            if outcol not in t.colnames():
-                terminal_print('Adding', outcol, 'to', ms)
-                desc = t.getcoldesc(incol)
-                newdesc = makecoldesc(outcol, desc)
-                newdmi = t.getdminfo(incol)
-                if dysco:
-                    newdmi['NAME'] = 'Dysco' + outcol
-                else:
-                    newdmi['NAME'] = outcol
-                t.addcols(newdesc, newdmi)
-            data = t.getcol(incol)
-            dataslope = np.copy(data)
-            for ff in range(data.shape[1] - 1):
-                if ampnorm:
-                    dataslope[:, ff, 0] = np.copy(
-                        np.exp(1j * testscfactor * (np.angle(data[:, ff, 0]) - np.angle(data[:, ff + 1, 0]))))
-                    dataslope[:, ff, 3] = np.copy(
-                        np.exp(1j * testscfactor * (np.angle(data[:, ff, 3]) - np.angle(data[:, ff + 1, 3]))))
-                    if crosshandtozero:
-                        dataslope[:, ff, 1] = 0. * np.exp(1j * 0)
-                        dataslope[:, ff, 2] = 0. * np.exp(1j * 0)
-                else:
-                    dataslope[:, ff, 0] = np.copy(np.abs(data[:, ff, 0]) * np.exp(
-                        1j * testscfactor * (np.angle(data[:, ff, 0]) - np.angle(data[:, ff + 1, 0]))))
-                    dataslope[:, ff, 3] = np.copy(np.abs(data[:, ff, 3]) * np.exp(
-                        1j * testscfactor * (np.angle(data[:, ff, 3]) - np.angle(data[:, ff + 1, 3]))))
-                    if crosshandtozero:
-                        dataslope[:, ff, 1] = 0. * np.exp(1j * 0)
-                        dataslope[:, ff, 2] = 0. * np.exp(1j * 0)
-
-            # last freq set to second to last freq because difference reduces length of freq axis with one
-            dataslope[:, -1, :] = np.copy(dataslope[:, -2, :])
-            t.putcol(outcol, dataslope)
-
-        del data, dataslope
-    return
 
 
 def stackwrapper(inmslist: list, msout_prefix: str = 'stack', column_to_normalise: str = 'DATA') -> None:
@@ -160,78 +94,6 @@ def stackwrapper(inmslist: list, msout_prefix: str = 'stack', column_to_normalis
     return msout_stacks, mss_timestacks
 
 
-def create_weight_spectrum_modelratio(inmslist, outweightcol, updateweights=False,
-                                      originalmodel='MODEL_DATA', newmodel='MODEL_DATA_PHASE_SLOPE', backup=True):
-    """
-    Create a weight column and optionally update it from model ratios.
-
-    Parameters
-    ----------
-    inmslist : str or list of str
-        Measurement Set path or paths.
-    outweightcol : str
-        Output weight-column name.
-    updateweights : bool, optional
-        Scale weights using the two model
-        columns when available.
-    originalmodel : str, optional
-        Original model-column name.
-    newmodel : str, optional
-        Replacement model-column name.
-    backup : bool, optional
-        Preserve the source weights in a backup column.
-
-    Returns
-    -------
-    None
-        Measurement Sets are modified in place.
-    """
-    if not isinstance(inmslist, list):
-        inmslist = [inmslist]
-    stepsize = 1000000
-    for ms in inmslist:
-        with table(ms, readonly=False, ack=True) as t:
-            weightref = 'WEIGHT_SPECTRUM'
-            if 'WEIGHT_SPECTRUM_SOLVE' in t.colnames():
-                weightref = 'WEIGHT_SPECTRUM_SOLVE'  # for LoTSS-DR2 datasets
-            if backup and ('WEIGHT_SPECTRUM_BACKUP' not in t.colnames()):
-                #desc = t.getcoldesc(weightref)
-                #desc['name'] = 'WEIGHT_SPECTRUM_BACKUP'
-                #t.addcols(desc)
-                addcol(t, weightref, 'WEIGHT_SPECTRUM_BACKUP', write_outcol=True) 
-            if outweightcol not in t.colnames():
-                terminal_print('Adding', outweightcol, 'to', ms, 'based on', weightref)
-                #desc = t.getcoldesc(weightref)
-                #desc['name'] = outweightcol
-                #t.addcols(desc)
-                addcol(t, weightref, outweightcol)
-            # os.system('DP3 msin={ms} msin.datacolumn={weightref} msout=. msout.datacolumn={outweightcol} steps=[]')
-            if t.nrows() < stepsize: stepsize = t.nrows()  # if less than stepsize rows, do not loop
-            for row in range(0, t.nrows(), stepsize):
-                terminal_print("Doing {} out of {}, (step: {})".format(row, t.nrows(), stepsize))
-                weight = t.getcol(weightref, startrow=row, nrow=stepsize, rowincr=1).astype(np.float64)
-                if updateweights and originalmodel in t.colnames() and newmodel in t.colnames():
-                    model_orig = t.getcol(originalmodel, startrow=row, nrow=stepsize, rowincr=1).astype(np.complex256)
-                    model_new = t.getcol(newmodel, startrow=row, nrow=stepsize, rowincr=1).astype(np.complex256)
-
-                    model_orig[:, :, 1] = model_orig[:, :, 0]  # make everything XX/RR
-                    model_orig[:, :, 2] = model_orig[:, :, 0]  # make everything XX/RR
-                    model_orig[:, :, 3] = model_orig[:, :, 0]  # make everything XX/RR
-                    model_new[:, :, 1] = model_new[:, :, 0]  # make everything XX/RR
-                    model_new[:, :, 2] = model_new[:, :, 0]  # make everything XX/RR
-                    model_new[:, :, 3] = model_new[:, :, 0]  # make everything XX/RR
-                else:
-                    model_orig = 1.
-                    model_new = 1.
-                terminal_print('Mean weights input', np.nanmean(weight))
-                terminal_print('Mean weights change factor', np.nanmean((np.abs(model_orig)) ** 2))
-                t.putcol(outweightcol, (weight * (np.abs(model_orig / model_new)) ** 2).astype(np.float64), startrow=row,
-                         nrow=stepsize, rowincr=1)
-                # print(weight.shape, model_orig.shape)
-        terminal_print()
-        del weight, model_orig, model_new
-
-
 def addcol(t, incol, outcol, write_outcol=False, dysco=False):
     """
     Adds a new column to a table by copying the description and data from an existing column.
@@ -260,6 +122,7 @@ def addcol(t, incol, outcol, write_outcol=False, dysco=False):
         logging.info('Adding column: ' + outcol)
         coldmi = t.getdminfo(incol)
         if dysco:
+            coldmi = dysco_dminfo(coldmi)
             coldmi['NAME'] = 'Dysco' + outcol
         else:
             coldmi['NAME'] = outcol
@@ -556,6 +419,7 @@ def create_phasediff_column(inmslist, incol='DATA', outcol='DATA_CIRCULAR_PHASED
                 newdesc = makecoldesc(outcol, desc)
                 newdmi = t.getdminfo(incol)
                 if dysco:
+                    newdmi = dysco_dminfo(newdmi)
                     newdmi['NAME'] = 'Dysco' + outcol
                 else:
                     newdmi['NAME'] = outcol
@@ -626,6 +490,7 @@ def create_phase_column(inmslist, incol='DATA', outcol='DATA_PHASEONLY', dysco=T
                 newdesc = makecoldesc(outcol, desc)
                 newdmi = t.getdminfo(incol)
                 if dysco:
+                    newdmi = dysco_dminfo(newdmi)
                     newdmi['NAME'] = 'Dysco' + outcol
                 else:
                     newdmi['NAME'] = outcol
@@ -656,4 +521,4 @@ def remove_column_ms(mslist, colname):
 
     for ms in mslist:
         with table(ms, readonly=False, ack=False) as ts:
-            ts.removecols(colname)
+            removecols(ts, colname)

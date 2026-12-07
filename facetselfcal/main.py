@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from functools import wraps
 from pathlib import Path
 
@@ -73,13 +74,22 @@ import tables
 from astropy.io import fits
 from astropy.table import Table
 from casacore.tables import table  # type: ignore
+from astropy.wcs import FITSFixedWarning
+
+# astropy reports every FITS header keyword it fixes when it makes a WCS (for example 'datfix' setting
+# MJD-OBS from DATE-OBS). The fixes are harmless and the warnings flood the output.
+warnings.filterwarnings('ignore', category=FITSFixedWarning)
 
 # Required for running with relative imports
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 
-from arguments import option_parser
+from arguments import build_parser, option_parser
+from facetselfcal.report_server import ReportServer
 
+from submods.dysco_settings import dp3_dysco_args, set_dysco_databitrate
+from submods.fits_compression import compress_fits_images
+from submods.h5_helpers.h5_compression import compress_h5_directory, compress_h5parms
 from submods.fair_log.config import add_config_to_h5, add_version_to_h5
 from submods.h5_helpers.flagging import (flag_bad_amps, flaghighamps,
                                          flaghighamps_fulljones, flaglowamps,
@@ -96,7 +106,6 @@ from submods.h5_helpers.modify_amplitude import (get_median_amp,
                                                  normslope_withmatrix)
 from submods.h5_helpers.modify_delay import fix_delayreference
 from submods.h5_helpers.modify_phase import (fix_phasereference,
-                                             makephaseCDFh5_h5merger,
                                              makephasediffh5,
                                              phasediffh5_to_linear)
 from submods.h5_helpers.modify_rotation import (fix_rotationmeasurereference,
@@ -107,7 +116,8 @@ from submods.h5_helpers.modify_rotation import (fix_rotationmeasurereference,
 from submods.h5_helpers.modify_tec import fix_tecreference
 from submods.h5_helpers.multidir_h5 import is_multidir, same_weights_multidir
 from submods.h5_helpers.multidir_merge import (
-    copy_over_solutions_from_skipped_directions, merge_splitted_h5_ordered)
+    copy_over_solutions_from_skipped_directions, fill_skipped_directions,
+    merge_splitted_h5_ordered)
 from submods.h5_helpers.nan_values import (remove_nans,
                                            removenans_amplitude_leakage,
                                            removenans_fulljones)
@@ -125,13 +135,28 @@ from submods.source_selection.phasediff_output import GetSolint
 from submods.source_selection.phasediff_output import \
     generate_csv as generate_phasediff_csv
 from submods.source_selection.selfcal_selection import get_images_solutions
+from submods.run_control import (UPDATE_SETTINGS, apply_stop_request, config_value, continue_options,
+                                  fill_stop_from_restart_state, flag_value, flag_values, option_value_error,
+                                  parse_settings_update, raw_config_values, rename_handled, request_files,
+                                  save_restart_state, setting_error,
+                                  settings_config_path, settings_config_text, stop_request_files,
+                                  write_restart_command, write_restart_next)
+from submods.auto_niter import (niter_check, wsclean_logfile, update_niter, restart_niter,
+                                restart_settings_check, niter_max)
+from submods.wsclean_memory import decide_in_memory, in_memory_verified
 from submods.runtime_utils import (_log_machine_info, _run_predict_command,
                                    allocated_cpu_count,
                                    _track_resource_phase,
+                                   _track_resource_step,
+                                   set_resource_phase,
                                    _with_run_directory_lock,
                                    get_resource_monitor, print_title, run,
                                    set_logger, set_resource_monitor,
                                    terminal_print)
+
+# step names for the live status text and the resource chart (functions of standalone modules)
+merge_h5 = _track_resource_step("Merge solutions")(merge_h5)
+compress_h5parms = _track_resource_step("Compress solutions")(compress_h5parms)
 from submods.ms_fixes import (fix_antenna_info_gmrt, fix_bad_weightspectrum,
                               fix_equidistant_times, fix_GMRT_weights,
                               fix_decreasing_frequencies, fix_interval_mismatch,
@@ -142,7 +167,7 @@ from submods.ms_fixes import (fix_antenna_info_gmrt, fix_bad_weightspectrum,
                               remove_flagged_data_startend,
                               remove_syspower, set_metadata_compression,
                               updateCrosshand)
-from submods.telescopes import (EVERYBEAM_TELESCOPES, describe_telescopes,
+from submods.telescopes import (describe_telescopes, everybeam_telescopes,
                                 group_by_telescope, is_mixed, meerkatcal_applied,
                                 mslist_of_telescope, pbcor_function_name,
                                 single_telescope, telescope_of,
@@ -173,7 +198,7 @@ from submods.h5_helpers.flagging import (  # noqa: F401
 from submods.h5_helpers.modify_amplitude import (  # noqa: F401
     copyovergain, reset_gains_noncore)
 from submods.h5_helpers.modify_phase import (  # noqa: F401
-    change_refant, copyoverscalarphase, makephaseCDFh5, reset_phase000)
+    change_refant, copyoverscalarphase, reset_phase000)
 from submods.image_utils import (  # noqa: F401
     max_area_of_island, model_images, rename_models)
 from submods.h5_helpers.general_utils import make_utf8  # noqa: F401
@@ -243,19 +268,18 @@ from submods.plotting import (check_large_timegaps_ms, check_noise_divergence,
 from submods.image_utils import (checkforzerocleancomponents,
                                  clean_up_images, findrms, fix_fpb_images,
                                  frequencies_from_models, get_image_size,
-                                 getimsize, groupskymodel, gzip_model_images,
+                                 getimsize, groupskymodel, gunzip_model_images, gzip_model_images,
                                  mask_region, mask_region_inv,
                                  modify_freqs_from_ms, removenegativefrommodel,
-                                 removeneNaNfrommodel)
+                                 removeneNaNfrommodel, sky_unit_models)
 from submods.ms_columns import (addcol, create_phase_column,
-                                create_phase_slope, create_phasediff_column,
+                                create_phasediff_column,
                                 create_weight_spectrum,
-                                create_weight_spectrum_modelratio,
                                 remove_column_ms, stackwrapper)
 from submods.beam import beamcor_and_lin2circ, set_beamcor
 from submods.model_columns import (create_empty_fitsimage,
                                    create_MODEL_DATA_PDIFF, predictsky,
-                                   remove_model_columns,
+                                   remove_model_columns, remove_wrnnls_scratch_columns,
                                    set_constant_model_column,
                                    set_DDE_predict_skymodel_solve,
                                    set_modelstoragemanager,
@@ -263,18 +287,24 @@ from submods.model_columns import (create_empty_fitsimage,
 from submods.input_checks import (check_antenna_factors, check_applyfacetbeam,
                                   check_equidistant_freqs,
                                   check_faradayrotation_basis,
+                                  check_treemf_fr,
                                   check_for_highmem_longsolint,
                                   check_if_ms_exists, check_pointing_centers,
                                   check_valid_ms, inputchecker)
 from submods.imaging_params import (autodetect_highDR, calculate_restoringbeam,
-                                    makemaskthresholdlist, multiscale_trigger,
+                                    mask_threshold_lists, multiscale_trigger,
                                     niter_from_imsize, set_channelsout,
                                     set_fitsmask_restart, set_fitspectralpol,
                                     auto_tapertukey_blocker,
                                     update_channelsout, update_fitsmask,
                                     update_fitspectralpol, update_tapertukey,
-                                    update_uvmin, update_ddpsfgrid)
-from submods.facet_directions import (add_bright_source_to_catalog,
+                                    update_uvmin, auto_wrnnls_blocker, update_ddpsfgrid,
+                                    warn_low_weight_channels,
+                                    update_wrnnls, wrnnls_island_min_dr,
+                                    ensure_wrnnls_ddpsfgrid)
+from submods import wrnnls, wrnnls_driver
+from submods.facet_directions import (remove_previous_run_directions,
+                                      add_bright_source_to_catalog,
                                       add_peak_total_flux_to_catalog,
                                       add_source_to_catalog,
                                       auto_determine_extractregion,
@@ -287,6 +317,7 @@ from submods.facet_directions import (add_bright_source_to_catalog,
                                       parse_facetdirections,
                                       update_calibration_error_catalog,
                                       write_compactsource_flux,
+                                      write_cycle_directions,
                                       write_ds9_regions)
 from submods.ms_info import (check_phaseup_station, checklongbaseline,
                              choose_refant_from_ms, get_frequencies_from_ms,
@@ -324,7 +355,7 @@ from submods.flagging import (aoflagger_column, clip_DATA,
 # Modules
 from facetselfcal.plotting.plot_single_solution import plot_single_solution
 from submods.losoto_helpers import create_losoto_delayparset, create_losoto_fastphaseparset, create_losoto_FRparset, create_losoto_FRparsetplotfit, create_losoto_tecandphaseparset, create_losoto_rotationparset, tecandphaseplotter, create_losoto_tecparset, create_losoto_flag_apgridparset, create_losoto_bandpassparset, create_losoto_mediumsmoothparset, create_losoto_flag_ap_only
-from submods.treemf.command import treemf_command, treemfphasediff_command
+from submods.treemf.command import facet_dirs, treemf_command, treemfphasediff_command
 
 # Set logger
 os.makedirs('logs', exist_ok=True) 
@@ -338,8 +369,13 @@ logger.setLevel(logging.DEBUG)
 set_logger(logger)  # run() in submods.runtime_utils logs via this logger
 
 _REPORT_RUN_INITIALIZED = False
+_HTML_REPORT_SERVER = None
+# --html-mirror directory (absolute), or None; the report is copied there after every refresh
+_HTML_MIRROR = None
 # set when --stop-noise-increase-factor stopped selfcal; shown in the final HTML report
 _NOISE_DIVERGENCE_MESSAGE = None
+# last cycle when a misc/stop request ended self-calibration (see submods/run_control.py), else None
+_STOP_REQUEST_CYCLE = None
 
 _RUN_MODE_MARKER = "facetselfcal_mode.txt"
 _RUN_MODES = frozenset(("bandpass", "DDE", "standard", "meerkatcal", "vlacal"))
@@ -439,13 +475,23 @@ def _ensure_run_mode_marker(run_directory, requested_mode):
 try:
     from .monitor import ResourceMonitor
     from .resource_chart import COMMAND_MARKER
+    from .supervisor import RESTART_EXIT_CODE, is_supervised
 except ImportError:
     try:
         from monitor import ResourceMonitor
         from resource_chart import COMMAND_MARKER
+        from supervisor import RESTART_EXIT_CODE, is_supervised
     except ImportError:
         from facetselfcal.monitor import ResourceMonitor
         from facetselfcal.resource_chart import COMMAND_MARKER
+        from facetselfcal.supervisor import RESTART_EXIT_CODE, is_supervised
+
+
+class SettingsRestart(SystemExit):
+    """Ends this process so that the run continues in a new one with updated settings."""
+
+    def __init__(self):
+        super().__init__(RESTART_EXIT_CODE)
 
 
 def _configure_selfcal_log(start):
@@ -487,16 +533,26 @@ def _configure_selfcal_log(start):
     logger.addHandler(file_handler)
 
 
-def _write_full_config(settings):
+def _write_full_config(settings, resolved=True):
     """Write the run settings to ``full_config.txt`` as ``key = value`` lines.
 
     Called at startup, so a run that fails early still leaves a record, and
     again after automatic settings have been resolved. The file is read by the
     HTML report and copied into the merged h5parms.
+
+    Parameters
+    ----------
+    settings : dict
+        Run settings.
+    resolved : bool, optional
+        False for the startup write, which still holds defaults that basicsetup
+        replaces (solve lists, imsize, ...); written as ``settings_resolved`` so
+        the HTML report does not present those defaults as the run's settings.
     """
     with open("full_config.txt", "w") as file:
         for key, value in settings.items():
             file.write(f"{key} = {value}\n")
+        file.write(f"settings_resolved = {bool(resolved)}\n")
 
 
 def _log_command_line():
@@ -819,9 +875,18 @@ def logbasicinfo(args, fitsmask, mslist, version, inputsysargs):
     logger.info('Imsize:                    ' + str(args['imsize']))
     logger.info('Pixelscale [arcsec]:       ' + str(args['pixelscale']))
     logger.info('Niter:                     ' + str(args['niter']))
+    logger.info('Auto niter:                ' + str(args['auto_niter']))
+    if args['auto_niter']:
+        logger.info('Auto niter max:            ' + str(niter_max(dict(args, niter_start=args['niter']))))
     logger.info('Uvmin:                     ' + str(args['uvmin']))
     logger.info('Auto Tukey taper:          ' + str(args['auto_tapertukey']))
     logger.info('Solve imaging weights:     ' + str(args['solve_imaging_weights']))
+    logger.info('Auto WR-NNLS:              ' + str(args['auto_wrnnls']))
+    if args['auto_wrnnls']:
+        logger.info('WR-NNLS min DR:            ' + ('default' if args['wrnnls_min_dr'] is None
+                                                      else str(args['wrnnls_min_dr'])))
+        logger.info('WR-NNLS multi-scale model: ' + str(args['wrnnls_multiscale']))
+        logger.info('WR-NNLS centred PSF:        ' + str(args['wrnnls_centre_psf']))
     logger.info('Auto dd-psf-grid:          ' + str(args['auto_ddpsfgrid']))
     logger.info('Multiscale:                ' + str(args['multiscale']))
     logger.info('Beam correction:           ' + str(args['beamcor']))
@@ -1010,6 +1075,7 @@ def write_facet_directions(catalogfile, freq, facetdirections = 'directions.txt'
             f.write(line)
 
 
+@_track_resource_step("Direction finding (error maps)")
 def auto_direction(selfcalcycle=0, freq=150e6, pixelscale=None, imsize=None, telescope=None, imagename=None, idg=None, channelsout=None):
     """
     Automatically determines and processes calibration directions for self-calibration cycles.
@@ -1263,9 +1329,19 @@ def auto_direction(selfcalcycle=0, freq=150e6, pixelscale=None, imsize=None, tel
 
     if len(catalog_list) == 0:
         terminal_print('No artifact sources found in any catalog')
+        Path(outputcatalog).unlink(missing_ok=True) # remove stale catalog from an earlier run
         empty_catalog = True
     else:
         empty_catalog = False
+
+    # add very bright sources to catalog to ensure they are included
+    # (the error map misses bright sources on diffuse emission, the open map stays positive there)
+    # done before the padding below so that padded directions keep their distance from the bright sources
+    if selfcalcycle > 0 and empty_catalog: # do nothing since no no artifact sources are found (maybe the image is close to perfect)
+       terminal_print('No artifact sources found, it seems the image quality is very good') # bright sources are already in the previous catalog, which is copied below
+    else:
+       if add_bright_source_to_catalog(outputcatalog, outputfluxcatalog, freq) > 0:
+           empty_catalog = False # the catalog is created from the bright sources if no artifact sources were found
 
     # check if just one/two sources were found in catalog in selfcalcycle 0
     if selfcalcycle == 0 and not empty_catalog:
@@ -1282,12 +1358,6 @@ def auto_direction(selfcalcycle=0, freq=150e6, pixelscale=None, imsize=None, tel
    
     #if False: # set to True for testing so see if add_source_to_catalog works 
     #    add_source_to_catalog(outputcatalog, outputfluxcatalog, distance=distance)  
-
-    # add very bright sources to catalog to ensure they are included
-    if selfcalcycle > 0 and empty_catalog: # do nothing since no no artifact sources are found (maybe the image is close to perfect)
-       terminal_print('No artifact sources found, it seems the image quality is very good') # do nothing because outputcatalog does not exist, so we cannot add bright sources to it, but this is also not needed since the image quality is already very good
-    else:
-       add_bright_source_to_catalog(outputcatalog, outputfluxcatalog, freq)
 
     # update the artifact catalog (keep only N-brightest, remove closely seperated sources, merge with previous catalog)
     if not empty_catalog: 
@@ -1754,27 +1824,103 @@ def create_residual_data_column(mslist, imagebasename, pixsize, imsize,
                   parallelgridding=parallelgridding)
      
     # write new data column with residuals
-    for ms in mslist:
-        # check if outcol exists, if not create it with DP3
-        with table(ms, ack=False) as t:
-            colnames = t.colnames()
-        if outcol not in colnames:
-            cmd = 'DP3 msin=' + ms + ' msout=. steps=[] msout.datacolumn=' + outcol + ' '
-            cmd += 'msin.datacolumn=' + datacolumn + ' '
-            if dysco:
-                cmd += 'msout.storagemanager=dysco '
-                cmd += 'msout.storagemanager.weightbitrate=16 '
-            terminal_print('Command:', cmd)
-            run(cmd)
-        t = table(ms, readonly=False, ack=False)
-        if t.nrows() < stepsize: stepsize = t.nrows()
-        for row in range(0, t.nrows(), stepsize):
-            terminal_print("Doing {} out of {}, (step: {})".format(row, t.nrows(), stepsize))
-            data = t.getcol(datacolumn, startrow=row, nrow=stepsize, rowincr=1)
-            model = t.getcol('MODEL_DATA', startrow=row, nrow=stepsize, rowincr=1)
-            t.putcol(outcol, data - model, startrow=row, nrow=stepsize, rowincr=1)
-        t.close()
+    wrnnls_driver.subtract_model_column(mslist, datacolumn, outcol, dysco=dysco, stepsize=stepsize)
     return
+
+
+class _MakeimageWrnnlsImager:
+    """WSClean runs of the WR-NNLS-CLEAN steps (submods/wrnnls_driver.py) through makeimage."""
+
+    def __init__(self, selfcalcycle, mslist, h5list, facetregionfile, settings):
+        self.selfcalcycle = selfcalcycle
+        self.mslist = mslist
+        self.h5list = h5list
+        self.facetregionfile = facetregionfile
+        self.settings = settings
+        # create_residual_data_column predicts with -apply-facet-solutions if there are solutions
+        self.applies_facet_solutions = len(h5list) > 0
+
+    def _sync_image_shift(self):
+        """makeimage takes the grid shift from args; the driver sets it in the first round with a shift."""
+        if self.settings.image_shift:
+            args['image_shift'] = self.settings.image_shift
+
+    def predict_subtract(self, modelbase, nchan, outcol):
+        """Predict the model images and write outcol = data - MODEL_DATA."""
+        self._sync_image_shift()
+        create_residual_data_column(self.mslist, modelbase, args['pixelscale'], args['imsize'], nchan,
+                                    single_dual_speedup=args['single_dual_speedup'], outcol=outcol,
+                                    dysco=args['dysco'], idg=False, h5list=self.h5list,
+                                    facetregionfile=self.facetregionfile,
+                                    disable_primary_beam=args['disable_primary_beam'],
+                                    parallelgridding=args['parallelgridding'])
+
+    def dirty_psf(self, base, shift, psfonly, dirtyonly=False):
+        """
+        Dirty images and PSFs of RESIDUAL_DATA with the weighting of the CLEAN (with ``dirtyonly`` the dirty
+        images only, with ``psfonly`` the full-size PSF only).
+        """
+        self._sync_image_shift()
+        makeimage(self.mslist, base, args['pixelscale'],
+                  args['imsize'], args['channelsout'], niter=0,
+                  robust=args['robust'], uvminim=args['uvminim'], uvmaxim=args['uvmaxim'], multiscale=False,
+                  fitspectralpol=0, automask=0, predict=False, removenegativecc=False, forced_imcol='RESIDUAL_DATA',
+                  parallelgridding=args['parallelgridding'], selfcalcycle=self.selfcalcycle,
+                  paralleldeconvolution=(args['paralleldeconvolution']
+                                         if args['ddpsfgrid'] and not psfonly and not dirtyonly else 0),
+                  h5list=self.h5list, facetregionfile=self.facetregionfile, DDEimaging=args['DDE'],
+                  disable_primarybeam_image=args['disable_primary_beam'],
+                  disable_primarybeam_predict=args['disable_primary_beam'],
+                  fulljones_h5_facetbeam=not args['single_dual_speedup'], dirtypsfonly=True,
+                  shift_override=shift, psfonly=psfonly, dirtyonly=dirtyonly)
+
+
+def prepare_wrnnls_imaging(selfcalcycle, mslist, h5list, facetregionfile, fitsmask=None):
+    """
+    Fit the positive model of the WR-NNLS-CLEAN sky model and subtract it from the data (--auto-wrnnls).
+
+    The steps are in submods/wrnnls_driver.prepare_wrnnls_imaging (shared with wsclean-wrnnls); here
+    the WSClean runs are done with makeimage and the settings are taken from the facetselfcal options.
+
+    Parameters
+    ----------
+    selfcalcycle : int
+        Selfcal cycle about to be imaged.
+    mslist : list of str
+        Measurement Sets of the run.
+    h5list : list of str
+        Merged h5parms applied in the imaging (DDE), empty for DI.
+    facetregionfile : str or None
+        Facet region file (DDE).
+    fitsmask : str or None
+        Clean mask of this imaging cycle (on the grid of the previous image); the automatic region is
+        limited to it.
+
+    Returns
+    -------
+    numpy.ndarray
+        Positive model per output channel (nchan, ny, nx), for makeimage(wrnnls_model=...).
+    """
+    if len(h5list) == 0:
+        h5list = []
+        facetregionfile = None
+    settings = wrnnls_driver.WrnnlsSettings(
+        channelsout=args['channelsout'], pixelscale=args['pixelscale'], imsize=args['imsize'],
+        ddpsfgrid=args['ddpsfgrid'], ds9region=args['wrnnls_region'], multiscale=args['wrnnls_multiscale'],
+        gridshift=args['wrnnls_gridshift'], centre_psf=args['wrnnls_centre_psf'],
+        island_min_dr=wrnnls_island_min_dr(mslist, args), image_shift=args.get('image_shift'),
+        # with facet solutions: fit the parts to the residual of the complete previous model (see wrnnls_driver)
+        residual_fit=bool(args['DDE']) and len(h5list) > 0,
+        facet_regions=facetregionfile if len(h5list) > 0 else None)
+    name = os.path.basename(args['imagename'])
+    xs = wrnnls_driver.prepare_wrnnls_imaging(
+        _MakeimageWrnnlsImager(selfcalcycle, mslist, h5list, facetregionfile, settings), settings, mslist,
+        prevbase=args['imagename'] + str(selfcalcycle - 1).zfill(3),
+        tag=name + str(selfcalcycle).zfill(3), prevtag=name + str(selfcalcycle - 1).zfill(3),
+        fitsmask=fitsmask)
+    if settings.image_shift:
+        args['image_shift'] = settings.image_shift
+    return xs
 
 
 # losotolofarbeam('P214+55_PSZ2G098.44+56.59.dysco.sub.shift.avg.weights.ms.archive_templatejones.h5', 'amplitude000', 'P214+55_PSZ2G098.44+56.59.dysco.sub.shift.avg.weights.ms.archive', inverse=False, useElementResponse=False, useArrayFactor=True, useChanFreq=True)
@@ -1790,6 +1936,7 @@ def create_residual_data_column(mslist, imagebasename, pixsize, imsize,
 # removestartendms('P227+53_PSZ2G088.98+55.07.dysco.sub.shift.avg.weights.ms.archive',starttime='19-Feb-2015/22:40:00.0')
 
 
+@_track_resource_step("Facet layout and DD sky model")
 def prepare_DDE(imagebasename, selfcalcycle, mslist,
                 DDE_predict='DP3', restart=False, disable_IDG_DDE_predict=True,
                 telescope='LOFAR', skyview=None, wscleanskymodel=None,
@@ -1841,6 +1988,10 @@ def prepare_DDE(imagebasename, selfcalcycle, mslist,
     if not restart and os.path.isfile('facet_regions/facets.reg'):
         shutil.copy('facet_regions/facets.reg',
                     'facet_regions/facets_' + str(selfcalcycle).zfill(3) + '.reg')
+    # Automatic direction finding writes directions/directions_NNN.txt itself; record
+    # the directions taken from --facetdirections in the same way (for the HTML report).
+    if not restart and not args['auto_directions'] and args['facetdirections'] is not None:
+        write_cycle_directions(args['facetdirections'], selfcalcycle)
     
     # testing
     #if solints is not None and isinstance(args['facetdirections'], str):
@@ -1979,6 +2130,9 @@ def prepare_DDE(imagebasename, selfcalcycle, mslist,
 
 
 # this version corrupts the MODEL_DATA column
+# solves and applycal mark themselves; the work around them (model and smoothing steps,
+# merging, flagging and plotting the solutions) shows as solution processing
+@_track_resource_phase("solutions")
 def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          soltypecycles_list, smoothnessconstraint_list,
                          smoothnessreffrequency_list, smoothnessspectralexponent_list,
@@ -2407,6 +2561,16 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          merge_all_in_one=merge_all_in_one,
                          propagate_weights=True, add_cs=True)
 
+        # lossless compression of the merged solutions and of the solve outputs merged into them,
+        # while the files are still in the page cache (only files in h5_solutions/, not user input)
+        if args['compress_h5']:
+            h5_dir = os.path.abspath('h5_solutions') + os.sep
+            h5_written = [parmdbmergename, parmdbmergename_pc,
+                          parmdbmergename.replace('selfcalcycle', 'addCS_selfcalcycle'),
+                          parmdbmergename_pc.replace('selfcalcycle', 'addCS_selfcalcycle')]
+            h5_written += [h5 for h5 in parmdbmergelist[msnumber] if os.path.abspath(h5).startswith(h5_dir)]
+            compress_h5parms(h5_written)
+
         if False:
             # testing only to check if merged H5 file is correct and makes a good image
             applycal(ms, parmdbmergename, msincol='DATA', msoutcol='CORRECTED_DATA', dysco=args['dysco'])
@@ -2478,6 +2642,24 @@ def dp3_version():
             pass
         _dp3_version_cache.append(version)
     return _dp3_version_cache[0]
+
+
+_wsclean_version_cache = []
+
+
+def wsclean_version():
+    """WSClean version as a tuple of ints, e.g. (3, 8); (0,) when it cannot be determined."""
+    if not _wsclean_version_cache:
+        version = (0,)
+        try:
+            out = subprocess.run(['wsclean', '--version'], capture_output=True, text=True, timeout=60).stdout
+            match = re.search(r'WSClean version (\d+)\.(\d+)(?:\.(\d+))?', out)
+            if match:
+                version = tuple(int(g) for g in match.groups() if g is not None)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _wsclean_version_cache.append(version)
+    return _wsclean_version_cache[0]
 
 
 _closurechi2_done = set()  # (MS, cycle) pairs for which the closure chi^2 was already added to a solve
@@ -2816,17 +2998,6 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         incol = 'DATA_PHASEONLY'
         modeldata = 'MODEL_DATA_PHASEONLY'
 
-    if soltype in ['phaseonly_slope', 'scalarphase_slope']:
-        create_phase_slope(ms, incol=incol, outcol='DATA_PHASE_SLOPE', ampnorm=True, dysco=dysco)
-        create_phase_slope(ms, incol='MODEL_DATA', outcol='MODEL_DATA_PHASE_SLOPE', ampnorm=True, dysco=dysco)
-        soltype = soltype.split('_slope')[0]
-        incol = 'DATA_PHASE_SLOPE'
-        modeldata = 'MODEL_DATA_PHASE_SLOPE'
-        # udpate weights according to weights * (MODEL_DATA/MODEL_DATA_PHASE_SLOPE)**2
-        create_weight_spectrum_modelratio(ms, 'WEIGHT_SPECTRUM_PM',
-                                          updateweights=True, originalmodel='MODEL_DATA',
-                                          newmodel='MODEL_DATA_PHASE_SLOPE', backup=True)
-
     if soltype in ['phaseonly', 'complexgain', 'fulljones', 'rotation+diagonal', 'amplitudeonly', \
                    'rotation+diagonalamplitude', 'rotation+diagonalphase', \
                    'faradayrotation+diagonal', 'faradayrotation+diagonalphase', \
@@ -2894,8 +3065,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         includesphase = False
 
     # figure out which weight_spectrum column to use
-    if soltypein in ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff',
-                     'phaseonly_slope', 'scalarphase_slope']:
+    if soltypein in ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff']:
         weight_spectrum = 'WEIGHT_SPECTRUM_PM'
     else:
         # --solve-imaging-weights, else check for WEIGHT_SPECTRUM_SOLVE from DR2 products
@@ -2970,6 +3140,10 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     # correlations (DP3 default datause=full), on circular data RR and LL (dual) are enough
     # (with solve_msinnchan it reads DATA_CIRCULAR_PHASEDIFF, which holds the phasor in XX and YY)
     pdiff_needs_full = soltypein == 'treemfphasediff' and solve_msinnchan == 'all' and is_linear_ms(ms)
+    # a treemf solve with --treemf-fr writes a rotation (linear data) or different RR and LL
+    # phases (circular data): later solves must not reduce the data to dual or single
+    treemf_fr_before = (soltype_list is not None and str(args.get('treemf_fr', 'none')) != 'none'
+                        and 'treemf' in soltype_list[0:soltypenumber])
     if soltype_list is not None:
         terminal_print(f"soltype_list slice: {soltype_list[0:soltypenumber]}")
         terminal_print('Solution type:', soltype, 'Solution type list:', soltype_list)
@@ -2991,7 +3165,8 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
                     and 'faradayrotation+scalar' not in soltype_list[0:soltypenumber] \
                     and 'faradayrotation+scalaramplitude' not in soltype_list[0:soltypenumber] \
                     and 'faradayrotation+scalarphase' not in soltype_list[0:soltypenumber] \
-                    and 'faradayrotation+diagonal' not in soltype_list[0:soltypenumber]:
+                    and 'faradayrotation+diagonal' not in soltype_list[0:soltypenumber] \
+                    and not treemf_fr_before:
                 cmd += 'ddecal.datause=dual '
             if soltype in ['scalarcomplexgain', 'scalaramplitude', \
                            'tec', 'tecandphase', 'scalarphase','tec+phase', \
@@ -3015,7 +3190,8 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
                     and 'faradayrotation+diagonal' not in soltype_list[0:soltypenumber] \
                     and 'complexgain' not in soltype_list[0:soltypenumber] \
                     and 'amplitudeonly' not in soltype_list[0:soltypenumber] \
-                    and 'phaseonly' not in soltype_list[0:soltypenumber]: \
+                    and 'phaseonly' not in soltype_list[0:soltypenumber] \
+                    and not treemf_fr_before:
                     cmd += 'ddecal.datause=single '
 
     cmd += 'msin.weightcolumn=' + weight_spectrum + ' '
@@ -3024,8 +3200,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     else:
         cmd += 'steps=[ddecal] ddecal.type=ddecal '
     if dysco:
-        cmd += 'msout.storagemanager=dysco '
-        cmd += 'msout.storagemanager.weightbitrate=16 '
+        cmd += dp3_dysco_args(16)
 
     modeldatacolumns_solve = []  # empty, will be filled below if applicable
     dir_id_kept = []  # empty, will be filled below if applicable
@@ -3342,7 +3517,14 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         
     
     if soltype == 'treemf':  # same arguments, solved by the Python treeMF solver instead of DP3
-        cmd = treemf_command(cmd, args)
+        treemf_dirs = None
+        if len(modeldatacolumns) > 1:  # direction-dependent: the facet directions of the solved columns
+            ncol = len(modeldatacolumns_solve) if len(modeldatacolumns_solve) > 0 else len(modeldatacolumns)
+            treemf_dirs = facet_dirs(ncol, dir_id_kept)
+            if treemf_dirs is None:
+                logger.warning('treemf: no facet direction coordinates for the ' + str(ncol)
+                               + ' model data columns (facet_regions/facetdirections.p)')
+        cmd = treemf_command(cmd, args, dirs=treemf_dirs)
     if soltypein == 'treemfphasediff':  # RM fit to RR conj(LL) by the Python treeMF solver
         # a temporary MS (solve_msinnchan) only has the phase-difference column
         cmd = treemfphasediff_command(cmd, args, pdiff_source_column if ms_tmp is None else None)
@@ -3352,6 +3534,23 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     logger.info('DP3 solve: ' + cmd)
     run(cmd)
 
+    if soltype == 'treemf':
+        with tables.open_file(parmdb) as H:
+            soltabs = list(H.root.sol000._v_groups.keys())
+            phase_axes = H.root.sol000.phase000.val.attrs['AXES'].decode() if 'phase000' in soltabs else ''
+        if 'rotationmeasure000' in soltabs:
+            # --treemf-fr on linear data: per-channel scalar phases and a rotationmeasure000
+            # soltab, the layout of DP3's faradayrotation+scalarphase solve
+            soltype = 'faradayrotation+scalarphase'
+        elif 'pol' in phase_axes.split(','):
+            # --treemf-fr on circular data: per-channel RR and LL phases (DP3's phaseonly layout)
+            soltype = 'phaseonly'
+            onepol = False
+        elif 'tec000' not in soltabs:
+            # third-order ionospheric term (--treemf-tec3): the solutions are per-channel phases
+            # in the scalarphase layout, checked, plotted and merged as scalarphase
+            soltype = 'scalarphase'
+
     if ms_tmp is not None:
         # remove the temporary MS
         terminal_print('Removing temporary MS:', ms_tmp)
@@ -3360,7 +3559,16 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     if selfcalcycle == 0 and soltypein in ["scalarphasediffFR", "scalarphasediff", "treemfphasediff"] and not args['phasediff_only']:
         shutil.copy(parmdb, parmdb + '.scbackup')
 
-    if (len(modeldatacolumns_solve) > 0) and (len(modeldatacolumns) != len(modeldatacolumns_solve)):
+    if (len(modeldatacolumns_solve) > 0) and (len(modeldatacolumns) != len(modeldatacolumns_solve)) \
+            and soltypein == 'treemf' and str(args.get('treemf_fr', 'none')) != 'none':
+        # --treemf-fr: copy the closest solved direction into each skipped one on the solver's own
+        # soltabs (a rotationmeasure000 would become fulljones in the merge route below, and
+        # per-direction fulljones tables cannot be merged back into one h5parm)
+        update_sourcedir_h5_dde(parmdb, 'facet_regions/facetdirections.p', dir_id_kept=dir_id_kept)
+        shutil.copy(parmdb, parmdb + '.backup')
+        fill_skipped_directions(parmdb, 'facet_regions/facetdirections.p', dir_id_kept)
+        update_sourcedirname_h5_dde(parmdb, modeldatacolumns)
+    elif (len(modeldatacolumns_solve) > 0) and (len(modeldatacolumns) != len(modeldatacolumns_solve)):
         # fix coordinates otherwise h5merge will merge all directions into one when add_directions is done (as all coordinates are the same up to this point)
         update_sourcedir_h5_dde(parmdb, 'facet_regions/facetdirections.p', dir_id_kept=dir_id_kept)
 
@@ -3463,11 +3671,6 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             run('losoto ' + parmdb + ' ' + create_losoto_FRparsetplotfit(ms, refant=findrefant_core(parmdb, telescope=telescope),
                                                                      outplotname=outplotname))
         force_close(parmdb)
-
-    if incol == 'DATA_PHASE_SLOPE':
-        terminal_print('Manually updating H5 to get the cumulative phase')
-        # makephaseCDFh5(parmdb)
-        makephaseCDFh5_h5merger(parmdb, ms, modeldatacolumns)
 
     if resetsols is not None and resetsols != 'all':
         # if resetsols == 'all' we postpone the reset to after the  autoauto_flag_antennas step further below
@@ -3771,8 +3974,7 @@ def run_blcal(mslist, selfcalcycle, h5list=None):
     imagebase = args['imagename'] + str(selfcalcycle).zfill(3)
     # predict the model of this cycle into MODEL_DATA, for all MSs together so the channel division is
     # the same as in the imaging (the model images were gzipped after the imaging)
-    for gz in glob.glob(imagebase + '-????-model*.fits.gz') + glob.glob(imagebase + '-model*.fits.gz'):  # also -model-pb (facet predict)
-        subprocess.run(['gunzip', '-f', gz], check=True)
+    gunzip_model_images(imagebase)  # also -model-pb (facet predict)
     channelsout = max(1, len(glob.glob(imagebase + '-????-model.fits')))
     if dde:
         # corrupted predict of all facets into MODEL_DATA (as for the residual data in the DDE imaging)
@@ -4082,8 +4284,7 @@ def remove_outside_box(mslist, imagebasename, pixsize, imsize,
                 cmd = 'DP3 msin=' + ms + ' msout=. steps=[] msout.datacolumn=' + outcol + ' '
                 cmd += 'msin.datacolumn=' + datacolumn + ' '
                 if dysco:
-                    cmd += 'msout.storagemanager=dysco '
-                    cmd += 'msout.storagemanager.weightbitrate=16 '
+                    cmd += dp3_dysco_args(16)
                 terminal_print('Command:', cmd)
                 run(cmd)
             t = table(ms, readonly=False, ack=False)
@@ -4210,7 +4411,8 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
               facet_beam_update_time=120,
               singlefacetpredictspeedup=True, forceimagingwithfacets=True,
               fulljones_h5_facetbeam=False, sharedfacetreads=False,
-              predict_maxms=None):
+              dirtypsfonly=False, wrnnls_model=None, shift_override=None, psfonly=False,
+              predict_maxms=None, dirtyonly=False):
     """
     Image Measurement Sets using WSClean or DDFacet.
 
@@ -4294,6 +4496,22 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         Apply FullJones solutions in facet beam.
     sharedfacetreads : bool, optional
         Share facet visibility reads.
+    dirtypsfonly : bool, optional
+        Only make dirty images and PSFs, with the given weighting, uv range and tapers but without
+        masks, multiscale or baseline averaging, and no predict; for the fit of WR-NNLS-CLEAN.
+    wrnnls_model : numpy.ndarray or None, optional
+        Positive model per output channel (--auto-wrnnls). The CLEAN is then of the data
+        minus this model; the model is restored into the images and added to the CLEAN model
+        before the predict.
+    shift_override : str or None, optional
+        WSClean -shift option for the imaging instead of the WR-NNLS grid shift (the dirty image
+        and PSF of the WR-NNLS fit, centred on the brightest source).
+    psfonly : bool, optional
+        With ``dirtypsfonly``: make only the full-size PSF, without the direction-dependent PSF
+        grid (-dd-psf-grid), for the coupling between the parts of the WR-NNLS region.
+    dirtyonly : bool, optional
+        With ``dirtypsfonly``: make only the dirty images, without PSF and without -dd-psf-grid (the
+        WR-NNLS run that determines the grid shift needs the peak of the dirty image only).
     predict_maxms : int or None, optional
         Only for the predict-only runs without the facet loop (--remove-outside-center): maximum
         number of MSs in one WSClean predict; with more MSs the predict is run per group of MSs
@@ -4309,9 +4527,10 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
     # the telescopes of the MSs imaged together. A run can combine telescopes; WSClean (EveryBeam)
     # then applies the beam of each MS, which is only possible if every telescope has a beam model.
     image_telescopes = unique_telescopes(mslist)
-    beam_supported = image_telescopes <= EVERYBEAM_TELESCOPES
+    beam_telescopes = everybeam_telescopes(mslist)
+    beam_supported = image_telescopes <= beam_telescopes
     has_lofar = 'LOFAR' in image_telescopes
-    if not beam_supported and len(image_telescopes) > 1 and image_telescopes & EVERYBEAM_TELESCOPES \
+    if not beam_supported and len(image_telescopes) > 1 and image_telescopes & beam_telescopes \
             and not (disable_primarybeam_image and disable_primarybeam_predict):
         terminal_print('No primary beam correction in WSClean for this combination of telescopes ('
                        + describe_telescopes(image_telescopes) + '): not all have a beam model in EveryBeam')
@@ -4328,11 +4547,12 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
     else:
         predict_inmodelcol = False
 
-    if '-shared-facet-reads' in subprocess.check_output(['wsclean'], text=True) and \
-       '-shared-facet-writes' in subprocess.check_output(['wsclean'], text=True):
-        sharedfacetreads = True
-    sharedfacetreads = False # for now force it to False
-    # it seems to slow the imaging down, instead of speed it up/bugs are present in older wsclean versions
+    # -shared-facet-reads/-writes crash in WSClean < 3.8; from 3.8 they speed up the facet predict
+    wsclean_help = subprocess.check_output(['wsclean'], text=True)
+    sharedfacetreads = wsclean_version() >= (3, 8) and '-shared-facet-reads' in wsclean_help \
+        and '-shared-facet-writes' in wsclean_help
+    # the per-facet DDE predicts can share one reordering of the MSs
+    reusereorder = '-reuse-reordered' in wsclean_help and '-save-reordered' in wsclean_help
     
     if args['modelstoragemanager'] == 'stokes_i':
         modelstoragemanagerwsclean = 'stokes-i' # because WSclean uses a different name than DP3
@@ -4357,10 +4577,12 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         mask_region(fitsmask, args['DS9cleanmaskregionfile_exclude'], fitsmask)
 
 
-    #if telescope != 'LOFAR' and not onlypredict and facetregionfile is not None:
-    #    nosmallinversion = True
-    if image_telescopes != {'LOFAR'}:
-        nosmallinversion = True  
+    # Full-resolution grid (-no-min-grid-resolution) for non-LOFAR data, and for facet imaging and facet
+    # predicts: with facets, the Nyquist grid (WSClean's default) makes aliasing ghosts of bright sources in
+    # the predict (also in the major cycles), compact features of ~2e-4 of the peak along the source's row
+    # and column. Costs about 10% in a facet predict and nothing measurable in facet imaging.
+    if image_telescopes != {'LOFAR'} or facetregionfile is not None:
+        nosmallinversion = True
 
     #  --- DI predict only without facets ---
     # for example to subtract region of sky for the --remove-outside-center option
@@ -4415,6 +4637,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             if args['modelstoragemanager'] is not None:
                 cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
 
+            cmd += wrnnls.wsclean_shift_for_model(imageout, mslist, args.get('image_shift'))
             if squarebox is None:
                 cmd += '-name ' + imageout + ' '
             else:
@@ -4486,9 +4709,9 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             else:
                 cmd += '-scalar-visibilities '  # scalar solutions
 
-        # EveryBeam has the (E)VLA beam only for TELESCOPE_NAME 'EVLA': historical VLA data ('VLA', CASA
-        # importvla) get no WSClean beam (WSClean stops with "telescope type VLA is not implemented") and
-        # the images are corrected afterwards with the AIPS VLA beam (VLA_pbcor)
+        # historical VLA data ('VLA', CASA importvla) get a WSClean beam only if the installed EveryBeam
+        # has the classic VLA beam (everybeam_telescopes); otherwise the images are corrected afterwards
+        # with the AIPS VLA beam (VLA_pbcor)
         if beam_supported:
             if not disable_primarybeam_predict:
                 cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
@@ -4497,6 +4720,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         if args['modelstoragemanager'] is not None:
             cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
 
+        cmd += wrnnls.wsclean_shift_for_model(imageout, mslist, args.get('image_shift'))
         if squarebox != 'keepall':
             cmd += '-name fits_images/box_' + os.path.basename(imageout) + ' '
         else:
@@ -4528,80 +4752,115 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         dirofinput = os.path.dirname(facetregionfile)
         if dirofinput == '':
             dirofinput = '.'
-        for facet_id, facet in enumerate(r):
-            r[facet_id:facet_id + 1].write(dirofinput + '/facet' + str(facet_id) + '.reg')  # split facet from region file
+        # These predicts apply no facet solutions. Without a beam in the predict, -model is not in sky
+        # units for an image made with facet solutions (it carries WSClean's facet normalisation, the
+        # mean |gain|^2 of the previous solutions), so predict from the -model-pb images instead.
+        facet_beam = singlefacetpredictspeedup and beam_supported and not disable_primarybeam_predict
+        predictbase = imageout
+        if DDE_predict == 'WSCLEAN' and not idg and not facet_beam:
+            predictbase = sky_unit_models(imageout)
+        # Every facet predict reads and reorders the same MSs; only the model region and the output
+        # column differ. Reorder once (-save-reordered) and let the next facets reuse those files
+        # (-reuse-reordered); the last facet lets WSClean remove them. This needs -facet-regions:
+        # WSClean then zeroes the reordered model files before each predict, so no facet model leaks
+        # into the next column.
+        nfacets = len(r)
+        reorder_tmpdir = 'wsclean_reorder_ddpredict'
+        reuse_reorder = reusereorder and singlefacetpredictspeedup and DDE_predict == 'WSCLEAN' and nfacets > 1
+        if reuse_reorder:
+            shutil.rmtree(reorder_tmpdir, ignore_errors=True)  # never reuse files of an interrupted run
+            os.makedirs(reorder_tmpdir)
+            terminal_print('DDE predict: reordering the MSs once and reusing it for', nfacets, 'facets')
+            logger.info('DDE predict: reordering the MSs once and reusing it for ' + str(nfacets) + ' facets')
+        try:
+            for facet_id, facet in enumerate(r):
+                r[facet_id:facet_id + 1].write(dirofinput + '/facet' + str(facet_id) + '.reg')  # split facet from region file
 
-            # step 2 mask outside of region file
-            if not singlefacetpredictspeedup:  # not needed, because WSClean will do the facet cutting
-                for model in model_images(imageout):
-                    modelout = 'fits_images/facet_' + os.path.basename(model)
-                    if DDE_predict == 'WSCLEAN':
-                        terminal_print('Model image:', model, 'Output model:', modelout)
-                        mask_region_inv(model, dirofinput + '/facet' + str(facet_id) + '.reg', modelout)
+                # step 2 mask outside of region file
+                if not singlefacetpredictspeedup:  # not needed, because WSClean will do the facet cutting
+                    for model in model_images(predictbase):
+                        modelout = 'fits_images/facet_' + os.path.basename(model)
+                        if DDE_predict == 'WSCLEAN':
+                            terminal_print('Model image:', model, 'Output model:', modelout)
+                            mask_region_inv(model, dirofinput + '/facet' + str(facet_id) + '.reg', modelout)
 
-            # step 3 predict with wsclean
-            cmd = 'wsclean -predict '
-            if args['ncpu_max_WSClean'] is not None:
-                cmd += '-j ' + str(args['ncpu_max_WSClean']) + ' '
-            if predict_inmodelcol:  # directly predict the right column name
-                cmd += '-model-column MODEL_DATA_DD' + str(facet_id) + ' '
-            if args['modelstoragemanager'] is not None:
-                cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
-            # if not usewgridder and not idg:
-            #  cmd += '-padding 1.8 '
-            if channelsout > 1:
-                cmd += '-channels-out ' + str(channelsout) + ' '
-                if args['gapchanneldivision']:
-                    cmd += '-gap-channel-division '
-            if idg:
-                cmd += '-gridder idg -idg-mode cpu '
-                if not disable_primarybeam_predict:
-                    if image_telescopes == {'LOFAR'}:
-                        cmd += '-grid-with-beam -use-differential-lofar-beam '
-                        cmd += '-beam-aterm-update ' + str(facet_beam_update_time) + ' '
-                # cmd += '-pol iquv '
-                cmd += '-pol i '
-                cmd += '-padding 1.8 '
-            else:
-                if usewgridder:
-                    cmd += '-gridder wgridder '
-                    cmd += '-wgridder-accuracy ' + str(args['wgridderaccuracy']) + ' '
-                    if nosmallinversion:
-                        cmd += '-no-min-grid-resolution '  # '-no-small-inversion '
-                if parallelgridding > 1:
-                    cmd += '-parallel-gridding ' + str(parallelgridding) + ' '
-
-            # NEW CODE FOR SPEEDUP
-            if singlefacetpredictspeedup:
-                cmd += '-facet-regions ' + dirofinput + '/facet' + str(facet_id) + '.reg' + ' '
-                if beam_supported:
+                # step 3 predict with wsclean
+                cmd = 'wsclean -predict '
+                if args['ncpu_max_WSClean'] is not None:
+                    cmd += '-j ' + str(args['ncpu_max_WSClean']) + ' '
+                if predict_inmodelcol:  # directly predict the right column name
+                    cmd += '-model-column MODEL_DATA_DD' + str(facet_id) + ' '
+                if args['modelstoragemanager'] is not None:
+                    cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
+                if reuse_reorder:
+                    if facet_id > 0:
+                        cmd += '-reuse-reordered '
+                    if facet_id < nfacets - 1:
+                        cmd += '-save-reordered '
+                    cmd += '-temp-dir ' + reorder_tmpdir + ' '
+                # if not usewgridder and not idg:
+                #  cmd += '-padding 1.8 '
+                if channelsout > 1:
+                    cmd += '-channels-out ' + str(channelsout) + ' '
+                    if args['gapchanneldivision']:
+                        cmd += '-gap-channel-division '
+                if idg:
+                    cmd += '-gridder idg -idg-mode cpu '
                     if not disable_primarybeam_predict:
-                        # check if -model-fpb.fits is there for image000 (in case image000 was made without facets)
-                        if selfcalcycle == 0:
-                            fix_fpb_images(imageout)    
-                        cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
-                        if has_lofar: cmd += '-use-differential-lofar-beam '
-                        if not fulljones_h5_facetbeam:
-                            # cmd += '-diagonal-visibilities ' # different XX and YY solutions
-                            cmd += '-scalar-visibilities '  # scalar solutions
+                        if image_telescopes == {'LOFAR'}:
+                            cmd += '-grid-with-beam -use-differential-lofar-beam '
+                            cmd += '-beam-aterm-update ' + str(facet_beam_update_time) + ' '
+                    # cmd += '-pol iquv '
+                    cmd += '-pol i '
+                    cmd += '-padding 1.8 '
+                else:
+                    if usewgridder:
+                        cmd += '-gridder wgridder '
+                        cmd += '-wgridder-accuracy ' + str(args['wgridderaccuracy']) + ' '
+                        if nosmallinversion:
+                            cmd += '-no-min-grid-resolution '  # '-no-small-inversion '
+                    if parallelgridding > 1:
+                        cmd += '-parallel-gridding ' + str(parallelgridding) + ' '
 
-                cmd += '-name ' + imageout + ' ' + msliststring
-            else:
-                cmd += '-name facet_' + imageout + ' ' + msliststring
+                # NEW CODE FOR SPEEDUP
+                if singlefacetpredictspeedup:
+                    cmd += '-facet-regions ' + dirofinput + '/facet' + str(facet_id) + '.reg' + ' '
+                    if beam_supported:
+                        if not disable_primarybeam_predict:
+                            # check if -model-fpb.fits is there for image000 (in case image000 was made without facets)
+                            if selfcalcycle == 0:
+                                fix_fpb_images(imageout)    
+                            cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
+                            if has_lofar: cmd += '-use-differential-lofar-beam '
+                            if not fulljones_h5_facetbeam:
+                                # cmd += '-diagonal-visibilities ' # different XX and YY solutions
+                                cmd += '-scalar-visibilities '  # scalar solutions
 
-            if DDE_predict == 'WSCLEAN':
-                terminal_print('DDE PREDICT STEP: ', cmd)
-                logger.info('DDE PREDICT STEP: ' + cmd)
-                _run_predict_command(cmd)
+                    cmd += wrnnls.wsclean_shift_for_model(predictbase, mslist, args.get('image_shift'))
+                    cmd += '-name ' + predictbase + ' ' + msliststring
+                else:
+                    cmd += wrnnls.wsclean_shift_for_model(predictbase, mslist, args.get('image_shift'))
+                    cmd += '-name facet_' + predictbase + ' ' + msliststring
 
-            # step 4 copy over to MODEL_DATA_DDX
-            for ms in mslist:
-                cmddppp = 'DP3 msin=' + ms + ' msin.datacolumn=MODEL_DATA msout=. steps=[] '
-                cmddppp += 'msout.datacolumn=MODEL_DATA_DD' + str(facet_id)
-                if DDE_predict == 'WSCLEAN' and not predict_inmodelcol:
-                    run(cmddppp)
-            modeldatacolumns_list.append('MODEL_DATA_DD' + str(facet_id))
+                if DDE_predict == 'WSCLEAN':
+                    terminal_print('DDE PREDICT STEP: ', cmd)
+                    logger.info('DDE PREDICT STEP: ' + cmd)
+                    _run_predict_command(cmd)
 
+                # step 4 copy over to MODEL_DATA_DDX
+                for ms in mslist:
+                    cmddppp = 'DP3 msin=' + ms + ' msin.datacolumn=MODEL_DATA msout=. steps=[] '
+                    cmddppp += 'msout.datacolumn=MODEL_DATA_DD' + str(facet_id)
+                    if DDE_predict == 'WSCLEAN' and not predict_inmodelcol:
+                        run(cmddppp)
+                modeldatacolumns_list.append('MODEL_DATA_DD' + str(facet_id))
+        finally:
+            if reuse_reorder:  # WSClean keeps the files when a predict fails or is interrupted
+                shutil.rmtree(reorder_tmpdir, ignore_errors=True)
+
+        if predictbase != imageout:  # remove the sky-unit copies of the -model-pb images
+            for model in glob.glob(predictbase + '-*model*.fits'):
+                Path(model).unlink(missing_ok=True)
         return modeldatacolumns_list
     #  --- end DDE predict only ---
 
@@ -4664,15 +4923,15 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             cmd += '-parallel-gridding ' + str(parallelgridding) + ' '
         if args['deconvolutionchannels'] > 0 and channelsout > 1:
             cmd += '-deconvolution-channels ' + str(args['deconvolutionchannels']) + ' '
-        if automask > 0.5:
+        if automask > 0.5 and not dirtypsfonly:
             cmd += '-auto-mask ' + str(automask) + ' -auto-threshold 0.5 '  # to avoid automask 0
-        if args['localrmswindow'] > 0:
+        if args['localrmswindow'] > 0 and not dirtypsfonly:
             cmd += '-local-rms-window ' + str(args['localrmswindow']) + ' '
 
-        if args['ddpsfgrid'] is not None:
+        if args['ddpsfgrid'] is not None and not psfonly and not dirtyonly:
             cmd += '-dd-psf-grid ' + str(args['ddpsfgrid']) + ' ' + str(args['ddpsfgrid']) + ' '
 
-        if multiscale:
+        if multiscale and not dirtypsfonly:
             # cmd += '-multiscale '+' -multiscale-scales 0,4,8,16,32,64 -multiscale-scale-bias 0.6 '
             # cmd += '-multiscale '+' -multiscale-scales 0,6,12,16,24,32,42,64,72,128,180,256,380,512,650 '
             cmd += '-multiscale '
@@ -4681,7 +4940,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 cmd += '-multiscale-max-scales ' + str(int(np.rint(np.log2(float(imsize)) - 3))) + ' '
             else:  # use value set by user
                 cmd += '-multiscale-max-scales ' + str(int(args['multiscalemaxscales'])) + ' '
-        if fitsmask is not None and fitsmask != 'nofitsmask':
+        if fitsmask is not None and fitsmask != 'nofitsmask' and not dirtypsfonly:
             if os.path.isfile(fitsmask):
                 shape = get_image_size(fitsmask)
                 if (shape[0] == int(imsize)) and (shape[1] == int(imsize)): # to allow for a restart with different imsize
@@ -4697,6 +4956,8 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             cmd += '-taper-inner-tukey ' + str(args['taperinnertukey']) + ' '
         if args['tapertukey'] is not None and uvmaxim is not None:  # WSClean applies it inside -maxuv-l
             cmd += '-taper-tukey ' + str(args['tapertukey']) + ' '
+        if dirtypsfonly and not dirtyonly:
+            cmd += '-make-psf-only ' if psfonly else '-make-psf '
 
         if (fitspectralpol > 0) and not (fullpol):
             cmd += '-save-source-list '
@@ -4720,14 +4981,16 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 cmd += '-pol iquv -join-polarizations '
             else:
                 cmd += '-pol i '
-            if len(h5list) == 0 and not args['groupms_h5facetspeedup']:  # only use baseline-averaging if there are no h5 facet-solutions
+            if len(h5list) == 0 and not args['groupms_h5facetspeedup'] and not dirtypsfonly:  # only use baseline-averaging if there are no h5 facet-solutions
                 # if not forceimagingwithfacets:
                 if facetregionfile is None: # do not allow baseline-averaging with facets
                     # facet imaging works with  baseline-averaging but is very slow/inefficient there is no speedup, rather an order of magnitude slow down
                     cmd += '-baseline-averaging ' + baselineav + ' '
             if usewgridder:
                 cmd += '-gridder wgridder '
-                cmd += '-wgridder-accuracy ' + str(args['wgridderaccuracy']) + ' '
+                # the fit of WR-NNLS-CLEAN needs a more accurate dirty image and PSF
+                wgridderaccuracy = min(args['wgridderaccuracy'], 1e-5) if dirtypsfonly else args['wgridderaccuracy']
+                cmd += '-wgridder-accuracy ' + str(wgridderaccuracy) + ' '
                 if nosmallinversion:
                     cmd += '-no-min-grid-resolution '  # '-no-small-inversion '
 
@@ -4774,22 +5037,54 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 cmd += '-apply-primary-beam '
 
 
+        if shift_override:  # WR-NNLS fit: dirty image and PSF centred on the brightest source
+            cmd += shift_override
+        elif args.get('image_shift'):  # WR-NNLS: brightest compact source on a pixel centre
+            cmd += args['image_shift']
         cmd += '-name ' + imageout + ' -scale ' + str(pixsize) + 'arcsec '
+        if not dirtypsfonly and not psfonly and niter > 0:  # --auto-niter after a restart: keep or reset the earlier run's niter
+            niter = restart_settings_check(cmd, imageout, selfcalcycle, niter, args)
         nmiter = args['nmiter']
         if isinstance(nmiter, list):  # one value per self-calibration cycle, the last one for later cycles
             nmiter = nmiter[min(selfcalcycle, len(nmiter) - 1)] if selfcalcycle is not None else nmiter[-1]
+        # keep the visibilities in memory instead of reordering to disk if they fit on this node;
+        # off by default; 'auto' only for a WSClean version in which -in-memory is known to be faster
+        inmemory_mode = str(args.get('wsclean_in_memory', 'False'))
+        if inmemory_mode == 'auto' and not in_memory_verified(wsclean_version()):
+            logger.info('WSClean -in-memory: no (not known to be faster for this WSClean version)')
+        if '-in-memory' in wsclean_help and (inmemory_mode == 'True' or (
+                inmemory_mode == 'auto' and in_memory_verified(wsclean_version()))):
+            imaging_mslist = mslist_concat if (args['groupms_h5facetspeedup'] and len(mslist) > 1
+                                               and facetregionfile is not None) else mslist
+            ddpsf_count = int(args['ddpsfgrid']) ** 2 if '-dd-psf-grid' in cmd and args['ddpsfgrid'] else 1
+            inmemory, inmemory_msg = decide_in_memory(
+                inmemory_mode, cmd, imaging_mslist, imsize, channelsout,
+                parallel_gridding=parallelgridding, ddpsf_count=ddpsf_count, parallel_reordering=4,
+                user_limit_gb=args.get('max_memory_GB'))
+            logger.info(inmemory_msg)
+            if inmemory:
+                cmd += '-in-memory '
         if args['groupms_h5facetspeedup'] and len(mslist) > 1 and facetregionfile is not None:
             msliststring_concat = ' '.join(map(str, mslist_concat))
             terminal_print('WSCLEAN IMAGING: ', cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat)
             logger.info('WSCLEAN IMAGING: ' + cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat)
-            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat)
+            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat,
+                logfile=None if dirtypsfonly else wsclean_logfile(imageout))
         else:
             terminal_print('WSCLEAN IMAGING: ', cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring)
             logger.info('WSCLEAN IMAGING: ' + cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring)
             #if imageout != 'imageDD_auto_003':
-            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring)
+            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring,
+                logfile=None if dirtypsfonly else wsclean_logfile(imageout))
+
+        if dirtypsfonly:  # dirty images and PSFs for WR-NNLS-CLEAN fit, nothing else to do
+            return None
 
         clean_up_images(imageout)
+
+        # WR-NNLS: add the restored positive model to the images of the core-subtracted CLEAN
+        if wrnnls_model is not None:
+            wrnnls.restore_wrnnls_images(imageout, channelsout, wrnnls_model)
 
         # do manual pbcor for MeerKAT/GMRT/VLA images if -applybeam or -apply-facet-beam was not used.
         # Only possible if all MSs share one correction (e.g. VLA + EVLA); an image that combines
@@ -4826,6 +5121,10 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
 
         # Remove NaNs from array (can happen if certain channels from channels-out are flagged, or from -apply-facet-beam far into the sidelobes)
         removeneNaNfrommodel(model_images(imageout))
+
+        # WR-NNLS: add the positive model to the CLEAN model (for the predicts)
+        if wrnnls_model is not None:
+            wrnnls.combine_wrnnls_models(imageout, channelsout, wrnnls_model)
 
         # Check is anything was cleaned. If not, stop the selfcal to avoid obscure errors later
         model_allzero = checkforzerocleancomponents(model_images(imageout))
@@ -4882,6 +5181,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 if args['modelstoragemanager'] is not None:
                     cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
 
+                cmd += wrnnls.wsclean_shift_for_model(imageout, mslist, args.get('image_shift'))
                 cmd += '-name ' + imageout + ' -scale ' + str(pixsize) + 'arcsec ' + msliststring
                 terminal_print('PREDICT STEP: ', cmd)
                 logger.info('PREDICT STEP: ' + cmd)
@@ -4967,7 +5267,7 @@ def solve_uvmin(ms):
     return args['uvmin_per_telescope'][telescope_of(ms)]
 
 
-def default_pixelscale(telescope, freq, mslist, LBA, longbaseline):
+def default_pixelscale(telescope, freq, LBA, longbaseline, vla_configuration=None):
     """
     Default pixel scale for imaging the data of one telescope.
 
@@ -4977,12 +5277,12 @@ def default_pixelscale(telescope, freq, mslist, LBA, longbaseline):
         Telescope name.
     freq : float
         Central frequency in Hz.
-    mslist : list of str
-        The MSs of this telescope (for the VLA array configuration).
     LBA : bool
         LOFAR LBA data.
     longbaseline : bool
         LOFAR data with international stations.
+    vla_configuration : str or None
+        VLA array configuration ('A', 'B', 'C' or 'D'), needed for the VLA and EVLA.
 
     Returns
     -------
@@ -5019,7 +5319,7 @@ def default_pixelscale(telescope, freq, mslist, LBA, longbaseline):
         return 0.35  # band5
     if telescope in ['EVLA', 'VLA']:
         # get the configuration
-        res_factor = {'A': 1.0, 'B': 3.0, 'C': 9.0, 'D': 27.0}[get_vla_maxconfiguration(mslist)]
+        res_factor = {'A': 1.0, 'B': 3.0, 'C': 9.0, 'D': 27.0}[vla_configuration]
         if freq > 50e6 and freq < 100e6:  # 4-band, 74 MHz centre
             return 6.0*res_factor
         elif freq > 200e6 and freq < 500e6:  # P-band, 350 MHz centre
@@ -5042,6 +5342,39 @@ def default_pixelscale(telescope, freq, mslist, LBA, longbaseline):
             return 0.01*res_factor
         return None
     return None
+
+
+def default_pixelscales_per_ms(mslist, LBA, longbaseline):
+    """
+    Default pixel scale of each MS, from its own telescope and central frequency.
+
+    Parameters
+    ----------
+    mslist : list of str
+        The MSs of the run.
+    LBA : bool
+        LOFAR LBA data.
+    longbaseline : bool
+        LOFAR data with international stations.
+
+    Returns
+    -------
+    dict
+        Telescope -> {central frequency in MHz: pixel scale in arcsec, or None if it cannot be
+        determined}. The VLA configuration is taken from all MSs of the VLA.
+    """
+    pixelscales = {}
+    for tel, group in group_by_telescope(mslist).items():
+        vla_configuration = get_vla_maxconfiguration(group) if tel in ['EVLA', 'VLA'] else None
+        for ms in group:
+            ms_freq = float(np.median(get_frequencies_from_ms(ms)))
+            pixelscales.setdefault(tel, {})[round(ms_freq / 1e6, 1)] = \
+                default_pixelscale(tel, ms_freq, LBA, longbaseline, vla_configuration)
+    return pixelscales
+
+
+# default Briggs robust of a run that combines telescopes, or bands of one telescope
+MULTIBAND_ROBUST = -0.5
 
 
 def default_robust(telescope, freq):
@@ -5173,20 +5506,27 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
             else:
                 args['uvminim'] = 10.  # MeerKAT/uGMRT/EVLA/ASKAP for example, and a mixed-telescope run
 
+    pixelscales = default_pixelscales_per_ms(mslist, LBA, longbaseline)
+    all_pixelscales = [value for values in pixelscales.values() for value in values.values()]
+    # a run that combines telescopes or bands of one telescope (for example MeerKAT UHF, L and S)
+    multiband = mixed_telescopes or len(set(all_pixelscales)) > 1
+
     if args['pixelscale'] is None:
-        # the finest pixel scale of the telescopes in the run (each from its own MSs and frequency)
-        pixelscales = {tel: default_pixelscale(tel, freq_telescope[tel], group, LBA, longbaseline)
-                       for tel, group in group_by_telescope(mslist).items()}
-        if any(value is None for value in pixelscales.values()):
-            terminal_print('pixelscale not set and cannot be determined for telescope',
-                           ', '.join(tel for tel, value in pixelscales.items() if value is None))
-            raise Exception('pixelscale not set and cannot be determined for telescope')
-        args['pixelscale'] = min(pixelscales.values())
-        if mixed_telescopes:
-            terminal_print('Default pixelscale per telescope:', pixelscales, '-> using', args['pixelscale'])
+        # the finest default pixel scale of the MSs, so a multi-band run gets that of its highest band
+        undetermined = ['%s (%.1f MHz)' % (tel, f) for tel, values in pixelscales.items()
+                        for f, value in values.items() if value is None]
+        if undetermined:
+            terminal_print('pixelscale not set and cannot be determined for', ', '.join(undetermined))
+            raise Exception('pixelscale not set and cannot be determined for ' + ', '.join(undetermined))
+        args['pixelscale'] = min(all_pixelscales)
+        if multiband:
+            terminal_print('Default pixelscale per telescope and central frequency [MHz]:', pixelscales,
+                           '-> using', args['pixelscale'])
 
     if args['robust'] is None:
-        args['robust'] = default_robust(telescope, freq) if not mixed_telescopes else -0.5
+        args['robust'] = default_robust(telescope, freq) if not multiband else MULTIBAND_ROBUST
+        if multiband:
+            terminal_print('Default robust for a run that combines bands or telescopes:', args['robust'])
 
 
     # if imsize is a filename (so a string) then read the imsize for there
@@ -5210,6 +5550,15 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
                 args['imsize'] = 1024 # default for MeerKAT when doing bandpass
             else:
                 args['imsize'] = 12000 # default for MeerKAT in DI auto mode 
+
+    # the input check lets long-baseline LOFAR data through without --imsize/--boxfile, but a default
+    # is set above only for HBA with --auto or --delaycal (and the check is skipped with --testing)
+    if args['imsize'] is None:
+        msg = ('Incomplete input detected, either boxfile or imsize is required (a default image size '
+               'is only set for LOFAR HBA long-baseline data with --auto or --delaycal, and for MeerKAT '
+               'with --auto without --DDE)')
+        terminal_print(msg)
+        raise Exception(msg)
 
     if args['paralleldeconvolution'] == 0: # means determine automatically
         if args['imsize'] > 1600 and telescopes & {'MeerKAT', 'GMRT'}:
@@ -5474,14 +5823,8 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
     else:
         outtarname = 'calibrateddata' + '.tar.gz'
 
-    maskthreshold_selfcalcycle = makemaskthresholdlist(args['maskthreshold'], args['stop'] + 1) # add extra in case of an extract step 
-    automaskthreshold_selfcalcycle = makemaskthresholdlist(args['automask_threshold'], args['stop'] + 1) # add one extra in case of an extract step
-
-
-    # ensure automaskthreshold_selfcalcycle is always smaller than maskthreshold_selfcalcycle
-    for selfcalcycle_id, mval in enumerate(maskthreshold_selfcalcycle):
-        if automaskthreshold_selfcalcycle[selfcalcycle_id] > mval:
-            automaskthreshold_selfcalcycle[selfcalcycle_id] = maskthreshold_selfcalcycle[selfcalcycle_id]
+    # per-cycle (auto-)mask thresholds, one extra in case of an extract step
+    maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
 
     # idgin = args['idg'] # store here as we update args['idg'] at some point to made image000 for selfcalcycle 0 in when --DDE is enabled
 
@@ -5534,6 +5877,8 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         args['multiscale'] = False   
     if args['update_uvmin'] is None:
         args['update_uvmin'] = False
+    if args['auto_niter'] is None:  # --auto switches it on unless --no-auto-niter is given
+        args['auto_niter'] = bool(args['auto'])
     if args['update_multiscale'] is None:
         args['update_multiscale'] = False
 
@@ -5541,6 +5886,7 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle, outtarname
 
 
+@_track_resource_step("Phase-difference statistic")
 def compute_phasediffstat(mslist, args, nchan='1953.125kHz', solint='10min'):
     """
     Compute phasediff statistics using circular standard deviations on the solutions of a scalarphasediff solve for
@@ -5694,130 +6040,185 @@ def setup_refant(mslist, args):
 ############## MAIN ###########
 ###############################
 
-def main():
+def _settings_update(cycle, stopping):
     """
-    Run the facet self-calibration command-line workflow.
+    Apply the settings update requests (misc/update_settings) at the end of a cycle.
+
+    The settings are checked as at a start: known options that may change during a run, values that
+    fit the option, and the options and input checks of a start with the new settings (on a copy).
+    A valid update is written with the settings of the config file in use to
+    misc/config_cycleNNN.txt, and misc/restart_next.json gives the facetselfcal parent process the
+    options that continue the run with the next cycle. An invalid request is renamed to .rejected
+    and the run continues unchanged.
+
+    Parameters
+    ----------
+    cycle : int
+        The cycle that has just finished.
+    stopping : bool
+        True when the run ends after this cycle: requests are then left for a restart.
 
     Returns
     -------
-    None
-        Processing follows the command-line arguments.
-
-        An offline HTML report is generated shortly after startup and refreshed
-        during and after processing.
+    tuple or None
+        (options of the new process, new config file) when the run continues in a new process.
     """
+    requests = request_files(Path.cwd(), _HTML_MIRROR, UPDATE_SETTINGS)
+    if not requests:
+        return None
 
-    global _REPORT_RUN_INITIALIZED
+    def report(level, message):
+        terminal_print(('WARNING: ' if level == 'warning' else '') + message)
+        getattr(logger, level)(message)
 
-    options = option_parser()
+    def reject(path, reason):
+        renamed = rename_handled(path, cycle, 'rejected', Path.cwd())
+        report('warning', 'Settings update {} not applied: {}{}'.format(
+            path, reason, '; renamed to {}'.format(renamed.name) if renamed else ''))
 
-    # Temporary warning
-    #if options.helperscriptspathh5merge is not None or options.helperscriptspath is not None:
-    #    print("WARNING: --helperscriptspath and --helperscriptspathh5merge are not being used anymore")
+    if stopping:
+        for path in requests:
+            report('warning', 'Settings update {} not applied: the run ends after cycle {}. Give the '
+                   'settings in the command that restarts the run, or keep the file: it is then applied '
+                   'at the end of the first cycle of the restart.'.format(path, cycle))
+        return None
+    if not is_supervised():
+        for path in requests:
+            reject(path, 'facetselfcal does not run under its parent process (the facetselfcal command or '
+                         'facetselfcal.py), which continues the run in a new process')
+        return None
 
-    # If a config file exists, then read the information. Priotise specified config over default.
-    if os.path.isfile(options.configpath):
-        config = options.configpath
-        terminal_print("A config file (%s) exists, using it. This contains:" % config)
-        parser = configparser.ConfigParser()
-        # Preserve upper case in options
-        parser.optionxform = str
-        with open(config) as f:
-            parser.read_string("[DEFAULT]\n" + f.read())
-        for k, v in parser["DEFAULT"].items():
-            terminal_print(f"{k} = {v}")
-            if k not in vars(options).keys():
-                raise KeyError(
-                    "Encountered invalid option {:s} in config file {:s}.".format(
-                        k, os.path.abspath(config)
-                    )
-                )
-            if os.path.exists(os.path.expanduser(v)):
-                setattr(options, k, v)
-            else:
-                setattr(options, k, ast.literal_eval(v))
-
-    global args
-    args = vars(options)
-    try:
-        requested_run_mode = _run_mode_from_args(args)
-        _ensure_run_mode_marker(Path.cwd(), requested_run_mode)
-    except ValueError as exc:
-        terminal_print("Cannot start facetselfcal: {}".format(exc))
-        raise SystemExit(2) from None
-
-    _configure_selfcal_log(args['start'])
-    _log_command_line()
-    _log_machine_info()
-    _prepare_html_overview(args['start'])
-
-    try:
-        resource_monitor = ResourceMonitor(interval=15.0, start_cycle=args['start'])
-        resource_monitor.start()
-        set_resource_monitor(resource_monitor)
-    except Exception as exc:
-        logger.warning("Could not start resource monitor: %s", exc)
-        set_resource_monitor(None)
-    
-    # telescope of each input MS (sorted like args['ms'] at the start of the run), for logging, the
-    # config file and the report (set before the first config write, so the report header shows the
-    # telescope photos from the start). Decisions use the telescope of the MSs they act on
-    # (telescope_of, unique_telescopes), since the MS list changes during the run (splitting,
-    # averaging, phase-up). Missing MSs are skipped here and reported by inputchecker.
-    args |= {'telescope': telescopes_of([ms for ms in sorted(args['ms']) if os.path.isdir(ms)])}
-    _write_full_config(args)
-    _REPORT_RUN_INITIALIZED = True
-
-    if args['stack']:
-        args['dysco'] = False  # no dysco compression allowed as multiple various steps violate the assumptions that need to be valid for proper dysco compression
-        args['metadata_compression'] = False  # no metadata compression allowed
-        args['noarchive'] = True
-    if args['skymodelsetjy']:
-        if args['setjy_method'] == 'casa':
-            args['dysco'] = False  # no dysco compression allowed as CASA does not work with dysco compression
-        args['modelstoragemanager'] = None  # no model compression: CASA cannot write it, and the polarised 3C286 model needs all four correlations
-    
-    global submodpath, datapath, facetselfcal_version
-    datapath = os.path.dirname(os.path.abspath(__file__))
-    submodpath = '/'.join(datapath.split('/')[0:-1])+'/submods'
-    # raise the open-file limit to the hard limit (inherited by DP3 and WSClean): an MS split at its time
-    # gaps gives many chunk MSs per WSClean call, each with ~30 open table files, and the usual soft limit
-    # of 1024 then stops WSClean with "Too many open files" (32 chunks of a VLA observation)
-    nofile_soft, nofile_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if nofile_soft != resource.RLIM_INFINITY and (nofile_hard == resource.RLIM_INFINITY or nofile_soft < nofile_hard):
-        # an unlimited hard limit cannot be used as soft limit (above the kernel nr_open): use a large value
-        nofile_target = nofile_hard if nofile_hard != resource.RLIM_INFINITY else 1048576
+    parser_actions = build_parser()._actions
+    actions = {action.dest: action for action in parser_actions}
+    flags = flag_values(parser_actions)
+    settings, accepted = {}, []
+    for path in requests:  # oldest first: a newer request wins for a key given twice
         try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (nofile_target, nofile_hard))
-        except (ValueError, OSError):
+            update = parse_settings_update(path.read_text(encoding='utf-8', errors='replace'))
+        except (OSError, ValueError) as exc:
+            reject(path, exc)
+            continue
+        errors = []
+        for key, (raw, value) in update.items():
+            reason = setting_error(key, raw, value, actions, flags)
+            if reason:
+                errors.append('{} = {}: {}'.format(key, raw, reason))
+        if errors:
+            reject(path, '; '.join(errors))
+            continue
+        settings.update(update)
+        accepted.append(path)
+    if not settings:
+        return None
+
+    # the options and config file of the new process, checked as at a start (on a copy)
+    configpath = settings_config_path(cycle)
+    options = continue_options(sys.argv[1:], cycle + 1, args['stop'], str(configpath))
+    reason = None
+    try:
+        configpath.parent.mkdir(parents=True, exist_ok=True)
+        configpath.write_text(settings_config_text(args['configpath'], settings, cycle, accepted),
+                              encoding='utf-8')
+        new_options = option_parser(options)
+        _apply_config_file(new_options, str(configpath), quiet=True)
+        new_args = copy.deepcopy(vars(new_options))
+        _ensure_run_mode_marker(Path.cwd(), _run_mode_from_args(new_args))
+        new_args['telescope'] = telescopes_of([ms for ms in sorted(new_args['ms']) if os.path.isdir(ms)])
+        _check_inputs(new_args)
+    except SystemExit:
+        reason = 'the options of the new process cannot be read (see the message above)'
+    except Exception as exc:
+        reason = '{}: {}'.format(type(exc).__name__, exc)
+    if reason is None:
+        for path in accepted:
+            if rename_handled(path, cycle, 'done', Path.cwd()) is None:
+                reason = 'could not rename {} (remove it)'.format(path)
+                break
+    if reason is not None:
+        try:
+            configpath.unlink()
+        except OSError:
             pass
-    shutil.copy(submodpath + '/polconv.py', '.')
-    shutil.copy(submodpath + '/parang.py', '.')
-    shutil.copy(submodpath + '/xfsolve.py', '.')
-    shutil.copy(submodpath + '/blcal.py', '.')
-    shutil.copy(submodpath + '/closurechi2.py', '.')
+        for path in accepted:
+            if path.exists():
+                reject(path, reason)
+            else:
+                report('warning', 'Settings update {} not applied: {}'.format(path, reason))
+        return None
 
-    facetselfcal_version = '23.1.0'
-    print_title(facetselfcal_version)
-    _write_html_overview(
-        Path.cwd(), status="running", announce_browser=True
-    )
+    write_restart_next(Path.cwd(), options, cycle + 1, configpath)
+    report('info', 'Settings update at the end of cycle {}: {}. The run continues with cycle {} in a new '
+                   'process, with the config file {}.'.format(
+                       cycle, ', '.join('{} = {}'.format(key, raw) for key, (raw, _) in settings.items()),
+                       cycle + 1, configpath))
+    return options, configpath
 
-    if args['meerkatcal']:
-        from submods.meerkat_cal.pipeline import run_meerkatcal
-        run_meerkatcal(sorted(args['ms']), args)
-        return
-    if args['vlacal']:
-        from submods.vla_cal.pipeline import run_vlacal
-        run_vlacal(sorted(args['ms']), args)
-        return
 
-    # copy h5s locally
-    for h5parm_id, h5parmdb in enumerate(args['preapplyH5_list']):
-        if h5parmdb is not None:
-            shutil.copy(h5parmdb, '.')
-            args['preapplyH5_list'][h5parm_id] = h5parmdb.split('/')[-1]  # update input list to local location
+def _apply_config_file(options, config, quiet=False):
+    """
+    Apply the settings of a config file to the parsed options; they override the command line.
 
+    Parameters
+    ----------
+    options : argparse.Namespace
+        The parsed command-line options, updated in place.
+    config : str
+        The config file ("key = value" lines).
+    quiet : bool, optional
+        Do not print the settings.
+
+    Raises
+    ------
+    ValueError
+        For a key that is not a facetselfcal option, or a value that cannot be read or does not fit
+        its option. A flag option with only an on-switch (such as docircular) can only be set to
+        True (true, "True"); any other value is refused, as the option is off without the line.
+        All problems of the file are listed; no option is changed then.
+    """
+    with open(config) as f:
+        values = raw_config_values(f.read())
+    parser_actions = build_parser()._actions
+    actions = {action.dest: action for action in parser_actions}
+    flags = flag_values(parser_actions)
+    settings, problems = {}, []
+    for k, v in values.items():
+        if not quiet:
+            terminal_print(f"{k} = {v}")
+        if k not in vars(options).keys() or k not in actions:
+            problems.append("{}: not a facetselfcal option".format(k))
+            continue
+        try:
+            value = config_value(v)
+        except ValueError as exc:
+            problems.append("{}: {}".format(k, exc))
+            continue
+        reason = option_value_error(k, v, value, actions[k], flags)
+        if reason:
+            problems.append("{} = {}: {}".format(k, v, reason))
+            continue
+        settings[k] = flag_value(value) if k in flags else value
+    if problems:
+        raise ValueError("config file {}:\n  {}".format(os.path.abspath(config), "\n  ".join(problems)))
+    for k, value in settings.items():
+        setattr(options, k, value)
+
+
+def _check_inputs(args):
+    """
+    The input checks of a start: the MS list (sorted, existing, regularised names), and the checks
+    of the data and the option combinations (not with --testing). Also used to check a settings
+    update during a run (misc/update_settings) on a copy of the new settings.
+
+    Parameters
+    ----------
+    args : dict
+        The settings; per-MS lists are put in the order of the sorted MS list.
+
+    Returns
+    -------
+    list of str
+        The MS list.
+    """
     # deal with glob-like string input for preapplybandpassH5_list
     if  len(args['preapplybandpassH5_list']) == 1 and \
         args['preapplybandpassH5_list'][0] is not None and \
@@ -5858,6 +6259,155 @@ def main():
         check_equidistant_freqs(mslist)
         # do some input checking
         inputchecker(args, mslist)
+    return mslist
+
+
+def main():
+    """
+    Run the facet self-calibration command-line workflow.
+
+    Returns
+    -------
+    None
+        Processing follows the command-line arguments.
+
+        An offline HTML report is generated shortly after startup and refreshed
+        during and after processing.
+    """
+
+    global _REPORT_RUN_INITIALIZED
+
+    options = option_parser()
+
+    # Temporary warning
+    #if options.helperscriptspathh5merge is not None or options.helperscriptspath is not None:
+    #    print("WARNING: --helperscriptspath and --helperscriptspathh5merge are not being used anymore")
+
+    # If a config file exists, then read the information. Priotise specified config over default.
+    if os.path.isfile(options.configpath):
+        terminal_print("A config file (%s) exists, using it. This contains:" % options.configpath)
+        try:
+            _apply_config_file(options, options.configpath)
+        except (ValueError, configparser.Error) as exc:
+            terminal_print("Cannot start facetselfcal: {}".format(exc))
+            raise SystemExit(2) from None
+
+    global args
+    args = vars(options)
+    # a restart without --stop takes the effective --stop of the earlier run (misc/restart_state.json)
+    stop_fill_message = fill_stop_from_restart_state(args, Path.cwd())
+    if stop_fill_message:
+        terminal_print(stop_fill_message)
+    try:
+        requested_run_mode = _run_mode_from_args(args)
+        _ensure_run_mode_marker(Path.cwd(), requested_run_mode)
+        # Dysco data bitrate of every column written with Dysco in this run (also used by the helper
+        # scripts that facetselfcal starts, through the environment)
+        set_dysco_databitrate(args['dysco_databitrate'])
+    except ValueError as exc:
+        terminal_print("Cannot start facetselfcal: {}".format(exc))
+        raise SystemExit(2) from None
+
+    global _HTML_MIRROR
+    if args['html_mirror'] is not None:
+        try:
+            _HTML_MIRROR = _check_html_mirror(args['html_mirror'], Path.cwd())
+        except (ValueError, OSError) as exc:
+            terminal_print("Cannot start facetselfcal: {}".format(exc))
+            raise SystemExit(2) from None
+        args['html_mirror'] = str(_HTML_MIRROR)  # absolute, also for the runs facetselfcal starts
+
+    _configure_selfcal_log(args['start'])
+    _log_command_line()
+    _log_machine_info()
+    if stop_fill_message:
+        logger.info(stop_fill_message)
+    # a stop request left from before this start is applied at the end of the first cycle
+    for request in stop_request_files(Path.cwd(), _HTML_MIRROR):
+        message = ('Stop request {} found at startup: it will be applied at the end of cycle {}. '
+                   'Remove it if it is no longer wanted.'.format(request, args['start']))
+        terminal_print('WARNING: ' + message)
+        logger.warning(message)
+    for request in request_files(Path.cwd(), _HTML_MIRROR, UPDATE_SETTINGS):
+        message = ('Settings update {} found at startup: it will be applied at the end of cycle {}. '
+                   'Remove it if it is no longer wanted.'.format(request, args['start']))
+        terminal_print('WARNING: ' + message)
+        logger.warning(message)
+    _prepare_html_overview(args['start'])
+
+    try:
+        resource_monitor = ResourceMonitor(interval=15.0, start_cycle=args['start'],
+                                           html_mirror=_HTML_MIRROR)
+        resource_monitor.start()
+        set_resource_monitor(resource_monitor)
+    except Exception as exc:
+        logger.warning("Could not start resource monitor: %s", exc)
+        set_resource_monitor(None)
+    # the setup before the first cycle (input checks and fixes, averaging, beam correction, ...)
+    set_resource_phase('prepare')
+    
+    # telescope of each input MS (sorted like args['ms'] at the start of the run), for logging, the
+    # config file and the report (set before the first config write, so the report header shows the
+    # telescope photos from the start). Decisions use the telescope of the MSs they act on
+    # (telescope_of, unique_telescopes), since the MS list changes during the run (splitting,
+    # averaging, phase-up). Missing MSs are skipped here and reported by inputchecker.
+    args |= {'telescope': telescopes_of([ms for ms in sorted(args['ms']) if os.path.isdir(ms)])}
+    _write_full_config(args, resolved=False)
+    _REPORT_RUN_INITIALIZED = True
+
+    if args['stack']:
+        args['dysco'] = False  # no dysco compression allowed as multiple various steps violate the assumptions that need to be valid for proper dysco compression
+        args['metadata_compression'] = False  # no metadata compression allowed
+        args['noarchive'] = True
+    if args['skymodelsetjy']:
+        if args['setjy_method'] == 'casa':
+            args['dysco'] = False  # no dysco compression allowed as CASA does not work with dysco compression
+        args['modelstoragemanager'] = None  # no model compression: CASA cannot write it, and the polarised 3C286 model needs all four correlations
+    
+    global submodpath, datapath, facetselfcal_version
+    datapath = os.path.dirname(os.path.abspath(__file__))
+    submodpath = '/'.join(datapath.split('/')[0:-1])+'/submods'
+    # raise the open-file limit to the hard limit (inherited by DP3 and WSClean): an MS split at its time
+    # gaps gives many chunk MSs per WSClean call, each with ~30 open table files, and the usual soft limit
+    # of 1024 then stops WSClean with "Too many open files" (32 chunks of a VLA observation)
+    nofile_soft, nofile_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if nofile_soft != resource.RLIM_INFINITY and (nofile_hard == resource.RLIM_INFINITY or nofile_soft < nofile_hard):
+        # an unlimited hard limit cannot be used as soft limit (above the kernel nr_open): use a large value
+        nofile_target = nofile_hard if nofile_hard != resource.RLIM_INFINITY else 1048576
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (nofile_target, nofile_hard))
+        except (ValueError, OSError):
+            pass
+    shutil.copy(submodpath + '/polconv.py', '.')
+    shutil.copy(submodpath + '/parang.py', '.')
+    shutil.copy(submodpath + '/xfsolve.py', '.')
+    shutil.copy(submodpath + '/blcal.py', '.')
+    shutil.copy(submodpath + '/closurechi2.py', '.')
+
+    facetselfcal_version = '24.0.0'
+    print_title(facetselfcal_version)
+    _write_html_overview(
+        Path.cwd(), status="running", announce_browser=True
+    )
+    if args.get("serve_html"):
+        _start_html_report_server(Path.cwd(), args.get("serve_html_port", 8000))
+
+    if args['meerkatcal']:
+        from submods.meerkat_cal.pipeline import run_meerkatcal
+        run_meerkatcal(sorted(args['ms']), args)
+        return
+    if args['vlacal']:
+        from submods.vla_cal.pipeline import run_vlacal
+        run_vlacal(sorted(args['ms']), args)
+        return
+
+    # copy h5s locally
+    for h5parm_id, h5parmdb in enumerate(args['preapplyH5_list']):
+        if h5parmdb is not None:
+            shutil.copy(h5parmdb, '.')
+            args['preapplyH5_list'][h5parm_id] = h5parmdb.split('/')[-1]  # update input list to local location
+
+    mslist = _check_inputs(args)
 
     # Gunzip wscleanskymodels if needed
     if args['wscleanskymodel'] is not None and args['start'] == 0:
@@ -6031,10 +6581,13 @@ def main():
         automaskthreshold_selfcalcycle, outtarname = basicsetup(mslist)
     # after basicsetup, which can switch on --docircular
     check_faradayrotation_basis(args, mslist)
+    check_treemf_fr(args, mslist)
     setup_refant(mslist, args)
     # basicsetup fills in automatic choices (--auto solve settings, pixelscale,
     # niter, stop, ...); record the settings that will actually be used.
     _write_full_config(args)
+    # the effective --stop, for a restart without --stop
+    save_restart_state(Path.cwd(), stop=args['stop'])
 
     removed_products = _remove_previous_cycle_products(
         args['start'],
@@ -6181,6 +6734,11 @@ def main():
         concat_ms_wsclean_facetimaging(mslist)
     
 
+    # a new run: the direction products of an earlier run in this directory do not apply
+    if args['start'] == 0:
+        remove_previous_run_directions(keep=[args['facetdirections']] if isinstance(args['facetdirections'], str)
+                                       else (args['facetdirections'] or []))
+
     # create ./facet_regions/facets.reg so we have it avaialble for image000
     # so that we can use WSClean facet mode, but without having h5 DDE solutions
     if args['facetdirections'] is not None and args['start'] == 0:
@@ -6228,18 +6786,52 @@ def main():
             logger.info('--auto-tapertukey is not used: ' + blocker)
             terminal_print('--auto-tapertukey is not used: ' + blocker)
 
+    # --auto-niter: --niter (or the automatic value) is the starting value; on a restart the earlier
+    # run's raised niter is taken up in the loop (restart_niter, checked in makeimage)
+    args['niter_start'] = args['niter']
+
     # --auto-ddpsfgrid: a --ddpsfgrid given by hand wins; remember the parallel deconvolution without the grid
     auto_ddpsfgrid_user_set = args['ddpsfgrid'] is not None
     paralleldeconvolution_base = args['paralleldeconvolution']
 
+    # --auto-wrnnls: continue in WR-NNLS-CLEAN mode after a restart if it was already on
+    args['wrnnls_active'] = False
+    if args['auto_wrnnls']:
+        blocker = auto_wrnnls_blocker(args)
+        if blocker is not None:
+            logger.info('--auto-wrnnls is not used: ' + blocker)
+            terminal_print('--auto-wrnnls is not used: ' + blocker)
+        else:
+            wrnnls_state = wrnnls.load_state()
+            if wrnnls_state is not None and 0 < wrnnls_state['start_cycle'] <= args['start']:
+                args['wrnnls_active'] = True
+                terminal_print('--auto-wrnnls: continuing with WR-NNLS-CLEAN (on since cycle '
+                               + str(wrnnls_state['start_cycle']) + ')')
+                if args['wrnnls_gridshift'] and wrnnls_state.get('image_shift'):
+                    # the shift puts the source on a pixel centre for one pixel scale only
+                    if abs(wrnnls_state.get('image_shift_pixelscale', args['pixelscale']) - float(args['pixelscale'])) < 1e-6:
+                        args['image_shift'] = wrnnls_state['image_shift']
+                        terminal_print('--auto-wrnnls: image grid shift ' + args['image_shift'])
+                    else:
+                        terminal_print('--auto-wrnnls: pixel scale changed since the grid shift was determined; '
+                                       'it is determined again')
+                # with --DDE the fit needs a direction-dependent PSF (-dd-psf-grid)
+                ensure_wrnnls_ddpsfgrid(args, paralleldeconvolution_base)
+
     # ----- START SELFCAL LOOP -----
+    global _STOP_REQUEST_CYCLE
     noise_history = {}  # {(stackstr, cycle): image rms} for --stop-noise-increase-factor
     stop_for_noise_divergence = False
     stop_for_early_stopping = False
-    for i in range(args['start'], 999):  # large number, will break when i == args['stop']-1
+    stop_fixed_by_request = False  # --stop changed during the run by a misc/stop request
+    fullpol_cycle = None  # last cycle with a full-pol image (--makeimage-fullpol)
+    for i in range(args['start'], 999):  # large number, will break when i >= args['stop']-1
         logger.info('Starting self-calibration cycle %d' % i)
         if get_resource_monitor() is not None:
             get_resource_monitor().set_cycle(i)
+        # the start of a (restarted) run: beam correction, pre-apply; later cycles: updates from
+        # the previous image
+        set_resource_phase('prepare' if i == args['start'] else 'analysis')
         # UPDATE REMOVENEGATIVEFROMMODEL SETTING, 
         # for high dynamic range it is better to keep negative clean components (based on a very clear test case)
         if args['autoupdate_removenegativefrommodel'] and i > 1 and not args['DDE']:
@@ -6269,6 +6861,13 @@ def main():
             update_tapertukey(i - 1, mslist, args, auto_tapertukey_user_set)
             # direction-dependent PSF grid from the dynamic range and the w coordinates
             update_ddpsfgrid(i - 1, mslist, args, auto_ddpsfgrid_user_set, paralleldeconvolution_base)
+            # switch on WR-NNLS-CLEAN (positive model + CLEAN) if the dynamic range is high enough
+            update_wrnnls(i - 1, mslist, args, fitsmask=fitsmask)
+            # with --DDE the WR-NNLS fit needs a direction-dependent PSF (-dd-psf-grid)
+            ensure_wrnnls_ddpsfgrid(args, paralleldeconvolution_base)
+            # --auto-niter: on a restart take up the niter of the earlier run (kept if the CLEAN settings match)
+            if i == args['start']:
+                restart_niter(i, args)
 
         # BEAM CORRECTION AND/OR CONVERT TO CIRCULAR/LINEAR CORRELATIONS
         for ms in mslist:
@@ -6317,6 +6916,20 @@ def main():
         if args['stopafterpreapply']:
             terminal_print('Stopping as requested via --stopafterpreapply')
             return
+
+        # FRESH START (--start=0): remove a CORRECTED_DATA column left in the MS (for example by an
+        # earlier run with --skipbackup), so the first image is made from DATA and the old calibration
+        # does not set the starting model. Cycle 0 writes a new CORRECTED_DATA after its solve.
+        if i == 0 and args['start'] == 0 and not args['startfromcorrecteddata']:
+            for ms in mslist:
+                with table(ms, readonly=True, ack=False) as t:
+                    stale = 'CORRECTED_DATA' in t.colnames()
+                if stale:
+                    terminal_print('Fresh start (--start=0): removing the existing CORRECTED_DATA column of ' + ms +
+                                   ', the first image is made from DATA (use --startfromcorrecteddata to start from it)')
+                    logger.info('Fresh start (--start=0): removed the existing CORRECTED_DATA column of %s, the first '
+                                'image is made from DATA (use --startfromcorrecteddata to start from it)' % ms)
+                    remove_column_ms(ms, 'CORRECTED_DATA')
 
         # REMOVE EXISTING MODEL COLUMNS IN CASE OF a RESTART:
         # this can be important in case the model column storage manager has changed
@@ -6373,7 +6986,9 @@ def main():
             else:
                 terminal_print("WARNING: Cannot generate phasediff CSV because solution interval for scalarphasediff is not 10min")
         if args['phasediff_only']:
-            if not args['keepmodelcolumns']: remove_model_columns(mslist)
+            if not args['keepmodelcolumns']:
+                remove_model_columns(mslist)
+                remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
             return
 
         # SET MULTISCALE
@@ -6399,7 +7014,46 @@ def main():
         if not args['DDE'] and  args['start'] != 0 and i == args['start']: 
             applycal_restart_di(mslist, i, args)
 
+        # EXTRACT FROM THE EXISTING IMAGE (--remove-outside-center-reuse-image): no WR-NNLS fit and no
+        # imaging, the extract uses the model images of image i (made with the solutions of cycle i-1)
+        if remove_outside_center_only and args['remove_outside_center_reuse_image']:
+            imagebase = args['imagename'] + str(i).zfill(3)
+            mfsimage = imagebase + ('-MFS-image.fits' if os.path.isfile(imagebase + '-MFS-image.fits') else '-image.fits')
+            models = glob.glob(imagebase + '-????-model*.fits*') + glob.glob(imagebase + '-model*.fits*')
+            if not os.path.isfile(mfsimage) or not models:
+                raise SystemExit('--remove-outside-center-reuse-image: no image or model images of ' + imagebase +
+                                 ' found, run without this option to make them')
+            terminal_print('Extract from the existing ' + imagebase + ' (--remove-outside-center-reuse-image), '
+                           'imaging skipped')
+            logger.info('Extract from the existing %s (--remove-outside-center-reuse-image), imaging skipped', imagebase)
+            gunzip_model_images(imagebase)
+            remove_outside_box(mslist, imagebase, args['pixelscale'],
+                               args['imsize'], args['channelsout'], single_dual_speedup=args['single_dual_speedup'],
+                               dysco=args['dysco'], userbox=args['remove_outside_center_box'], idg=args['idg'],
+                               h5list=wsclean_h5list,
+                               facetregionfile='facet_regions/facets.reg' if len(modeldatacolumns) > 1 else facetregionfile,
+                               disable_primary_beam=args['disable_primary_beam'],
+                               parallelgridding=args['parallelgridding'],
+                               metadata_compression=args['metadata_compression'],
+                               avgtimestep=args['remove_outside_center_avgtimestep'],
+                               avgfreqstep=args['remove_outside_center_avgfreqstep'],
+                               ddcor=not args['remove_outside_center_noddcor'],
+                               predict_maxms=args['remove_outside_center_predict_maxms'])
+            # remove_outside_box gzips the model images itself
+            if not args['keepmodelcolumns']:
+                remove_model_columns(mslist)
+                remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
+            return
+
         #  --- START IMAGING PART ---
+        # imaging and prediction mark themselves; masks, plots and image checks in between are analysis
+        set_resource_phase('analysis')
+        # WR-NNLS: fit the positive model and subtract it from the data before the CLEAN (--auto-wrnnls)
+        wrnnls_xs = None
+        if args['wrnnls_active'] and i > 0:
+            wrnnls_xs = prepare_wrnnls_imaging(i, mslist, wsclean_h5list,
+                                               'facet_regions/facets.reg' if len(modeldatacolumns) > 1 else None,
+                                               fitsmask=fitsmask)
         for msim_id, mslistim in enumerate(nested_mslistforimaging(mslist, stack=args['stack'])):
             if args['stack']:
                 stackstr = '_stack' + str(msim_id).zfill(2)
@@ -6426,7 +7080,8 @@ def main():
                       stack=args['stack'],
                       disable_primarybeam_image=args['disable_primary_beam'],
                       disable_primarybeam_predict=args['disable_primary_beam'],
-                      fulljones_h5_facetbeam=not args['single_dual_speedup'])
+                      fulljones_h5_facetbeam=not args['single_dual_speedup'],
+                      forced_imcol=None if wrnnls_xs is None else 'WRNNLS_DATA', wrnnls_model=wrnnls_xs)
             
             if remove_outside_center_only or createresidualdatacolumn_only:
                 # this branch returns before the regular PLOT IMAGE step below, plot the image here
@@ -6459,7 +7114,9 @@ def main():
                                        ddcor=not args['remove_outside_center_noddcor'],
                                        predict_maxms=args['remove_outside_center_predict_maxms'])
                   
-                if not args['keepmodelcolumns']: remove_model_columns(mslist)
+                if not args['keepmodelcolumns']:
+                    remove_model_columns(mslist)
+                    remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
                 return
             
             # args['idg'] = idgin # set back
@@ -6485,6 +7142,13 @@ def main():
             if args['makeimage_fullpol'] and (i == 0 or i == args['stop'] - 1):
                 make_fullpol_image(mslistim, i, stackstr, fitsmask_list[msim_id],
                                    automaskthreshold_selfcalcycle[i], multiscale, wsclean_h5list, facetregionfile)
+                fullpol_cycle = i
+
+            # WARN ABOUT OUTPUT CHANNELS WITH ALMOST NO DATA (ripple across the MFS image)
+            try:
+                warn_low_weight_channels(args['imagename'] + str(i).zfill(3) + stackstr, mslistim)
+            except Exception as e:  # a diagnostic only, never stop the run for it
+                logger.info('Check of the channel weights skipped: %s' % e)
 
             # PLOT IMAGE
             plotimage(i, args, stackstr, mask=fitsmask_list[msim_id], regionfile='facet_regions/facets.reg' if (args['DDE'] and facetregionfile is not None) else None)
@@ -6502,6 +7166,9 @@ def main():
                     stop_for_noise_divergence = True
                     report_noise_divergence(i, stackstr, noise_ratio, best_cycle, noise_cycles)
         #  --- END IMAGING PART ---
+
+        # HOW DEEP THE IMAGE WAS CLEANED: WSCLEAN STOP REASON AND NEEDED NITER (next niter with --auto-niter)
+        niter_check(i, mslist, args)
 
         # STOP IF THE CALIBRATION DIVERGED, before the solve and flagging of this cycle
         if stop_for_noise_divergence:
@@ -6538,10 +7205,16 @@ def main():
             dde_skymodel = None
         # compress model images with gzip to save space
         gzip_model_images(args['imagename'] + str(i).zfill(3))
+        if args['compress_channel_images']:  # channel and beam images: FITS tile compression
+            compress_fits_images(args['imagename'] + str(i).zfill(3), quantize_level=args['channel_image_quantize_level'])
+        if args['compress_h5']:  # solution files written after the merge (lossless)
+            compress_h5_directory('h5_solutions')
 
         if args['stopafterskysolve']:
             terminal_print('Stopping as requested via --stopafterskysolve')
-            if not args['keepmodelcolumns']: remove_model_columns(mslist)
+            if not args['keepmodelcolumns']:
+                remove_model_columns(mslist)
+                remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
             return
         
         # COMPUTE BANDPASS IF REQUESTED
@@ -6554,7 +7227,9 @@ def main():
                     # remove existing bandpass file
                     Path(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_')).unlink(missing_ok=True)
                 Path(parmdb).rename(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_'))    
-            if not args['keepmodelcolumns']: remove_model_columns(mslist)
+            if not args['keepmodelcolumns']:
+                remove_model_columns(mslist)
+                remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
             return
 
         # RUN AOFLAGGER ON THE CORRECTED DATA COLUMN IF REQUESTED
@@ -6563,7 +7238,7 @@ def main():
 
         # CHECK FOR HIGH DYNAMIC RANGE DATA AND ADJUST SETTINGS (DI-SOLVES ONLY)
         stop_before_highDR = args['stop']
-        soltypecycles_list, solint_list, smoothnessconstraint_list, automaskthreshold_selfcalcycle, maskthreshold_selfcalcycle = autodetect_highDR(i, mslist, single_telescope(mslist), soltypecycles_list, solint_list, smoothnessconstraint_list, args)
+        soltypecycles_list, solint_list, smoothnessconstraint_list, automaskthreshold_selfcalcycle, maskthreshold_selfcalcycle = autodetect_highDR(i, mslist, single_telescope(mslist), soltypecycles_list, solint_list, smoothnessconstraint_list, args, stop_fixed=stop_fixed_by_request)
         if args['stop'] != stop_before_highDR:
             _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
 
@@ -6633,7 +7308,9 @@ def main():
                     # remove existing bandpass file
                     Path(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_')).unlink(missing_ok=True)
                 Path(parmdb).rename(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_'))
-            if not args['keepmodelcolumns']: remove_model_columns(mslist)
+            if not args['keepmodelcolumns']:
+                remove_model_columns(mslist)
+                remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
             return
 
         # BASELINE-BASED CALIBRATION IF REQUESTED
@@ -6658,6 +7335,12 @@ def main():
         update_tapertukey(i, mslist, args, auto_tapertukey_user_set)
         # UPDATE THE DIRECTION-DEPENDENT PSF GRID (--auto-ddpsfgrid)
         update_ddpsfgrid(i, mslist, args, auto_ddpsfgrid_user_set, paralleldeconvolution_base)
+        # SWITCH ON WR-NNLS-CLEAN IF THE DYNAMIC RANGE IS HIGH ENOUGH (--auto-wrnnls)
+        update_wrnnls(i, mslist, args, fitsmask=fitsmask)
+        # WITH --DDE THE WR-NNLS FIT NEEDS A DIRECTION-DEPENDENT PSF (-dd-psf-grid)
+        ensure_wrnnls_ddpsfgrid(args, paralleldeconvolution_base)
+        # RAISE NITER IF IT STOPPED CLEAN SHORT OF THE FINAL THRESHOLD (--auto-niter)
+        update_niter(i, args)
 
         # UPDATE CHANNELSOUT
         args['channelsout'] = update_channelsout(i, mslist, args)
@@ -6682,18 +7365,56 @@ def main():
                                                      skymodels=skymodels,
                                                      mergedh5=mergedh5)
 
+        # CHANGE THE NUMBER OF CYCLES IF REQUESTED (misc/stop in the run or mirror directory)
+        requested_stop, request_messages = apply_stop_request(Path.cwd(), i, args['stop'], mirror=_HTML_MIRROR)
+        for level, message in request_messages:
+            terminal_print(('WARNING: ' if level == 'warning' else '') + message)
+            getattr(logger, level)(message)
+        if requested_stop is not None:
+            stop_fixed_by_request = True
+            if requested_stop != args['stop']:
+                # a request that ends the run before the planned last cycle: "stopped on request"
+                if requested_stop < args['stop'] and i >= requested_stop - 1:
+                    _STOP_REQUEST_CYCLE = i
+                args['stop'] = requested_stop
+                # the per-cycle (auto-)mask thresholds cover args['stop'] + 1 cycles
+                maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
+                _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
+        # CHANGE SETTINGS IF REQUESTED (misc/update_settings): continue with the next cycle in a new process
+        settings_restart = _settings_update(i, stopping=stop_for_early_stopping or i >= args['stop'] - 1)
+
+        # values a restart without --stop uses, and the command that continues the run
+        save_restart_state(Path.cwd(), stop=args['stop'], last_cycle=i)
+        try:
+            if settings_restart is not None:
+                options, configpath = settings_restart
+                write_restart_command(Path.cwd(), [sys.argv[0]] + options, i + 1, args['stop'],
+                                      configpath=str(configpath))
+            else:
+                write_restart_command(Path.cwd(), sys.argv, i + 1, args['stop'], configpath=args['configpath'])
+        except OSError as exc:
+            logger.warning('Could not write misc/restart_command.txt: %s', exc)
+
         _write_html_overview(Path.cwd(), status="running", cycle=i)
+        if settings_restart is not None:
+            raise SettingsRestart()
         if stop_for_early_stopping:
+            _STOP_REQUEST_CYCLE = None  # early stopping decided first
             break
 
-        # STOP IF REQUESTED
-        if i == args['stop']-1:
-            terminal_print('Reached requested stop selfcal cycle')
+        # STOP IF REQUESTED (>=: also stops when stop is lowered below the current cycle during the run)
+        if i >= args['stop']-1:
+            if _STOP_REQUEST_CYCLE is not None:
+                terminal_print('Stopped after cycle {} on request (misc/stop)'.format(i))
+            else:
+                terminal_print('Reached requested stop selfcal cycle')
             break    
 
-    # Early stopping means the final cycle had no full-pol image made, image the data
-    # with the final solutions applied instead (early stopping is single-MS only, so no stacking)
-    if args['makeimage_fullpol'] and stop_for_early_stopping and i not in (0, args['stop'] - 1):
+    # Early stopping, or a stop request that lowered --stop, means the final cycle had no full-pol
+    # image made: image the data with the final solutions applied instead (early stopping is
+    # single-MS only, so no stacking)
+    if (args['makeimage_fullpol'] and (stop_for_early_stopping or _STOP_REQUEST_CYCLE is not None)
+            and fullpol_cycle != i and i != 0):
         make_fullpol_image(mslistim, i + 1, '', fitsmask,
                            automaskthreshold_selfcalcycle[i], multiscale, wsclean_h5list, facetregionfile)
 
@@ -6724,6 +7445,9 @@ def main():
     if (args['remove_outside_center'] or args['createresidualdatacolumn']) and not stop_for_noise_divergence:
         # make image after calibration so the calibration and images match
         # normally we would finish with calibration and not have the subsequent image, make this i+1 image here
+        wrnnls_xs = None
+        if args['wrnnls_active']:
+            wrnnls_xs = prepare_wrnnls_imaging(i + 1, mslist, wsclean_h5list, facetregionfile, fitsmask=fitsmask)
         makeimage(mslistim, args['imagename'] + str(i + 1).zfill(3),
                   args['pixelscale'], args['imsize'],
                   args['channelsout'], args['niter'], args['robust'],
@@ -6738,7 +7462,9 @@ def main():
                   facetregionfile=facetregionfile, DDEimaging=args['DDE'],
                   disable_primarybeam_image=args['disable_primary_beam'],
                   disable_primarybeam_predict=args['disable_primary_beam'],
-                  fulljones_h5_facetbeam=not args['single_dual_speedup'])
+                  fulljones_h5_facetbeam=not args['single_dual_speedup'],
+                  forced_imcol=None if wrnnls_xs is None else 'WRNNLS_DATA', wrnnls_model=wrnnls_xs)
+        niter_check(i + 1, mslist, args, images=[args['imagename'] + str(i + 1).zfill(3)])
         _plot_final_image(i + 1, args, '', fitsmask, facetregionfile)
 
         # create RESIDUAL_DATA column if requested
@@ -6775,9 +7501,15 @@ def main():
 
         # compress model images with gzip to save space
         gzip_model_images(args['imagename'] + str(i + 1).zfill(3))
+        if args['compress_channel_images']:  # channel and beam images: FITS tile compression
+            compress_fits_images(args['imagename'] + str(i + 1).zfill(3), quantize_level=args['channel_image_quantize_level'])
+        if args['compress_h5']:  # solution files written after the merge (lossless)
+            compress_h5_directory('h5_solutions')
 
     # REMOVE MODEL_DATA type columns after selfcal
-    if not args['keepmodelcolumns']: remove_model_columns(mslist)
+    if not args['keepmodelcolumns']:
+        remove_model_columns(mslist)
+        remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
 
     # CLEAN UP SOME FILES TO AVOID CLUTTER
     Path('polconv.py').unlink(missing_ok=True)
@@ -6876,6 +7608,46 @@ def _refresh_html_overview():
     logger.info("HTML overview refreshed in %.2f s", _html_overview_timing["duration"])
 
 
+def _start_html_report_server(run_directory, port):
+    global _HTML_REPORT_SERVER
+
+    try:
+        server = ReportServer(
+            run_directory,
+            Path(run_directory) / "html_overview",
+            port=port,
+        )
+        url = server.start()
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Could not start the HTML report viewer: %s", exc)
+        terminal_print(
+            "Could not start the HTML report viewer; continuing without it: {}".format(exc)
+        )
+        return
+
+    _HTML_REPORT_SERVER = server
+    terminal_print("Read-only HTML report viewer:", url)
+    terminal_print(
+        "For remote access, forward this port over SSH (for example: "
+        "ssh -L {0}:{1}:{0} <host>).".format(port, "127.0.0.1")
+    )
+
+
+def _stop_html_report_server():
+    global _HTML_REPORT_SERVER
+
+    server = _HTML_REPORT_SERVER
+    _HTML_REPORT_SERVER = None
+    if server is None:
+        return
+    try:
+        server.stop()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not stop the HTML report viewer cleanly: %s", exc)
+        terminal_print("Could not stop the HTML report viewer cleanly: {}".format(exc))
+
+
+@_track_resource_phase("report")
 def _write_html_overview(
     run_directory,
     status,
@@ -6919,6 +7691,14 @@ def _write_html_overview(
         finally:
             _html_overview_timing["last_end"] = time.time()
             _html_overview_timing["duration"] = _html_overview_timing["last_end"] - build_start
+        if _HTML_MIRROR is not None:
+            _update_html_mirror(run_directory)
+        if _HTML_REPORT_SERVER is not None:
+            try:
+                _HTML_REPORT_SERVER.refresh()
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                logger.warning("Could not refresh the HTML report viewer file list: %s", exc)
+                terminal_print("Could not refresh the HTML report viewer file list: {}".format(exc))
         if announce_browser:
             terminal_print(
                 "\033[1;36mHTML overview is ready. You can open this page in a "
@@ -6938,6 +7718,31 @@ def _write_html_overview(
         terminal_print(
             "Could not generate the offline HTML overview; see logs/selfcal.log"
         )
+
+
+def _check_html_mirror(mirror, run_directory):
+    """Absolute --html-mirror directory, created if needed and claimed for this run
+    (ValueError/OSError when unusable or used by another run, see claim_mirror_directory)."""
+    if __package__:
+        from .report_mirror import claim_mirror_directory
+    else:
+        from facetselfcal.report_mirror import claim_mirror_directory
+    return claim_mirror_directory(mirror, run_directory)
+
+
+def _update_html_mirror(run_directory):
+    """Copy the refreshed report to the --html-mirror directory; a failure is logged, not raised."""
+    if __package__:
+        from .report_mirror import mirror_html_report
+    else:
+        from facetselfcal.report_mirror import mirror_html_report
+    try:
+        start = time.time()
+        copied = mirror_html_report(run_directory, _HTML_MIRROR)
+        logger.info("HTML report mirrored to %s (%d files copied, %.1f s)",
+                    _HTML_MIRROR, copied, time.time() - start)
+    except Exception as exc:
+        logger.warning("Could not update the HTML report mirror %s: %s", _HTML_MIRROR, exc)
 
 
 def _with_html_report(run_function):
@@ -6984,6 +7789,9 @@ def _with_html_report(run_function):
             status = "interrupted"
             error = "Processing was interrupted by the user."
             raise
+        except SettingsRestart:
+            status = "running"  # the run continues in a new process (settings update)
+            raise
         except SystemExit as exc:
             status = "stopped" if exc.code in (None, 0) else "failed"
             if status == "failed":
@@ -6997,6 +7805,8 @@ def _with_html_report(run_function):
             if _NOISE_DIVERGENCE_MESSAGE:
                 status = "diverged"
                 error = _NOISE_DIVERGENCE_MESSAGE
+            elif _STOP_REQUEST_CYCLE is not None:
+                status = "stopped_on_request"
             else:
                 status = "completed"
             return result
@@ -7007,8 +7817,11 @@ def _with_html_report(run_function):
                     resource_monitor.stop()
                 except Exception:
                     logger.exception("Could not stop resource monitoring cleanly")
-            if _REPORT_RUN_INITIALIZED:
-                _write_html_overview(run_directory, status=status, error=error)
+            try:
+                if _REPORT_RUN_INITIALIZED:
+                    _write_html_overview(run_directory, status=status, error=error)
+            finally:
+                _stop_html_report_server()
 
     return wrapped
 
