@@ -1,16 +1,3 @@
-"""
-Merge h5parm solution files (phase, amplitude, tec, delay, rotation, rotation measure, error)
-into one h5parm that DP3 can apply.
-
-Solutions are put on a common time/frequency grid (nearest-neighbour interpolation or
-concatenation), directions with the same (or close, --min_distance) coordinates are combined,
-scalar/diagonal/full-Jones gains are multiplied together, and the output can be converted
-between linear and circular polarisation.
-
-Command line:   python h5_merger.py -in sol1.h5 sol2.h5 -out merged.h5 [options]
-Python:         from submods.h5_merger import merge_h5
-"""
-
 import ast
 import os
 import shutil
