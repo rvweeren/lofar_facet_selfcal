@@ -10,9 +10,11 @@ import tables
 from astropy.coordinates import SkyCoord
 from casacore.tables import table  # type: ignore
 
+from submods.dysco_settings import dp3_dysco_args
 from submods.h5_helpers.general_utils import make_utf8
 from submods.h5_helpers.h5_info import amplitude_leakage_paramdb, fulljonesparmdb
 from submods.h5_helpers.reset_solutions import resetsolsforstations
+from submods.table_columns import removecols
 from submods.ms_fixes import fix_uvw
 from submods.ms_info import check_phaseup_station
 from submods.runtime_utils import _track_resource_phase, allocated_cpu_count, run, terminal_print
@@ -664,8 +666,7 @@ def applycal(ms, inparmdblist, msincol='DATA', msoutcol='CORRECTED_DATA',
         cmd += 'msout.antennacompression=False '
         cmd += 'msout.scalarflags=False '
     if dysco:
-        cmd += 'msout.storagemanager=dysco '
-        cmd += 'msout.storagemanager.weightbitrate=' + str(dysco_weightbitrate) + ' '
+        cmd += dp3_dysco_args(dysco_weightbitrate)
     if modelstoragemanager is not None and not dysco:
         if modelstoragemanager == 'sisco_stokes_i':
             cmd += 'msout.storagemanager=sisco '
@@ -710,7 +711,7 @@ def applycal(ms, inparmdblist, msincol='DATA', msoutcol='CORRECTED_DATA',
             t.renamecol(msoutcol, msoutcol_orig)
             if keywords:
                 t.putcolkeywords(msoutcol_orig, keywords)
-            t.removecols(msoutcol_orig + '_SISCO_OLD')
+            removecols(t, msoutcol_orig + '_SISCO_OLD')
     return
 
 

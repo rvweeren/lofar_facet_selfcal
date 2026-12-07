@@ -35,8 +35,10 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.special import i0e, logsumexp
 
+from submods.treemf.faraday import rrll_coherent
 
-def interval_maps(prob, ref_nodes, wide, sig2, prior, nant, wander=0.0):
+
+def interval_maps(prob, ref_nodes, wide, sig2, prior, nant, wander=0.0, fr=None):
     """
     Delay-TEC likelihood maps per antenna for one interval.
 
@@ -56,11 +58,15 @@ def interval_maps(prob, ref_nodes, wide, sig2, prior, nant, wander=0.0):
         Number of antennas.
     wander : float
         Width (TECU) of the Gaussian the maps are smoothed with along TEC (0: none).
+    fr : tuple or None
+        For data with the RR/LL axis: (lambda^2 per channel block, RM bound, RM grid step) of
+        faraday.rrll_coherent.
 
     Returns
     -------
     numpy.ndarray, numpy.ndarray
-        (nant, ntec, ntau) maps log I0(|F| / sigma^2), summed over an antenna's nodes and smoothed,
+        (nant, ntec, ntau) maps log I0(|F| / sigma^2), summed over an antenna's nodes (RR and LL
+        combined with faraday.rrll_coherent for data with the RR/LL axis) and smoothed,
         NaN for antennas without baselines to the reference; (nant, ntec) log prior on the TEC
         grid.
     """
@@ -80,8 +86,16 @@ def interval_maps(prob, ref_nodes, wide, sig2, prior, nant, wander=0.0):
         z = np.sum(nd["Y"][sel], axis=0)
         if not np.any(np.abs(z) > 0):
             continue
-        kap = np.abs(wide.coherence(z)) / sig2
         a = nd["ant"]
+        if z.ndim == 2:
+            # RR/LL axis (joint Faraday rotation fit): the Faraday phase taken out with the RM of
+            # the model-free RR conj(LL), then one coherent sum. Separate RR and LL maps do not
+            # work at low frequencies: the lambda^2 phase of each polarisation is nearly a TEC +
+            # delay + offset combination, so their peaks move far along the TEC-delay ridge
+            if fr is None:
+                raise ValueError("interval_maps: RR/LL data need fr = (lambda^2, rmmax, rmstep)")
+            z, _ = rrll_coherent(z[0], z[1], *fr)  # log likelihood Re(F_R + F_L ...) / sigma^2
+        kap = np.abs(wide.coherence(z)) / sig2
         maps[a] = np.nan_to_num(maps[a]) + np.log(i0e(kap)) + kap
         if prior is not None:
             lp[a] = prior.lp(a, wide.tecs, wide.taus)[:, 0]

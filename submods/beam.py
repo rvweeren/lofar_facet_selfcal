@@ -9,12 +9,13 @@ from astropy.coordinates import SkyCoord
 from casacore.tables import table  # type: ignore
 from losoto import h5parm  # type: ignore
 
+from submods.dysco_settings import dp3_dysco_args
 from submods.h5_helpers.h5_info import check_phaseup, findrefant_core, force_close
 from submods.losoto_helpers import create_losoto_beamcorparset, losotolofarbeam
 from submods.ms_columns import mscolexist, remove_column_ms
 from submods.ms_fixes import fix_uvw
 from submods.ms_info import check_phaseup_station
-from submods.runtime_utils import allocated_cpu_count, get_logger, run, terminal_print
+from submods.runtime_utils import _track_resource_step, allocated_cpu_count, get_logger, run, terminal_print
 from submods.telescopes import telescope_of
 
 
@@ -206,6 +207,7 @@ def fixbeam_ST001(H5name):
     return ST001
 
 
+@_track_resource_step("Beam correction / polarisation conversion")
 def beamcor_and_lin2circ(ms, args, msout='.', dysco=True, beam=True, lin2circ=False,
                          circ2lin=False, losotobeamlib='stationresponse', 
                          update_poltable=True, idg=False, metadata_compression=True):
@@ -340,8 +342,7 @@ def beamcor_and_lin2circ(ms, args, msout='.', dysco=True, beam=True, lin2circ=Fa
                 cmddppp += 'pystep.circ2lin=1 '
 
         if dysco:
-            cmddppp += 'msout.storagemanager=dysco '
-            cmddppp += 'msout.storagemanager.weightbitrate=16 '
+            cmddppp += dp3_dysco_args(16)
 
         terminal_print('DP3 applybeam/polconv:', cmddppp)
         run(cmddppp)
@@ -400,8 +401,7 @@ def beamcor_and_lin2circ(ms, args, msout='.', dysco=True, beam=True, lin2circ=Fa
                 cmd += 'pystep.circ2lin=1 '
 
         if dysco:
-            cmd += 'msout.storagemanager=dysco '
-            cmd += 'msout.storagemanager.weightbitrate=16 '
+            cmd += dp3_dysco_args(16)
         terminal_print('DP3 applycal/polconv:', cmd)
         run(cmd, log=True)
         if msout != '.':
@@ -410,8 +410,7 @@ def beamcor_and_lin2circ(ms, args, msout='.', dysco=True, beam=True, lin2circ=Fa
             # run(taql + " 'update " + ms + " set DATA=CORRECTED_DATA'")
             cmdcopycolumn = "DP3 msin=" + ms + " msout=. msin.datacolumn=CORRECTED_DATA msout.datacolumn=DATA steps=[]"
             if dysco:
-                cmdcopycolumn += ' msout.storagemanager=dysco '
-                cmdcopycolumn += ' msout.storagemanager.weightbitrate=16 '
+                cmdcopycolumn += ' ' + dp3_dysco_args(16)
             run(cmdcopycolumn, log=True) # use DP3 and not taql so column beam keyword are copied over
             remove_column_ms(ms, 'CORRECTED_DATA')  # remove the column so it does not get used in the next step
                
@@ -500,8 +499,7 @@ def beamcormodel(ms, dysco=True):
     cmd = 'DP3 numthreads=' + str(allocated_cpu_count()) + ' msin=' + ms + ' msin.datacolumn=MODEL_DATA msout=. '
     cmd += 'msout.datacolumn=MODEL_DATA_BEAMCOR steps=[ac1,ac2] '
     if dysco:
-        cmd += 'msout.storagemanager=dysco '
-        cmd += 'msout.storagemanager.weightbitrate=16 '
+        cmd += dp3_dysco_args(16)
     cmd += 'ac1.parmdb=' + H5name + ' ac2.parmdb=' + H5name + ' '
     cmd += 'ac1.type=applycal ac2.type=applycal '
     cmd += 'ac1.correction=phase000 ac2.correction=amplitude000 ac2.updateweights=False '

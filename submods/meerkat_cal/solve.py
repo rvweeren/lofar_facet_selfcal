@@ -342,7 +342,7 @@ def apply(ms, h5list, incol, outcol, invert=True, msout='.', interpolation='line
     """
     if updateweights and msout == '.':
         raise ValueError('apply: updateweights needs a new output MS (msout), WEIGHT_SPECTRUM is shared')
-    # Dysco for the data, the weights uncompressed (see prepare.DYSCO_ARGS)
+    # Dysco for the data, the weights uncompressed (see prepare.dysco_args)
     applycal(ms, h5list, msincol=incol, msoutcol=outcol, msout=msout, dysco=True, dysco_weightbitrate=0,
              invert=invert, missingantennabehavior='flag', metadata_compression=False,
              interpolation=interpolation, updateweights=updateweights)

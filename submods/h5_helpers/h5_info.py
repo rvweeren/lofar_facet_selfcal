@@ -241,7 +241,8 @@ def is_scalar_array_for_wsclean(h5list):
 
     Notes
     -----
-    The function performs two checks:
+    A rotation soltab (rotation000, rotationmeasure000), or a full-Jones amplitude000 with non-zero
+    off-diagonal terms, makes the solutions non-scalar. Otherwise the function performs two checks:
     1. First checks if any solutions lack a polarization axis entirely
     2. For solutions with a polarization axis, compares values between first and last
     polarization indices to determine if they are identical
@@ -253,6 +254,22 @@ def is_scalar_array_for_wsclean(h5list):
 
     is_scalar = True  # Start with True
     pol_axis = False # Start with False
+
+    # a rotation (rotation000, rotationmeasure000) mixes the polarizations, and so do off-diagonal
+    # terms of a full-Jones amplitude: never scalar, even where XX and YY are identical
+    for h5 in h5list:
+        with tables.open_file(h5) as H:
+            soltabs = list(H.root.sol000._v_groups.keys())
+            if any(st.startswith('rotation') for st in soltabs):
+                terminal_print('Detected a rotation in ' + h5 + ': solutions are not scalar')
+                return False
+            if 'amplitude000' in soltabs:
+                axisn = H.root.sol000.amplitude000.val.attrs['AXES'].decode().split(',')
+                if 'pol' in axisn and H.root.sol000.amplitude000.val.shape[axisn.index('pol')] == 4:
+                    amp = np.moveaxis(H.root.sol000.amplitude000.val[:], axisn.index('pol'), -1)
+                    if np.any(amp[..., 1:3] != 0):
+                        terminal_print('Detected full-Jones solutions in ' + h5 + ': solutions are not scalar')
+                        return False
 
     # check for arrays that do not have a pol-axis
     for h5 in h5list:

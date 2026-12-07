@@ -8,7 +8,7 @@ import numpy as np
 import scipy.stats
 from casacore.tables import table, taql  # type: ignore
 
-from submods.runtime_utils import get_logger, terminal_print
+from submods.runtime_utils import _track_resource_step, get_logger, terminal_print
 from submods.smearing import get_uvwmax
 from submods.telescopes import telescope_of
 
@@ -617,6 +617,7 @@ def getms_phase_stats(ms, datacolumn='DATA', uvcutfraction=0.666):
     return phasenoise
 
 
+@_track_resource_step("Visibility noise and model flux")
 def getmsmodelinfo(ms, modelcolumn, fastrms=False, uvcutfraction=0.333):
     """
     Measure summary statistics of a model visibility column.

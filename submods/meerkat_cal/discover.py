@@ -168,6 +168,25 @@ def merge_fields(per_ms):
     return fields
 
 
+def check_receptor_angle(ms):
+    """
+    Check that an input MS has the raw archive feed metadata: a non-zero FEED RECEPTOR_ANGLE (-90 deg in
+    MeerKAT archive MSs). meerkatcal swaps the X and Y feeds of every calibrator and target scan it splits
+    off (MeerKAT handedness) and sets RECEPTOR_ANGLE to 0 afterwards, so a zero angle on the input means
+    either data that were swapped already or a FEED table that was changed. With such an input the
+    calibrator scans are not swapped (prepare_calibrator_scan) while the visibilities may still need it:
+    the polarisation angle comes out mirrored and the targets get the X and Y solutions exchanged.
+    Raises ValueError for RECEPTOR_ANGLE 0.
+    """
+    from submods.meerkat_cal.prepare import has_receptor_angle
+    if not has_receptor_angle(ms):
+        raise ValueError(
+            f'{ms} has FEED RECEPTOR_ANGLE 0, while a MeerKAT archive MS has -90 deg. meerkatcal needs the raw '
+            'archive data (X and Y feeds not swapped) and swaps the feeds itself. If only the FEED table was '
+            f'changed and the visibilities are still raw, restore it with: taql "update {ms}/FEED set '
+            'RECEPTOR_ANGLE=-pi()/2". If the feeds were swapped already, start from the archive MS')
+
+
 def check_split_inputs(mslist, weightgain=False, maxspan=24.):
     """
     Check that already split MSs are raw data of one MeerKAT observation: the same channel frequencies and
@@ -176,7 +195,6 @@ def check_split_inputs(mslist, weightgain=False, maxspan=24.):
     warning. Without WEIGHT_SPECTRUM there is a warning (DP3 uses WEIGHT), or an
     error for --meerkatcal-weightgain (which needs the per-channel archive weights).
     """
-    from submods.meerkat_cal.prepare import has_receptor_angle
     if len(set(mslist)) != len(mslist):
         raise ValueError(f'An MS is given more than once: {mslist}')
     ref, ranges = None, []
@@ -191,8 +209,7 @@ def check_split_inputs(mslist, weightgain=False, maxspan=24.):
             ncorr = int(t.getcol('NUM_CORR')[0])
         if ncorr != 4:
             raise ValueError(f'{ms} has {ncorr} correlations, all four (XX, XY, YX, YY) are needed')
-        if not has_receptor_angle(ms):
-            raise ValueError(f'{ms} has RECEPTOR_ANGLE 0: the feeds were swapped already (not raw archive data)')
+        check_receptor_angle(ms)
         if ref is None:
             ref = (ms, freqs, ants)
         elif len(freqs) != len(ref[1]) or np.max(np.abs(freqs - ref[1])) > 1.:
@@ -431,6 +448,7 @@ def discover(mslist, args, outfile='misc/meerkatcal_discovery.json'):
     else:
         ms = mslist[0]
         allms = [ms]
+        check_receptor_angle(ms)
         fields = discover_fields(ms)
         roles = assign_roles(fields, args)
         autocorr = has_autocorrelations(ms)

@@ -10,6 +10,11 @@ import sys
 import argparse
 import ast
 
+try:  # imported as submods.split_irregular_timeaxis, or run as a script from the submods directory
+    from submods.dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, set_dysco_databitrate
+except ImportError:
+    from dysco_settings import DYSCO_DATABITRATES, dp3_dysco_args, set_dysco_databitrate
+
 # metadata columns of an added row that are taken from an existing row at the same time stamp
 _SAME_TIME_COLUMNS = ['TIME_CENTROID', 'FIELD_ID', 'SCAN_NUMBER', 'STATE_ID', 'OBSERVATION_ID',
                       'ARRAY_ID', 'PROCESSOR_ID', 'INTERVAL', 'EXPOSURE']
@@ -274,7 +279,8 @@ def split_ms(ms_path, overwrite=False, prefix='', dysco=True, return_mslist=Fals
                 f.write(f"msin.starttime={start_time}\n")
                 f.write(f"msin.endtime={end_time}\n")
                 if dysco:
-                    f.write("msout.storagemanager=dysco\n")
+                    for option in dp3_dysco_args(None).split():
+                        f.write(option + "\n")
                 f.write(f"msout={output_folder}/{chunk_name}\n")
                 f.write("steps=[]\n")
                 if not metadata_compression:
@@ -313,6 +319,8 @@ def main():
     parser.add_argument('--ms', help='Measurement Set', type=str, required=True)
     parser.add_argument('--overwrite', help='Overwrite existing Measurement Sets', action='store_true')
     parser.add_argument('--nodysco', help='Turn off Dysco compression', action='store_false')
+    parser.add_argument('--dysco-databitrate', help='Dysco bitrate of the visibilities (default 10)', type=int,
+                        choices=DYSCO_DATABITRATES, default=10)
     parser.add_argument('--prefix', help='Extra string to attach to the output names of the splited MS', type=str,
                         default='')
     parser.add_argument('--metadatacompression',
@@ -321,6 +329,7 @@ def main():
                         default=False)
     
     args = parser.parse_args()
+    set_dysco_databitrate(args.dysco_databitrate)
 
     # Make sure MS is regularised (same baselines at every time stamp).
     ms_path = args.ms.rstrip('/')

@@ -177,7 +177,7 @@ def read_phase_events(path, run_started_at=None, start_cycle=0, diagnostics=None
     def parse(row):
         phase = row["phase"].strip().lower()
         event = row["event"].strip().lower()
-        if phase not in RESOURCE_PHASE_STYLES or event not in {"start", "end"}:
+        if phase not in RESOURCE_PHASE_STYLES or event not in {"start", "end", "step"}:
             raise ValueError("unrecognized phase event")
         return {
             "timestamp": row.get("timestamp") or "",
@@ -185,6 +185,8 @@ def read_phase_events(path, run_started_at=None, start_cycle=0, diagnostics=None
             "cycle": _cycle_value(row["cycle"]),
             "phase": phase,
             "event": event,
+            # optional column: logs/resource_phases.csv of older versions has no detail
+            "detail": (row.get("detail") or "").strip(),
         }
     return _read_csv(
         path, ("epoch", "cycle", "phase", "event"), parse,

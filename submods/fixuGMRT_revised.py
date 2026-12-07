@@ -30,6 +30,11 @@ import numpy as np
 from casacore import tables # type: ignore
 import gc
 
+try:  # run as a script from the submods directory, or imported as submods.fixuGMRT_revised
+    from table_columns import removecols
+except ImportError:
+    from submods.table_columns import removecols
+
 
 class MS(object):
 
@@ -87,7 +92,7 @@ class MS(object):
         for columnName in ["SIGMA_SPECTRUM", "MODEL_DATA", "CORRECTED_DATA"]: # This list could possibly be expanded.
             if (self.columnExists(columnName)):
                 print("Removing column '{}'...".format(columnName))
-                self.t.removecols(columnName)
+                removecols(self.t, columnName)
 
 
     def updatePolarisation(self, twopol):
@@ -609,7 +614,7 @@ class MS(object):
         
         # Remove old column if it exists
         if self.columnExists(column_name):
-            self.t.removecols(column_name)
+            removecols(self.t, column_name)
         
         # Add new column
         self.t.addcols(tables.makecoldesc(column_name, columnDescription), dataManagerInfo)
@@ -672,7 +677,7 @@ class MS(object):
             
             # Remove original column and rename temporary column
             logging.info(f"Finalizing column '{column_name}'...")
-            self.t.removecols(column_name)
+            removecols(self.t, column_name)
             
             # Rename temporary column to original name
             # Note: Direct renaming is not supported in casacore, so we need to recreate
@@ -690,7 +695,7 @@ class MS(object):
                 gc.collect()
             
             # Remove temporary column
-            self.t.removecols(temp_column_name)
+            removecols(self.t, temp_column_name)
             
             logging.info(f"Column '{column_name}' processing complete.")
             

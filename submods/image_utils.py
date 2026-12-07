@@ -16,7 +16,7 @@ from astropy.io import fits
 from casacore.tables import table  # type: ignore
 
 from submods.fits_utils import flatten
-from submods.runtime_utils import run, terminal_print
+from submods.runtime_utils import _track_resource_step, run, terminal_print
 
 
 def frequencies_from_models(model_basename):
@@ -158,7 +158,9 @@ def rename_models(model_basename, rename_no, model_prefix = "tmp_"):
 
 def clean_up_images(imagename, model=False):
     """
-    Remeoves psf, residual, beam, and dirty channel images after a WSClean run to save disk space
+    Removes psf, residual, beam, and dirty channel images after a WSClean run to save disk space.
+    With -dd-psf-grid this includes the per-channel direction-dependent PSFs
+    (<imagename>-dNNNN-NNNN-psf.fits); the MFS images, also the MFS DD PSFs, are kept.
 
     Parameters
     ----------
@@ -170,6 +172,7 @@ def clean_up_images(imagename, model=False):
     imagelist = sorted(glob.glob(imagename + '-????-*residual*.fits'))  
     imagelist += sorted(glob.glob(imagename + '-????-*dirty*.fits')) 
     imagelist += sorted(glob.glob(imagename + '-????-*psf*.fits')) 
+    imagelist += sorted(glob.glob(imagename + '-d[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]-*psf*.fits'))
     imagelist += sorted(glob.glob(imagename + '-????-*beam*.fits')) 
     if model:
         imagelist += sorted(glob.glob(imagename + '-????-*model*.fits'))
@@ -386,6 +389,22 @@ def makemask_extended(fitsimage, outputfitsfile, kernel_size=21, rebin=None, thr
     return
 
 
+def gunzip_model_images(imagebasename):
+    """
+    Decompress the gzipped model images of a WSClean run (see gzip_model_images), for a new predict.
+
+    Parameters
+    ----------
+    imagebasename : str
+        WSClean -name of the images (e.g. 'myimage_001').
+    """
+    gzlist = (glob.glob(imagebasename + '-????-model*.fits.gz') + glob.glob(imagebasename + '-???-model*.fits.gz')
+              + glob.glob(imagebasename + '-model*.fits.gz'))
+    for gz in sorted(set(gzlist)):
+        subprocess.run(['gunzip', '-f', gz], check=True)
+
+
+@_track_resource_step("Compress model images")
 def gzip_model_images(imagebasename, n_parallel=4):
     """
     Gzips all model images with the given base name.
@@ -401,10 +420,11 @@ def gzip_model_images(imagebasename, n_parallel=4):
     imagelist1gz = glob.glob(imagebasename + '-????-model*.fits.gz') # gzip channel maps
     imagelist2gz = glob.glob(imagebasename + '-???-model*.fits.gz') # gzip MFS maps
 
-    # delete any existing compressed files to avoid confusion
+    # delete an existing compressed file only when the uncompressed image is there to replace it
     for image in imagelist1gz + imagelist2gz:
-        terminal_print('Removing ' + image + ' because it already exists')
-        Path(image).unlink(missing_ok=True)
+        if os.path.isfile(image[:-3]):
+            terminal_print('Removing ' + image + ' because it already exists')
+            Path(image).unlink(missing_ok=True)
 
     imagelist1 = glob.glob(imagebasename + '-????-model*.fits') # channel maps
     imagelist2 = glob.glob(imagebasename + '-???-model*.fits') # MFS maps
@@ -528,6 +548,59 @@ def mask_region(infilename, ds9region, outfilename):
     hdu[0].data[0][0][np.where(manualmask == True)] = 0.0
     hdu.writeto(outfilename, overwrite=True)
     return
+
+
+def sky_unit_models(imagebase):
+    """
+    Base name of model images in sky units, for a predict without facet solutions and without beam.
+
+    An image made with -apply-facet-solutions has its -model images multiplied by WSClean's facet
+    normalisation (the mean |gain|^2 of the solutions used for that image, per facet and output
+    channel); the -model-pb images are in sky units. A direction-dependent solve predicts each facet
+    without solutions, so a -model predict would let the new gains absorb the normalisation of the
+    previous solutions (per output channel, and alternating from cycle to cycle). This writes the
+    -model-pb images as <dir>/skyunits_<name>[-NNNN]-model.fits and returns that base name. Without
+    -model-pb images (no facet solutions, e.g. the first image), or when their channels differ from
+    the -model images, it returns ``imagebase`` unchanged.
+
+    Parameters
+    ----------
+    imagebase : str
+        WSClean image name of the model images (as given to -name).
+
+    Returns
+    -------
+    str
+        Image name to predict from.
+    """
+    def channel_files(suffix):
+        found = {}
+        for fn in sorted(glob.glob(imagebase + '-*' + suffix)) + sorted(glob.glob(imagebase + '-*' + suffix + '.gz')):
+            tag = fn[len(imagebase):]
+            tag = tag[:-3] if tag.endswith('.gz') else tag
+            tag = tag[:-len(suffix)]  # '-0003', or '' for a single output channel
+            if len(tag) == 5 and tag[1:].isdigit():
+                found.setdefault(tag, fn)
+        for fn in (imagebase + suffix, imagebase + suffix + '.gz'):
+            if not found and os.path.isfile(fn):
+                found[''] = fn
+        return found
+
+    pb = channel_files('-model-pb.fits')
+    if not pb:
+        return imagebase
+    if set(pb) != set(channel_files('-model.fits')):
+        terminal_print('Model images in sky units: the -model-pb and -model channels of ' + imagebase
+                       + ' differ, predicting from -model')
+        return imagebase
+    skybase = os.path.join(os.path.dirname(imagebase), 'skyunits_' + os.path.basename(imagebase))
+    for old in glob.glob(skybase + '-*model*.fits'):
+        Path(old).unlink(missing_ok=True)
+    for tag, fn in pb.items():
+        with fits.open(fn) as hdul:  # astropy also reads .fits.gz
+            hdul.writeto(skybase + tag + '-model.fits', overwrite=True)
+    terminal_print('Facet predicts without solutions and beam use the -model-pb images (sky units) of ' + imagebase)
+    return skybase
 
 
 def model_images(imagebase):

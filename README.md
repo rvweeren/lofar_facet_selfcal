@@ -12,6 +12,7 @@ The workflows are used with data from LOFAR, MeerKAT, ASKAP, ATCA, uGMRT, (E)VLA
 
 - Automated and configurable self-calibration cycles
 - Direction-independent and direction-dependent calibration
+- Full-polarization calibration of MeerKAT data from the archive measurement set (`--meerkatcal`): delay, bandpass, leakage and polarization angle, transferred to the target fields
 - Full-field imaging and facet-based processing
 - Extraction of regions of interest from larger fields
 - HDF5 calibration-table utilities and diagnostic tools
@@ -163,6 +164,24 @@ python -m facetselfcal.report /path/to/run --output /path/to/report-copy
 ```
 
 Only specify `--status` when the outcome is known; regeneration otherwise reports an unknown outcome. Keep the run products available at their original relative locations for offline browsing. An alternative output directory still links to the source products; it is not a self-contained archive.
+
+To view the report over HTTP while a run is active, opt in with `--serve-html`:
+
+```bash
+facetselfcal --serve-html your-extracted.ms
+```
+
+The viewer listens only on `127.0.0.1:8000` by default, runs until facetselfcal finishes, and serves the report plus only the in-run files linked from it; linked files outside the run directory are not served. Use `--serve-html-port` to choose another local port. It is read-only and has no authentication, so other local users or processes on the host may access it. Do not expose it on a network interface. Reload the page to see report updates.
+
+For remote access, create an SSH tunnel to the machine running facetselfcal:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 username@remote-host
+```
+
+Then open `http://127.0.0.1:8000/html_overview/index.html` in the browser on your local machine. This forwards the local browser connection to the remote loopback listener; it does not make the viewer publicly accessible.
+
+When the run directory is on a disk that other machines cannot see (for example node-local disk in a cluster job), `--html-mirror DIR` keeps a copy of the report, with its plots, in a directory on shared storage. See [submods/documentation/html_report_remote.md](submods/documentation/html_report_remote.md) for this and other ways to follow a run from another machine.
 
 
 <table>

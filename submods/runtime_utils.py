@@ -23,12 +23,14 @@ from pathlib import Path
 try:
     from facetselfcal.resource_chart import (DP3_EXECUTION_END_MARKER,
                                              DP3_EXECUTION_START_MARKER,
+                                             describe_command,
                                              dp3_command_phases,
                                              dp3_workflow_step_kinds,
                                              wsclean_workflow_step_kind)
 except ImportError:
     from resource_chart import (DP3_EXECUTION_END_MARKER,
                                 DP3_EXECUTION_START_MARKER,
+                                describe_command,
                                 dp3_command_phases,
                                 dp3_workflow_step_kinds,
                                 wsclean_workflow_step_kind)
@@ -86,7 +88,69 @@ def terminal_print(*args, **kwargs):
     builtins.print(prefixed_message, **kwargs)
 
 
-def run(command, log=False, taql=False):
+COMMAND_LOG_HEADER = '# facetselfcal command: '
+
+
+def _run_with_logfile(command, logfile):
+    """
+    Run a shell command, pass its output on to stdout unchanged, and keep a copy in ``logfile``.
+
+    The output (stdout and stderr together) is read in blocks, not lines, so progress bars that
+    use carriage returns still update in the terminal. The first line of the log file is the
+    command itself (``COMMAND_LOG_HEADER``), so that the log can be interpreted on its own.
+
+    Parameters
+    ----------
+    command : str
+        Shell command to execute.
+    logfile : str
+        Path of the copy of the output; its directory is created if needed. An existing file is
+        overwritten.
+
+    Returns
+    -------
+    int
+        The return code of the command.
+    """
+    logdir = os.path.dirname(logfile)
+    if logdir:
+        os.makedirs(logdir, exist_ok=True)
+    out = getattr(sys.stdout, 'buffer', None)
+    try:
+        copy = open(logfile, 'wb')
+        copy.write((COMMAND_LOG_HEADER + command + '\n').encode('utf-8', errors='replace'))
+    except OSError as exc:  # the copy is only for diagnostics: run the command anyway
+        logger.warning('Cannot write %s: %s' % (logfile, exc))
+        copy = None
+    sys.stdout.flush()
+    process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    fd = process.stdout.fileno()
+    try:
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            if copy is not None:
+                try:
+                    copy.write(block)
+                except OSError as exc:  # e.g. disk full: stop the copy, keep passing the output on
+                    logger.warning('Cannot write %s: %s' % (logfile, exc))
+                    copy.close()
+                    copy = None
+            if out is not None:
+                out.write(block)
+                out.flush()
+            else:  # stdout without a binary buffer (e.g. replaced by a test harness)
+                sys.stdout.write(block.decode('utf-8', errors='replace'))
+                sys.stdout.flush()
+    finally:
+        process.stdout.close()
+        if copy is not None:
+            copy.close()
+    return process.wait()
+
+
+def run(command, log=False, taql=False, logfile=None):
     """
     Execute a shell command through subprocess
 
@@ -98,6 +162,10 @@ def run(command, log=False, taql=False):
         Print and log the command before running it.
     taql : bool, optional
         Capture and decode the command output using the TAQL execution path.
+    logfile : str or None, optional
+        Also write the output of the command to this file (not with ``taql``). The output still
+        goes to stdout as it is produced. Used for the WSClean imaging runs, whose log is read
+        afterwards (submods/auto_niter.py).
 
     Returns
     -------
@@ -124,38 +192,50 @@ def run(command, log=False, taql=False):
             )
         )
     resource_monitor = _RESOURCE_MONITOR
+    command_label = describe_command(command) if resource_monitor is not None else ""
     # Open the DP3 phase bars now so they grow with the resource curves.
     dp3_phase_token = (
-        resource_monitor.begin_phase_intervals(dp3_phases)
+        resource_monitor.begin_phase_intervals(dp3_phases, detail=command_label)
         if resource_monitor is not None and dp3_phases
         else None
     )
+    # the command as the current step (live status text, hover label of the open phase bar)
+    step_token = (
+        resource_monitor.push_step(command_label)
+        if resource_monitor is not None and command_label
+        else None
+    )
+    stderr = None
     try:
         if taql:
             process = subprocess.run(
                 command, shell=True, capture_output=True, encoding="utf-8"
             )
+            retval = process.returncode
+            stderr = process.stderr
+        elif logfile is not None:
+            retval = _run_with_logfile(command, logfile)
         else:
             process = subprocess.run(
                 command, shell=True, stderr=subprocess.STDOUT, encoding="utf-8"
             )
+            retval = process.returncode
         if dp3_execution_id is not None:
             logger.info(
                 DP3_EXECUTION_END_MARKER
                 + json.dumps(
                     {
                         "id": dp3_execution_id,
-                        "returncode": process.returncode,
+                        "returncode": retval,
                     },
                     separators=(",", ":"),
                 )
             )
     finally:
+        if step_token is not None:
+            resource_monitor.pop_step(step_token)
         if dp3_phase_token is not None:
             resource_monitor.end_phase_intervals(dp3_phase_token)
-    retval = process.returncode
-    #stdout = process.stdout
-    stderr = process.stderr
 
     if taql: # to catch the error in taql which does not give a non-zero return value but instead writes "Error" in the output
         if "Error" in stderr:
@@ -200,20 +280,70 @@ def _run_directory_lock(run_directory):
         yield
 
 
+@contextmanager
+def resource_phase(phase):
+    """Mark a block as a resource-monitor phase (a row of bars in the resource chart).
+
+    Phases nest: the enclosing phase is resumed when the block ends.
+    """
+    monitor = get_resource_monitor()
+    if monitor is None:
+        yield
+        return
+    previous_phase = monitor.set_phase(phase)
+    try:
+        yield
+    finally:
+        monitor.set_phase(previous_phase)
+
+
+@contextmanager
+def resource_step(text):
+    """Name the work of a block for the live status text and the hover label of the phase bar.
+
+    External commands started with ``run`` are named automatically; use this for longer
+    in-process work, e.g. ``with resource_step("PyBDSF on error map 1/3"):``.
+    """
+    monitor = get_resource_monitor()
+    token = monitor.push_step(text) if monitor is not None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            monitor.pop_step(token)
+
+
+def set_resource_phase(phase):
+    """Set the current resource-monitor phase (None: no phase); returns the previous one.
+
+    For long stretches of the workflow that are not a single function, e.g. the setup before
+    the first cycle. Phases set by ``resource_phase`` or ``_track_resource_phase`` inside such a
+    stretch resume it when they end.
+    """
+    monitor = get_resource_monitor()
+    return None if monitor is None else monitor.set_phase(phase)
+
+
+def _track_resource_step(text):
+    """Name a workflow function's execution as a step (see ``resource_step``)."""
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            with resource_step(text):
+                return function(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
 def _track_resource_phase(phase):
     """Mark a workflow function's execution as a resource-monitor phase."""
     def decorate(function):
         @wraps(function)
         def wrapped(*args, **kwargs):
-            monitor = get_resource_monitor()
-            if monitor is None:
+            with resource_phase(phase):
                 return function(*args, **kwargs)
-
-            previous_phase = monitor.set_phase(phase)
-            try:
-                return function(*args, **kwargs)
-            finally:
-                monitor.set_phase(previous_phase)
 
         return wrapped
 
@@ -318,6 +448,13 @@ def _log_machine_info():
         _format_machine_bytes(ram_total),
         _format_machine_bytes(ram_available),
     )
+    try:  # memory for this run: job limits (cgroup, SLURM, ulimit) and the node's MemAvailable
+        from submods.wsclean_memory import available_memory
+        job_available, _, limiting = available_memory()
+        logger.info("Memory available to this run: %s (limited by %s)",
+                    _format_machine_bytes(job_available), limiting)
+    except Exception:  # logging only
+        pass
 
     run_directory = Path.cwd()
     try:

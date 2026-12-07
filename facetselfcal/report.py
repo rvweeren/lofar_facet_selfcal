@@ -35,10 +35,12 @@ from .resource_chart import (
     dp3_command_phases,
     dp3_workflow_step_kinds,
     generate_resource_svg,
+    phase_coverage,
     phase_intervals_from_events,
     resource_chart_browser_js,
     resource_chart_data_json,
     downsample_resource_samples,
+    find_resource_gaps,
     wsclean_workflow_step_kind,
 )
 
@@ -52,7 +54,7 @@ _PAGE_NAMES = {
     "imaging.html": "Imaging",
     "extraction.html": "Extraction",
     "directions.html": "Directions",
-    "calibration.html": "Calibration",
+    "calibration.html": "Calibration solutions",
     "solutions.html": "Solution intervals",
     "bandpass.html": "Bandpass",
     "polarisation.html": "Polarisation",
@@ -62,25 +64,6 @@ _PAGE_NAMES = {
 _OPTIONAL_PAGES = frozenset({
     "extraction.html", "directions.html", "bandpass.html", "polarisation.html", "solutions.html",
 })
-
-_SUMMARY_KEYS = (
-    "telescope",
-    "DDE",
-    "imager",
-    "imagename",
-    "start",
-    "stop",
-    "imsize",
-    "pixelscale",
-    "niter",
-    "soltype_list",
-    "solint_list",
-    "nchan_list",
-    "soltypecycles_list",
-    "smoothnessconstraint_list",
-    "facetdirections",
-    "forwidefield",
-)
 
 _MS_METADATA_FIELDS = (
     ("Telescope", ("Telescope",)),
@@ -112,6 +95,16 @@ DDPSFGRID_SUGGESTION_MARKER = "dd-psf-grid suggestion:"
 _DDPSFGRID_SUGGESTION_RE = re.compile(
     r"^dd-psf-grid suggestion:\s*cycle (\d+), used (\d+), suggested (\d+)"
 )
+# selfcal.log line with how deep WSClean cleaned the image of a cycle; must match
+# NITER_CHECK_MARKER and the message in niter_check (submods/auto_niter.py)
+NITER_CHECK_MARKER = "niter check:"
+_NITER_CHECK_RE = re.compile(
+    r"^niter check:\s*cycle (\d+), used (\d+), iterations (\d+|-), reason ([a-z ]+), "
+    r"ratio ([0-9.]+|-), suggested (\d+|-)(?:, next (\d+|-))?(, reset)?"
+)
+# per-cycle diagnostics written by submods/auto_niter.py
+AUTO_NITER_STATE = "misc/auto_niter.json"
+AUTO_NITER_LOG_DIR = "misc/wsclean_logs"
 
 _CSS = r"""
 :root {
@@ -205,6 +198,27 @@ section { margin: 26px 0 0; }
 .status-failed { color: #991b1b; background: var(--red-pale); border: 1px solid var(--red-border); }
 .status-interrupted, .status-stopped, .status-unknown { color: #92400e; background: var(--amber-pale); border: 1px solid var(--amber-border); }
 .status-detail { color: var(--ink-secondary); font-size: 13px; }
+.status-live-frame { display: block; flex: 1 1 320px; min-width: 0; height: 28px; border: 0; background: transparent; }
+/* live styling of a running facetselfcal: report.js sets html.run-live while the resource
+   monitor's live pages are rewritten (heartbeat), so a killed run does not look active */
+.status-pulse { display: inline-block; position: relative; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: #94a3b8; vertical-align: 1px; }
+.status-pulse::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; background: #7dd3fc; z-index: -1; opacity: 0; }
+html.run-live .status-pulse { background: #0284c7; }
+html.run-live .status-pulse::after { animation: live-dot-pulse 1.6s ease-out infinite; }
+html.run-live .status-running { animation: live-badge-breathe 2.6s ease-in-out infinite; }
+html.run-live .site-header { position: relative; }
+html.run-live .site-header::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; pointer-events: none; background: linear-gradient(90deg, rgba(94,234,212,0) 0%, #5eead4 50%, rgba(94,234,212,0) 100%) no-repeat; background-size: 30% 100%; animation: live-header-bar 2.8s cubic-bezier(.45,0,.25,1) infinite; }
+.live-pill { display: none; align-items: center; gap: 5px; margin-left: 10px; padding: 2px 8px 2px 7px; border: 1px solid var(--teal-border); border-radius: 999px; background: var(--teal-light); color: var(--teal-dark); font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; vertical-align: 3px; }
+html.run-live .live-pill { display: inline-flex; }
+.live-pill-dot { position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--teal); }
+.live-pill-dot::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; background: var(--teal-border); z-index: -1; animation: live-dot-pulse 1.6s ease-out infinite; }
+@keyframes live-dot-pulse { 0% { transform: scale(.6); opacity: .9; } 70%, 100% { transform: scale(2.2); opacity: 0; } }
+@keyframes live-badge-breathe { 0%, 100% { box-shadow: 0 0 0 0 rgba(2,132,199,0); } 50% { box-shadow: 0 0 0 5px rgba(2,132,199,.16); } }
+@keyframes live-header-bar { 0% { background-position: -45% 0; } 100% { background-position: 145% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  html.run-live .status-pulse::after, html.run-live .status-running, .live-pill-dot::after { animation: none; }
+  html.run-live .site-header::after { animation: none; background-size: 100% 100%; opacity: .5; }
+}
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); grid-auto-rows: 1fr; align-items: stretch; gap: 10px; margin: 16px 0 24px; }
 .metric { min-width: 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 1px 3px rgba(15,23,42,0.04); border-top: 3px solid var(--teal); }
 .metric-link { color: inherit; text-decoration: none; }
@@ -216,31 +230,86 @@ section { margin: 26px 0 0; }
 .env-card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; box-shadow: 0 1px 2px rgba(15,23,42,0.03); }
 .env-card strong { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 4px; }
 .env-card span { font-size: 13px; color: var(--ink); font-weight: 600; word-break: break-word; }
+.run-summary { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 1px 3px rgba(15,23,42,0.04); }
+.summary-band { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 14px; padding: 10px 16px; border-top: 1px solid var(--line-light); }
+.summary-band:first-child { border-top: 0; }
+.summary-label { padding-top: 2px; color: var(--muted); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+.summary-facts { display: flex; flex-wrap: wrap; align-items: baseline; row-gap: 2px; font-size: 13.5px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.summary-fact { white-space: nowrap; }
+.summary-fact + .summary-fact::before { content: "\00b7"; margin: 0 9px; color: var(--muted); }
+.summary-fact strong { font-weight: 650; }
+.summary-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.chip { display: inline-block; padding: 1px 9px; font-size: 11.5px; line-height: 18px; color: var(--teal-deep); background: var(--teal-light); border: 1px solid var(--teal-border); border-radius: 999px; overflow-wrap: anywhere; }
+.solve-chain { display: flex; flex-wrap: wrap; gap: 8px 26px; margin: 0; padding: 0; list-style: none; counter-reset: none; }
+.solve-step { position: relative; display: flex; flex-direction: column; min-width: 150px; max-width: 230px; padding: 7px 11px 7px 34px; background: var(--surface-alt); border: 1px solid var(--line); border-top: 3px solid var(--teal); border-radius: 6px; font-variant-numeric: tabular-nums; }
+.solve-step + .solve-step::before { content: "\2192"; position: absolute; left: -20px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 15px; }
+.solve-index { position: absolute; left: 9px; top: 8px; width: 18px; height: 18px; border-radius: 50%; background: var(--teal); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+.solve-type { align-self: flex-start; padding: 0; background: none; font-size: 12.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.solve-detail { font-size: 12px; color: var(--ink-secondary); }
+.solve-start { margin-top: auto; padding-top: 2px; font-size: 11px; color: var(--muted); }
+.solve-options { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.solve-options .chip { font-size: 11px; line-height: 16px; padding: 0 7px; }
+.summary-pending, .summary-note { margin: 0; color: var(--muted); font-size: 12.5px; }
+.summary-note { margin-top: 6px; }
+.summary-command { margin-top: 10px; }
+@media (max-width: 560px) {
+  .summary-band { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px 12px; }
+  .summary-facts { column-gap: 14px; }
+  .summary-fact { white-space: normal; }
+  .summary-fact + .summary-fact::before { content: none; }
+  .solve-chain { flex-direction: column; gap: 22px; }
+  .solve-step { max-width: none; }
+  .solve-step + .solve-step::before { content: "\2193"; left: 50%; top: -21px; transform: translateX(-50%); }
+}
 .notice { margin: 16px 0; border: 1px solid var(--amber-border); border-left: 4px solid var(--amber); background: var(--amber-pale); border-radius: 6px; padding: 12px 16px; color: #78350f; }
 .notice.error { border-color: var(--red-border); border-left-color: var(--red); background: var(--red-pale); color: #7f1d1d; }
 .notice.info { border-color: var(--blue-border); border-left-color: var(--blue); background: var(--blue-pale); color: #0c4a6e; }
 .notice.success { border-color: var(--green-border); border-left-color: var(--green); background: var(--green-pale); color: #14532d; }
 .notice p { margin: 4px 0 0; }
 .data-table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.data-table.progression-table { table-layout: fixed; min-width: 1100px; }
-.data-table.progression-table thead th:nth-child(1) { width: 9%; }
-.data-table.progression-table thead th:nth-child(2) { width: 13%; }
-.data-table.progression-table thead th:nth-child(3) { width: 8%; white-space: nowrap; }
-.data-table.progression-table thead th:nth-child(4) { width: 9%; }
-.data-table.progression-table thead th:nth-child(5) { width: 9%; }
-.data-table.progression-table thead th:nth-child(6) { width: 7%; }
-.data-table.progression-table thead th:nth-child(7) { width: 14%; }
-.data-table.progression-table thead th:nth-child(8) { width: 8%; }
-.data-table.progression-table thead th:nth-child(9) { width: 11%; white-space: nowrap; }
-.data-table.progression-table thead th:nth-child(10) { width: 12%; }
+.data-table.progression-table { table-layout: fixed; min-width: 1200px; }
+.data-table.progression-table thead th:nth-child(1) { width: 8%; }
+.data-table.progression-table thead th:nth-child(2) { width: 12%; }
+.data-table.progression-table thead th:nth-child(3) { width: 7%; white-space: nowrap; }
+.data-table.progression-table thead th:nth-child(4) { width: 8%; }
+.data-table.progression-table thead th:nth-child(5) { width: 8%; }
+.data-table.progression-table thead th:nth-child(6) { width: 6%; }
+.data-table.progression-table thead th:nth-child(7) { width: 11%; }
+.data-table.progression-table thead th:nth-child(8) { width: 12%; }
+.data-table.progression-table thead th:nth-child(9) { width: 7%; }
+.data-table.progression-table thead th:nth-child(10) { width: 10%; white-space: nowrap; }
+.data-table.progression-table thead th:nth-child(11) { width: 11%; }
+.wrnnls-facts { margin: 4px 0 12px; padding-left: 20px; }
+.wrnnls-facts li { margin: 3px 0; }
+.wrnnls-figure { margin: 12px 0; }
+.wrnnls-figure img { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 4px; }
+.wrnnls-figure figcaption { margin-top: 6px; font-size: 13px; color: var(--ink-secondary); }
+.wrnnls-chart svg { max-width: 100%; height: auto; }
+.wrnnls-chart-line { fill: none; stroke: var(--teal-dark); stroke-width: 1.5; stroke-linejoin: round; }
+.wrnnls-chart-point { fill: var(--teal-dark); }
+.wrnnls-chart-anchored { fill: var(--surface, #fff); stroke: #b2182b; stroke-width: 2; }
+.niter-limit { display: inline-block; white-space: nowrap; padding: 0 6px; border-radius: 4px; color: #78350f; background: var(--amber-pale); border: 1px solid var(--amber-border); }
+.niter-chart-earlier { fill: none; stroke: #cbd5e1; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.niter-chart-latest { fill: none; stroke: var(--teal-dark); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.niter-chart-extrapolation { fill: none; stroke: var(--teal-dark); stroke-width: 2; stroke-dasharray: 5 4; }
+.niter-chart-niter { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 3; }
+.niter-chart-point-earlier { fill: #cbd5e1; stroke: var(--surface); stroke-width: 2; }
+.niter-chart-point-latest { fill: var(--teal-dark); stroke: var(--surface); stroke-width: 2; }
+.niter-chart-target { fill: var(--surface); stroke: var(--teal-dark); stroke-width: 2; }
+.niter-chart-legend { fill: var(--ink-secondary); font-size: 11px; }
+.niter-rule { display: block; min-width: 11em; color: var(--muted); font-size: 12px; }
 .ddpsf-mismatch { display: inline-block; white-space: nowrap; padding: 0 6px; border-radius: 4px; color: #78350f; background: var(--amber-pale); border: 1px solid var(--amber-border); }
 .data-table.progression-table th, .data-table.progression-table td { overflow-wrap: anywhere; }
 .data-table.progression-table thead th { overflow-wrap: normal; }
+/* right-aligned like their (numeric) cells: Duration, RMS noise, Dynamic range, DD PSF grid,
+   Niter, Interval, Smoothness; Solution Type and Workflow Steps are text */
 .data-table.progression-table thead th:nth-child(3),
 .data-table.progression-table thead th:nth-child(4),
 .data-table.progression-table thead th:nth-child(5),
+.data-table.progression-table thead th:nth-child(6),
 .data-table.progression-table thead th:nth-child(7),
-.data-table.progression-table thead th:nth-child(8) { text-align: right; }
+.data-table.progression-table thead th:nth-child(9),
+.data-table.progression-table thead th:nth-child(10) { text-align: right; }
 .data-table.progression-table td.numeric { white-space: normal; }
 /* one line per solve in the soltype/solint/smoothness cells, so the lines
    of the three columns stay aligned; overlong values are cut with an ellipsis */
@@ -287,8 +356,23 @@ pre { max-width: 100%; margin: 0; padding: 12px 14px; overflow: auto; background
 .file-list li { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .file-list li:last-child { border-bottom: none; }
 .file-list li:nth-child(even) { background: #fafcff; }
+/* long lists (e.g. one WSClean log per cycle) scroll inside a box of about seven rows */
+.file-list-scroll { max-height: 420px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .file-size { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
 .search-row { display: flex; align-items: center; gap: 12px; margin: 12px 0; }
+.config-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); grid-auto-flow: row dense; margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.config-grid .config-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; padding: 5px 12px; border-bottom: 1px solid var(--line-light); border-right: 1px solid var(--line-light); }
+.config-grid .config-row[hidden] { display: none; }
+.config-grid .config-row.config-wide { grid-column: 1 / -1; justify-content: flex-start; align-items: flex-start; }
+.config-grid .config-row.config-wide dt { width: 200px; }
+.config-grid .config-row.config-wide dd { flex: 1 1 auto; text-align: left; }
+.config-list { margin: 0; padding: 0; list-style: none; }
+.config-list li { margin: 1px 0; }
+.config-grid dt { flex: 0 0 auto; color: var(--ink-secondary); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.config-grid dd { flex: 0 1 auto; min-width: 0; margin: 0; font-size: 13px; text-align: right; overflow-wrap: anywhere; }
+.config-grid dd code { white-space: normal; overflow-wrap: anywhere; }
+.config-defaults { margin-top: 12px; }
+.config-defaults > summary { margin-bottom: 8px; }
 .search-row label { color: var(--muted); font-size: 13px; font-weight: 500; }
 .search-row input { width: min(440px, 100%); min-height: 36px; border: 1px solid #cbd5e1; border-radius: 4px; padding: 7px 11px; color: var(--ink); background: white; font: inherit; }
 .search-row input:focus { outline: 2px solid var(--teal); outline-offset: 1px; }
@@ -314,6 +398,12 @@ figcaption .caption-detail { display: block; color: var(--muted); margin-top: 3p
 .blink-rate output { margin-left: 5px; color: var(--ink); font-weight: 600; }
 .blink-controls button { min-height: 36px; border: 1px solid var(--teal-dark); border-radius: 4px; padding: 6px 14px; color: white; background: var(--teal-dark); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
 .blink-controls button:hover { background: var(--teal-deep); }
+.blink-frame { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+.blink-frame > span { display: flex; align-items: center; gap: 6px; }
+.blink-frame input { width: 200px; margin: 0; }
+.blink-frame output { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.blink-controls button.blink-step { min-height: 28px; padding: 2px 10px; color: var(--teal-dark); background: var(--surface); font-size: 15px; line-height: 1; }
+.blink-controls button.blink-step:hover { color: white; background: var(--teal-dark); }
 .overlay-toggle { align-self: center; color: var(--ink-secondary); font-size: 13px; font-weight: 600; cursor: pointer; }
 .overlay-toggle input { vertical-align: middle; margin: 0 4px 0 0; }
 .blink-preview { margin: 0; }
@@ -321,6 +411,10 @@ figcaption .caption-detail { display: block; color: var(--muted); margin-top: 3p
 .blink-zoom .blink-viewport { max-height: 85vh; overflow: auto; background: #e2e8f0; }
 .blink-zoom .blink-preview img { width: auto; max-width: none; height: auto; margin: 0 auto; image-rendering: pixelated; }
 .blink-zoom .blink-preview img.blink-fit { width: 100%; height: min(80vh, 900px); object-fit: contain; image-rendering: auto; }
+.blink-series { flex: 1 1 320px; }
+.blink-series select { width: 100%; max-width: 640px; }
+.blink-preview a[data-blink-link] { display: block; }
+.blink-link { display: inline-block; margin-top: 2px; font-size: 12px; }
 .blink-controls select { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 4px; background: white; color: var(--ink); font: inherit; font-size: 13px; }
 .compare-zoom .compare-views figure img { height: auto; }
 .compare-tool { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); padding: 14px; margin: 14px 0; }
@@ -443,6 +537,9 @@ figcaption .caption-detail { display: block; color: var(--muted); margin-top: 3p
 .resource-card strong { display: block; font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: .05em; margin-bottom: 4px; }
 .resource-card span { font-size: 18px; font-weight: 700; color: var(--ink); }
 .resource-live-frame { display: block; width: 100%; height: 142px; margin: 0 0 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
+.resource-live-frame.compact { height: 34px; margin: 0; border: 0; border-radius: 0; background: transparent; }
+.summary-body > .resource-live-frame:not(.compact) { margin: 0; }
+.summary-band:has(.resource-live-frame.compact) .summary-label { padding-top: 9px; }
 .resource-chart-live-frame { display: block; width: 100%; height: 360px; margin: 0 0 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
 .log-tail-live-frame { display: block; width: 100%; height: 480px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
 .resource-chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(15,23,42,0.03); }
@@ -495,6 +592,7 @@ footer { border-top: 1px solid var(--line); padding: 18px 0 26px; color: var(--m
   main { padding-top: 20px; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .resource-live-frame { height: 196px; }
+    .resource-live-frame.compact { height: 92px; }
     .resource-chart-live-frame { height: 250px; }
   .metric { padding: 12px; }
   .metric-value { font-size: 20px; }
@@ -539,6 +637,35 @@ def _report_css():
 .dircut-tile.dircut-empty img { visibility: hidden; }
 .dircut-missing { position: absolute; top: 40%; left: 0; right: 0; color: #cbd5e1; font-size: 12px; text-align: center; }
 .dircut-badge { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 8px; background: var(--amber); color: #1f2937; font-size: 11px; font-weight: 600; }
+.cycdiff + .cycdiff { margin-top: 28px; }
+.cycdiff h3 { margin: 0 0 8px; font-size: 15px; }
+.cycdiff-controls { align-items: center; }
+.cycdiff-choice { display: grid; gap: 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.cycdiff-choice .pill-group { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.dircut-controls.cycdiff-controls .pill-btn { min-height: 0; padding: 5px 12px; border: 1px solid #cbd5e1; border-radius: 16px; background: var(--surface); color: var(--ink-secondary); font-size: 12px; font-weight: 600; }
+.dircut-controls.cycdiff-controls .pill-btn:hover { background: var(--surface-alt); border-color: var(--muted); color: var(--ink); }
+.dircut-controls.cycdiff-controls .pill-btn.active { background: var(--teal-dark); border-color: var(--teal-dark); color: white; }
+.cycdiff[data-scale="shared"] .cycdiff-panel-only, .cycdiff[data-scale="panel"] .cycdiff-shared-only { display: none; }
+.cycdiff-colorbar { display: flex; align-items: flex-start; gap: 10px; max-width: 720px; margin: 14px 0 4px; font-size: 12px; color: var(--ink-secondary); }
+.cycdiff-colorbar-end { padding-top: 1px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cycdiff-colorbar-scale { flex: 1; display: grid; gap: 3px; }
+.cycdiff-gradient { display: block; height: 14px; border-radius: 3px; border: 1px solid var(--line); }
+.cycdiff-colorbar-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+.cycdiff-chart svg { max-width: 100%; height: auto; }
+.cycdiff-chart g[hidden] { display: none; }
+.cycdiff-chart-rms { fill: none; stroke: var(--teal-dark); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.cycdiff-chart-rms-point { fill: var(--teal-dark); }
+.cycdiff-chart-robust { fill: none; stroke: #b2182b; stroke-width: 2; stroke-dasharray: 6 4; stroke-linecap: round; stroke-linejoin: round; }
+.cycdiff-chart-robust-point { fill: #b2182b; }
+.cycdiff-chart-noise { stroke: #94a3b8; stroke-width: 1.5; stroke-dasharray: 2 4; }
+.cycdiff-grid { --cycdiff-size: 320px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--cycdiff-size), 100%), 1fr)); gap: 14px; margin-top: 12px; }
+.cycdiff-tile { margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+.cycdiff-tile[hidden] { display: none; }
+.cycdiff-tile a { display: block; }
+.cycdiff-tile img { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1; object-fit: contain; background: #f7f7f7; border-radius: 3px; }
+.cycdiff-tile figcaption { margin-top: 6px; font-size: 13px; }
+.cycdiff-tile .caption-detail { display: block; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.cycdiff-skipped { display: grid; place-items: center; aspect-ratio: 1 / 1; padding: 12px; border-radius: 3px; background: var(--surface-alt); color: var(--muted); font-size: 12px; text-align: center; }
 .dirmap { margin: 6px 0 0; }
 .dirmap-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 6px; }
 .dirmap-cycle-select { display: grid; gap: 4px; font-size: 12px; font-weight: 600; color: var(--ink-secondary); }
@@ -840,6 +967,26 @@ document.addEventListener("DOMContentLoaded", function () {
         var overlayToggle = tool.querySelector("[data-overlay-toggle]");
         var scaleSelect = tool.querySelector("[data-blink-scale]");
         var viewport = tool.querySelector(".blink-viewport");
+        var frameSlider = tool.querySelector("[data-blink-frame]");
+        var frameOutput = tool.querySelector("[data-blink-frame-output]");
+        var link = tool.querySelector("[data-blink-link]");
+        // series tool (solution plots over the selfcal cycles): a select chooses the frames;
+        // each frame is [label, src], "#series=<key>" in the URL preselects a series
+        var seriesSelect = tool.querySelector("[data-blink-series-select]");
+        var series = null;
+        if (seriesSelect) {
+            series = JSON.parse(tool.getAttribute("data-blink-series") || "{}");
+            var wanted = new URLSearchParams(window.location.hash.slice(1)).get("series");
+            if (wanted && Object.prototype.hasOwnProperty.call(series, wanted)) seriesSelect.value = wanted;
+            var toFrames = function (key) {
+                return (series[key] || []).map(function (item) {
+                    var name = item[1].split("/").pop();
+                    try { name = decodeURIComponent(name); } catch (e) { /* keep the encoded name */ }
+                    return {label: item[0] + ": " + name, src: item[1]};
+                });
+            };
+            frames = toFrames(seriesSelect.value);
+        }
         var scaled = false;
         var timer = null;
         var frameIndex = 0;
@@ -872,7 +1019,10 @@ document.addEventListener("DOMContentLoaded", function () {
             var showOverlays = !overlayToggle || overlayToggle.checked;
             image.src = !showOverlays && frame.plain ? frame.plain : frame.src;
             image.alt = frame.label;
+            if (link) link.href = frame.src;
             caption.textContent = frame.label;
+            if (frameSlider) frameSlider.value = String(frameIndex);
+            if (frameOutput) frameOutput.textContent = (frameIndex + 1) + " / " + frames.length;
         };
         var tick = function () {
             frameIndex = (frameIndex + 1) % frames.length;
@@ -887,7 +1037,7 @@ document.addEventListener("DOMContentLoaded", function () {
             toggle.setAttribute("aria-pressed", "false");
         };
         var start = function () {
-            frameIndex = 0;
+            // continue from the frame on screen (set by hand with the frame slider)
             render();
             timer = window.setInterval(tick, Number(interval.value));
             toggle.textContent = "Stop blinking";
@@ -908,7 +1058,37 @@ document.addEventListener("DOMContentLoaded", function () {
             if (timer === null) start();
             else stop();
         });
+        // manual stepping stops the blinking
+        if (frameSlider) {
+            frameSlider.addEventListener("input", function () {
+                stop();
+                frameIndex = Number(frameSlider.value);
+                render();
+            });
+        }
+        tool.querySelectorAll("[data-blink-step]").forEach(function (button) {
+            button.addEventListener("click", function () {
+                stop();
+                var step = Number(button.getAttribute("data-blink-step"));
+                frameIndex = (frameIndex + step + frames.length) % frames.length;
+                render();
+            });
+        });
         if (overlayToggle) overlayToggle.addEventListener("change", render);
+        if (seriesSelect) {
+            seriesSelect.addEventListener("change", function () {
+                // stay on the same cycle when the new series has it
+                var current = frames[frameIndex] ? frames[frameIndex].label.split(":")[0] : null;
+                frames = toFrames(seriesSelect.value);
+                frameIndex = 0;
+                frames.forEach(function (frame, index) {
+                    if (frame.label.split(":")[0] === current) frameIndex = index;
+                });
+                if (frameSlider) frameSlider.max = String(frames.length - 1);
+                history.replaceState(null, "", "#series=" + encodeURIComponent(seriesSelect.value));
+                render();
+            });
+        }
         render();
     });
 
@@ -1578,6 +1758,58 @@ document.addEventListener("DOMContentLoaded", function () {
         }
     });
 
+    // Cycle differences: choose the cycle step, the order and the panel size
+    document.querySelectorAll("[data-cycdiff]").forEach(function (block) {
+        var grid = block.querySelector("[data-cycdiff-grid]");
+        var buttons = Array.from(block.querySelectorAll("[data-cycdiff-lag]"));
+        var tiles = Array.from(block.querySelectorAll("[data-cycdiff-tile]"));
+        var groups = Array.from(block.querySelectorAll("[data-cycdiff-lag-group]"));
+        var scaleButtons = Array.from(block.querySelectorAll("[data-cycdiff-scale]"));
+        scaleButtons.forEach(function (button) {
+            button.addEventListener("click", function () {
+                var scale = button.getAttribute("data-cycdiff-scale");
+                block.setAttribute("data-scale", scale);
+                scaleButtons.forEach(function (other) {
+                    var active = other === button;
+                    other.classList.toggle("active", active);
+                    other.setAttribute("aria-pressed", active ? "true" : "false");
+                });
+                block.querySelectorAll("[data-cycdiff-image]").forEach(function (image) {
+                    var src = image.getAttribute(scale === "panel" ? "data-src-panel" : "data-src-shared");
+                    image.src = src;
+                    var link = image.closest("[data-cycdiff-link]");
+                    if (link) link.href = src;
+                });
+            });
+        });
+        var order = block.querySelector("[data-cycdiff-order]");
+        var size = block.querySelector("[data-cycdiff-size]");
+        var showLag = function (lag) {
+            buttons.forEach(function (button) {
+                var active = button.getAttribute("data-cycdiff-lag") === lag;
+                button.classList.toggle("active", active);
+                button.setAttribute("aria-pressed", active ? "true" : "false");
+            });
+            tiles.forEach(function (tile) { tile.hidden = tile.getAttribute("data-lag") !== lag; });
+            groups.forEach(function (group) {
+                if (group.getAttribute("data-cycdiff-lag-group") === lag) group.removeAttribute("hidden");
+                else group.setAttribute("hidden", "");
+            });
+        };
+        buttons.forEach(function (button) {
+            button.addEventListener("click", function () { showLag(button.getAttribute("data-cycdiff-lag")); });
+        });
+        if (order) order.addEventListener("change", function () {
+            var sign = order.value === "asc" ? 1 : -1;
+            tiles.sort(function (a, b) {
+                return sign * (Number(a.getAttribute("data-cycle")) - Number(b.getAttribute("data-cycle")));
+            }).forEach(function (tile) { grid.appendChild(tile); });
+        });
+        if (size) size.addEventListener("change", function () {
+            grid.style.setProperty("--cycdiff-size", size.value + "px");
+        });
+    });
+
     document.querySelectorAll("[data-dirmap]").forEach(function (map) {
         var data = JSON.parse(map.getAttribute("data-dirmap-directions") || "{}");
         var select = map.querySelector("[data-dirmap-cycle]");
@@ -1698,6 +1930,69 @@ document.addEventListener("DOMContentLoaded", function () {
 # Reusable inline-SVG chart helpers (all-antenna overlays with an include /
 # exclude checklist, and series charts with error bars), plus the scripts of
 # the bandpass overlay view and the Polarisation page.
+# Live styling of a running facetselfcal (see _live_body_attributes): html.run-live while the live
+# pages of the resource monitor send heartbeats, and the elapsed time counting up.
+_LIVE_RUN_JS = r"""
+(function () {
+    var body = document.body;
+    if (!body || body.getAttribute("data-run-status") !== "running") return;
+    var root = document.documentElement;
+    var STALE_SECONDS = 300;
+    var lastBeat = null;
+    var started = Number(body.getAttribute("data-run-started"));
+
+    function formatElapsed(seconds) {
+        seconds = Math.max(0, Math.round(seconds));
+        var hours = Math.floor(seconds / 3600);
+        var minutes = Math.floor((seconds % 3600) / 60);
+        var rest = seconds % 60;
+        if (hours > 0) return hours + "h " + minutes + "m " + rest + "s";
+        if (minutes > 0) return minutes + "m " + rest + "s";
+        return rest + "s";
+    }
+
+    function update() {
+        var live = lastBeat !== null && Date.now() / 1000 - lastBeat < STALE_SECONDS;
+        root.classList.toggle("run-live", live);
+        if (!live || !Number.isFinite(started)) return;
+        var text = formatElapsed(Date.now() / 1000 - started);
+        document.querySelectorAll("[data-elapsed-tick]").forEach(function (node) {
+            node.textContent = text;
+        });
+        document.querySelectorAll(".header-subtitle").forEach(function (node) {
+            node.textContent = node.textContent.replace(
+                /Elapsed: (\d+h )?(\d+m )?\d+s/, "Elapsed: " + text
+            );
+        });
+    }
+
+    window.addEventListener("message", function (event) {
+        var data = event.data;
+        if (!data || data.type !== "facetselfcal-live") return;
+        if (data.live === false) {
+            lastBeat = null;
+        } else if (Number.isFinite(Number(data.updated))) {
+            lastBeat = Math.max(lastBeat || 0, Number(data.updated));
+        }
+        update();
+    });
+
+    // pages without a live frame load the small status page only for its heartbeat
+    if (!document.querySelector('iframe[src$="status-live.html"]')) {
+        var frame = document.createElement("iframe");
+        frame.src = (body.getAttribute("data-report-root") || "") + "status-live.html";
+        frame.hidden = true;
+        frame.tabIndex = -1;
+        frame.setAttribute("aria-hidden", "true");
+        frame.setAttribute("title", "Run heartbeat");
+        body.appendChild(frame);
+    }
+    window.setInterval(update, 1000);
+    update();
+})();
+"""
+
+
 _CHART_OVERLAY_JS = r"""
 var FacetselfcalCharts = (function () {
     "use strict";
@@ -2659,6 +2954,8 @@ _LOFAR_LBA_MAX_MHZ = 100.0
 _TELESCOPE_PHOTO_DIR = Path(__file__).resolve().parent / "data" / "telescopes"
 _MAX_HEADER_TELESCOPES = len(_TELESCOPE_PHOTOS)
 _header_telescopes = ContextVar("report_header_telescopes", default=())
+# {"status", "started_epoch"} of the run whose pages are written (live styling while running)
+_page_run_state = ContextVar("report_page_run_state", default=None)
 
 
 def _telescope_photo_key(name, start_freq_mhz=None):
@@ -2762,7 +3059,7 @@ def _page_shell(
   <link rel="stylesheet" href="{prefix}assets/report.css">
   <script src="{prefix}assets/report.js" defer></script>
 </head>
-<body>
+<body{body_attributes}>
 <header class="site-header">
   <div class="masthead">
     <div class="masthead-text">
@@ -2784,15 +3081,36 @@ def _page_shell(
         telescopes=_telescope_header_html(prefix),
         nav="\n    ".join(nav),
         body=body,
+        body_attributes=_live_body_attributes(prefix),
     )
 
 
-def _section(title, content, note=None, section_id=None):
+def _live_body_attributes(prefix):
+    """Attributes that let report.js show the live styling of a running facetselfcal.
+
+    report.js turns the styling on only while a live page of the resource monitor
+    (status-live.html) is rewritten, so a run that was killed does not look active.
+    """
+    state = _page_run_state.get()
+    if not state or state.get("status") != "running":
+        return ""
+    attributes = ' data-run-status="running" data-report-root="{}"'.format(_escape(prefix))
+    if state.get("started_epoch") is not None:
+        attributes += ' data-run-started="{:.0f}"'.format(state["started_epoch"])
+    return attributes
+
+
+def _live_pill():
+    """LIVE marker for a section heading with live content (visible while the run is live)."""
+    return '<span class="live-pill" aria-hidden="true"><span class="live-pill-dot"></span>Live</span>'
+
+
+def _section(title, content, note=None, section_id=None, live=False):
     note_html = "<p>{}</p>".format(_escape(note)) if note else ""
     id_attr = ' id="{}"'.format(_escape(section_id)) if section_id else ""
     return (
-        '<section{}><div class="section-heading"><h2>{}</h2>{}</div>{}</section>'.format(
-            id_attr, _escape(title), note_html, content
+        '<section{}><div class="section-heading"><h2>{}{}</h2>{}</div>{}</section>'.format(
+            id_attr, _escape(title), _live_pill() if live else "", note_html, content
         )
     )
 
@@ -2851,6 +3169,75 @@ def _config_table(config, keys=None, filterable=False):
     if not rows:
         return '<p class="empty">No saved configuration was found.</p>'
     return '<table class="data-table"><tbody>{}</tbody></table>'.format("".join(rows))
+
+
+def _option_defaults():
+    """The default value of every facetselfcal option ({} when the parser is not available)."""
+    try:
+        try:
+            from .arguments import build_parser
+        except ImportError:
+            from arguments import build_parser
+        return {action.dest: action.default for action in build_parser()._actions
+                if action.dest != "help"}
+    except Exception as exc:  # the report must not fail on this
+        report_warning("Option defaults unavailable for the saved configuration: {}".format(exc))
+        return {}
+
+
+def _is_default_value(value, default):
+    if value == default:
+        return True
+    return _display_value(value) == _display_value(default)
+
+
+def _config_list_html(key, values):
+    """A list value as one item per line (MS paths as basenames, with the full path on hover)."""
+    items = []
+    for item in values:
+        if str(key).casefold() == "ms":
+            items.append('<code title="{}">{}</code>'.format(_escape(item), _escape(Path(str(item)).name or item)))
+        else:
+            items.append("<code>{}</code>".format(_escape(_display_value(item))))
+    return '<ul class="config-list">{}</ul>'.format("".join("<li>{}</li>".format(item) for item in items))
+
+
+def _config_grid(config, defaults):
+    """
+    The saved configuration as a compact, filterable grid: options whose value differs from the
+    facetselfcal default first, the options at their default value in a collapsed section.
+    """
+    if not config:
+        return '<p class="empty">No saved configuration was found.</p>'
+
+    def grid(keys):
+        cells = []
+        for key in keys:
+            value = config[key]
+            text = _display_value(value)
+            wide = len(key) + len(text) > 60  # a long value gets a row of its own
+            if wide and isinstance(value, (list, tuple)) and 1 < len(value) <= 8:
+                value_html = _config_list_html(key, value)  # one item per line
+            else:
+                value_html = _config_value_html(value, key)
+            cells.append(
+                '<div class="config-row{}" data-search="{}"><dt>{}</dt><dd>{}</dd></div>'.format(
+                    " config-wide" if wide else "", _escape(key + " " + text), _escape(key), value_html))
+        return '<dl class="config-grid">{}</dl>'.format("".join(cells))
+
+    keys = sorted(config, key=str.casefold)
+    at_default = [key for key in keys if key in defaults and _is_default_value(config[key], defaults[key])]
+    changed = [key for key in keys if key not in at_default]
+    if not defaults or not at_default:
+        return grid(keys)
+    parts = []
+    if changed:
+        parts.append('<p class="section-note">{} options differ from the facetselfcal default (set on the '
+                     'command line, in the config file, or automatically).</p>'.format(len(changed)))
+        parts.append(grid(changed))
+    parts.append('<details class="config-defaults" data-filter-group><summary>{} options at their '
+                 'default value</summary>{}</details>'.format(len(at_default), grid(at_default)))
+    return "".join(parts)
 
 
 def _artifact_is_current(path, run_started_at):
@@ -3042,6 +3429,8 @@ _PLAIN_PLOT_SUFFIX = "-plain.png"
 _ZOOM_PLOT_SUFFIX = "-zoom.png"
 # Cutouts around the DDE directions per cycle (see plot_direction_cutouts)
 _DIRECTION_CUTOUT_DIR = Path("plots") / "direction_cutouts"
+# Differences between selfcal cycles (see plot_cycle_differences)
+_CYCLE_DIFFERENCE_DIR = Path("plots") / "cycle_differences"
 
 
 def _is_plain_plot(path):
@@ -3173,7 +3562,7 @@ def _scan_artifacts(
         (
             path for path in fits_dir.rglob("*")
             if path.is_file()
-            and (path.name.lower().endswith(".fits") or path.name.lower().endswith(".fits.gz"))
+            and path.name.lower().endswith((".fits", ".fits.gz", ".fits.fz"))
             and _include_image_artifact(
                 path, run_started_at, start_cycle, stack_mode=stack_mode
             )
@@ -3250,6 +3639,10 @@ def _scan_artifacts(
             path for path in (run_root / _DIRECTION_CUTOUT_DIR).glob("cutouts*.json")
             if path.is_file()
         ) if (run_root / _DIRECTION_CUTOUT_DIR).is_dir() else [],
+        "cycle_difference_manifests": sorted(
+            path for path in (run_root / _CYCLE_DIFFERENCE_DIR).glob("differences*.json")
+            if path.is_file()
+        ) if (run_root / _CYCLE_DIFFERENCE_DIR).is_dir() else [],
         "dde_errormap_files": current_files("errormaps_dd", "*.fits"),
         "dde_direction_files": current_files("directions", "directions_*.txt"),
         "dde_region_files": current_files("facet_regions", "*.reg"),
@@ -3731,6 +4124,9 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
     }
     effective_cycle_config = {}
     effective_cycle_config_errors = set()
+    # the current invocation logged its solve settings (setinitial_solint), so
+    # full_config.txt no longer holds the startup defaults
+    solve_settings_logged = False
     # Settings printed by logbasicinfo after facetselfcal resolved its
     # automatic choices (pixel scale, niter, ...); full_config.txt from older
     # versions holds the values before that step.
@@ -3744,6 +4140,8 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
     # suggested WSClean -dd-psf-grid size per cycle, logged by update_ddpsfgrid
     # (submods/imaging_params.py, DDPSFGRID_SUGGESTION_MARKER); the last line per cycle wins
     ddpsfgrid_suggestions = {}
+    # how deep WSClean cleaned the image of each cycle (submods/auto_niter.py, NITER_CHECK_MARKER)
+    niter_checks = {}
     stack_groups = stack_groups or {}
 
     def record_dp3_execution_start(payload, timestamp):
@@ -3866,6 +4264,7 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                     tail.append(line)
                     level, timestamp, message = _parse_log_line(line)
                     ts_obj = None
+                    previous_ts = last_ts  # last selfcal.log time before this line
                     if timestamp:
                         timestamps.append(timestamp)
                         try:
@@ -3883,17 +4282,28 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                     elif level in ("ERROR", "CRITICAL"):
                         error_count += 1
                         errors.append((path, line_count, timestamp, message))
+                    new_invocation = False
                     if message.startswith(COMMAND_MARKER):
                         if path.name == "selfcal.log":
+                            new_invocation = True
                             command_record = _command_marker_record(message, timestamp)
                             if command_record is not None:
                                 command_records.append(command_record)
                     elif re.search(r"facetselfcal(?:\.py)?\b.*(?:\s-i(?:\s|=)|--config(?:\s|=))", line, re.IGNORECASE):
                         invocations += 1
                         if path.name == "selfcal.log":
+                            new_invocation = True
                             command_records.append(
                                 {"command": message.strip(), "timestamp": timestamp, "source": "log"}
                             )
+                    if new_invocation:
+                        # A new run (restart) starts: the cycle of the previous run ends at its
+                        # last log line, and the settings that the new run logs before its first
+                        # cycle (setinitial_solint) must not be attributed to that cycle.
+                        if current_cycle is not None and current_cycle in cycles and previous_ts is not None:
+                            cycles[current_cycle]["invocation_end_time"] = previous_ts
+                        current_cycle = None
+                        solve_settings_logged = False
 
                     if path.name == "selfcal.log":
                         if message.startswith(DP3_EXECUTION_START_MARKER):
@@ -3922,6 +4332,22 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                                 }
                             continue
 
+                        if message.startswith(NITER_CHECK_MARKER):
+                            match = _NITER_CHECK_RE.match(message)
+                            if match:
+                                def _int_or_none(text):
+                                    return None if text in (None, "-") else int(text)
+                                niter_checks[int(match.group(1))] = {
+                                    "used": int(match.group(2)),
+                                    "iterations": _int_or_none(match.group(3)),
+                                    "reason": match.group(4).strip(),
+                                    "ratio": None if match.group(5) == "-" else float(match.group(5)),
+                                    "suggested": _int_or_none(match.group(6)),
+                                    "next": _int_or_none(match.group(7)),
+                                    "reset": bool(match.group(8)),
+                                }
+                            continue
+
                         setting_name, separator, setting_value = message.partition(":")
                         if separator and setting_name.strip() in effective_setting_names:
                             try:
@@ -3938,6 +4364,8 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                             else:
                                 effective_cycle_config[config_name] = parsed_value
                                 effective_cycle_config_errors.discard(config_name)
+                                if config_name == "soltype_list":
+                                    solve_settings_logged = True
                             if current_cycle is not None and current_cycle in cycles:
                                 # settings recomputed inside a cycle (e.g.
                                 # auto_determinesolints) apply to that cycle
@@ -4205,7 +4633,10 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
     cycle_keys = sorted(cycles.keys())
     for i, ck in enumerate(cycle_keys):
         cd = cycles[ck]
-        if i + 1 < len(cycle_keys):
+        if cd.get("invocation_end_time") is not None:
+            # last cycle of a run that was restarted later: it ended with that run
+            cd["end_time"] = cd["invocation_end_time"]
+        elif i + 1 < len(cycle_keys):
             cd["end_time"] = cycles[cycle_keys[i + 1]]["start_time"]
         else:
             cd["end_time"] = last_ts
@@ -4245,6 +4676,7 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
     total_elapsed = None
     if first_ts and last_ts and last_ts >= first_ts:
         total_elapsed = _format_duration((last_ts - first_ts).total_seconds())
+    run_started_epoch = first_ts.timestamp() if first_ts else None
 
     return {
         "files": logs,
@@ -4258,7 +4690,9 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
         "host_info": host_info,
         "effective_cycle_config": effective_cycle_config,
         "effective_settings": effective_settings,
+        "solve_settings_logged": solve_settings_logged,
         "ddpsfgrid_suggestions": ddpsfgrid_suggestions,
+        "niter_checks": niter_checks,
         "effective_cycle_config_errors": sorted(effective_cycle_config_errors),
         "flagging_stats": flagging_stats,
         "cycle_timeline": [cycles[k] for k in cycle_keys],
@@ -4271,6 +4705,7 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
         ),
         "image_commands": image_commands,
         "total_elapsed": total_elapsed,
+        "run_started_epoch": run_started_epoch,
     }
 
 
@@ -4407,7 +4842,7 @@ def _image_metrics_from_fits(
     stack_groups = stack_groups or {}
     for path in fits_files:
         name = path.name.casefold()
-        if re.search(r"-\d{4}-image\.fits(?:\.gz)?$", name):
+        if re.search(r"-\d{4}-image\.fits(?:\.gz|\.fz)?$", name):
             continue
         if not name.endswith((
             "-mfs-image.fits",
@@ -4678,6 +5113,51 @@ def _scan_resource_phase_log(run_root, run_started_at=None, start_cycle=0):
     return read_phase_events(csv_path, run_started_at, start_cycle)
 
 
+_LOG_LINE_PATTERN = re.compile(r"^\w+:(\d\d/\d\d/\d{4} \d\d:\d\d:\d\d) ---- (.*)$")
+
+
+def _log_messages_before(run_root, epochs, slack=5.0):
+    """Return the last selfcal.log message logged before each epoch (None where there is none)."""
+    messages = [None] * len(epochs)
+    try:
+        lines = (run_root / "logs" / "selfcal.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return messages
+    for line in lines:
+        match = _LOG_LINE_PATTERN.match(line)
+        if not match:
+            continue
+        try:
+            epoch = datetime.strptime(match.group(1), "%m/%d/%Y %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        for index, target in enumerate(epochs):
+            if epoch <= target + slack:
+                messages[index] = match.group(2)
+    return messages
+
+
+def _phase_coverage_note(coverage):
+    """One line under the resource chart: how much of the run has a phase bar."""
+    if not coverage or coverage["run_seconds"] <= 0:
+        return ""
+    share = 100.0 * coverage["labelled_seconds"] / coverage["run_seconds"]
+    parts = []
+    messages = coverage.get("stretch_messages") or [None] * len(coverage["stretches"])
+    for (start, end), message in zip(coverage["stretches"], messages):
+        text = "{} ({})".format(
+            datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M"), _format_duration(end - start)
+        )
+        if message:
+            short = message if len(message) <= 90 else message[:87] + "..."
+            text += ', after "{}"'.format(short)
+        parts.append(_escape(text))
+    note = "Phase bars cover {:.0f}% of the run time (pauses between runs excluded).".format(share)
+    if parts:
+        note += " Longest stretches without a bar: " + "; ".join(parts) + "."
+    return '<p class="resource-phase-note">{}</p>'.format(note)
+
+
 def _scan_resource_log(run_root, run_started_at=None, start_cycle=0):
     """Scan and aggregate process-tree resource records from logs/resource_usage.csv."""
     csv_path = run_root / "logs" / "resource_usage.csv"
@@ -4701,6 +5181,14 @@ def _scan_resource_log(run_root, run_started_at=None, start_cycle=0):
             valid_samples[0]["epoch"],
             valid_samples[-1]["epoch"],
         )
+
+    coverage = None
+    if phase_intervals is not None:
+        coverage = phase_coverage(valid_samples, phase_intervals)
+        if coverage is not None and coverage["stretches"]:
+            coverage["stretch_messages"] = _log_messages_before(
+                run_root, [start for start, _end in coverage["stretches"]]
+            )
 
     peak_tree_rss_gib = max(s["tree_rss_gib"] for s in valid_samples)
     peak_tree_cpu_pct = max(s["tree_cpu_pct"] for s in valid_samples)
@@ -4745,9 +5233,12 @@ def _scan_resource_log(run_root, run_started_at=None, start_cycle=0):
     return {
         "present": True,
         "samples": chart_samples,
+        # breaks in the time axis, from the samples before downsampling
+        "gaps": find_resource_gaps(valid_samples),
         "all_samples": valid_samples,
         "recent_samples": valid_samples[-DEFAULT_RESOURCE_SAMPLE_COUNT:],
         "phase_intervals": phase_intervals,
+        "phase_coverage": coverage,
         "sample_count": len(valid_samples),
         "cycle_stats": cycle_stats,
         "peak_tree_rss_gib": peak_tree_rss_gib,
@@ -4759,8 +5250,8 @@ def _scan_resource_log(run_root, run_started_at=None, start_cycle=0):
     }
 
 
-def _generate_resource_svg(samples, phase_intervals=None):
-    return generate_resource_svg(samples, phase_intervals)
+def _generate_resource_svg(samples, phase_intervals=None, gaps=None):
+    return generate_resource_svg(samples, phase_intervals, gaps)
 
 
 def _resource_chart_legend_html():
@@ -4812,7 +5303,7 @@ def _render_resource_section(resources, include_chart=True, live_chart_frame=Non
             if live_chart_frame
             else _resource_chart_legend_html()
             + '<div class="chart-container">{}</div>'.format(
-                _generate_resource_svg(full_samples, phase_intervals)
+                _generate_resource_svg(full_samples, phase_intervals, resources.get("gaps"))
             )
         )
 
@@ -4919,6 +5410,8 @@ def _render_resource_section(resources, include_chart=True, live_chart_frame=Non
             'interval; individual DP3 step timings are not available.</p>'
         )
 
+    phase_note += _phase_coverage_note(resources.get("phase_coverage"))
+
     return (
         f'<div class="resource-summary-grid">{"".join(cards)}</div>\n'
         f'{chart_box}\n'
@@ -4928,11 +5421,35 @@ def _render_resource_section(resources, include_chart=True, live_chart_frame=Non
 
 
 def _resource_live_frame(site_dir):
-    if not (site_dir / "resource-live.html").is_file():
+    page = site_dir / "resource-live.html"
+    if not page.is_file():
+        return ""
+    try:
+        compact = "resource-live-strip" in page.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        compact = False
+    return (
+        '<iframe class="resource-live-frame{}" src="resource-live.html" '
+        'title="Live process and system CPU, RAM and disk usage"></iframe>'
+    ).format(" compact" if compact else "")
+
+
+def _status_live_frame(site_dir):
+    """The current step of a running facetselfcal (status-live.html), while it is refreshing."""
+    page = site_dir / "status-live.html"
+    if not page.is_file():
+        return ""
+    try:
+        with page.open(encoding="utf-8", errors="replace") as stream:
+            page_head = stream.read(1024)
+    except OSError as exc:
+        report_warning("Live status availability could not be read from {}: {}".format(page, exc))
+        return ""
+    if '<meta http-equiv="refresh"' not in page_head:
         return ""
     return (
-        '<iframe class="resource-live-frame" src="resource-live.html" '
-        'title="Live process and system CPU and RAM usage"></iframe>'
+        '<iframe class="status-live-frame" src="status-live.html" scrolling="no" '
+        'title="Current step of the run"></iframe>'
     )
 
 
@@ -5018,7 +5535,8 @@ def _cycle_config_values_html(values, formatter=None):
 def _format_overview_interval(value):
     if value is None:
         return "-"
-    return re.sub(r"(?<=\d)(?=[A-Za-z])", " ", str(value).strip())
+    # older full_config.txt files hold quoted solints ("'32sec'")
+    return re.sub(r"(?<=\d)(?=[A-Za-z])", " ", str(value).strip().strip("'\""))
 
 
 def _format_overview_smoothness(value):
@@ -5340,6 +5858,11 @@ def _blink_controls(paths, base_dir, plain_plots=None, zoom=False):
         'data-blink-interval aria-label="Blink interval in milliseconds">'
         '<output data-blink-interval-output>500 ms</output></span></label>'
         '<button type="button" data-blink-toggle aria-pressed="false">Start blinking</button>'
+        '<div class="blink-frame"><span>Frame (drag, or use the arrow keys)</span><span>'
+        '<button type="button" class="blink-step" data-blink-step="-1" aria-label="Previous frame">&lsaquo;</button>'
+        '<input type="range" min="0" max="{}" step="1" value="0" data-blink-frame aria-label="Frame">'
+        '<button type="button" class="blink-step" data-blink-step="1" aria-label="Next frame">&rsaquo;</button>'
+        '<output data-blink-frame-output>1 / {}</output></span></div>'
         '{}{}'
         '</div>'
         '<figure class="blink-preview"><div class="blink-viewport"><img data-blink-image src="{}" alt="{}"></div>'
@@ -5348,6 +5871,8 @@ def _blink_controls(paths, base_dir, plain_plots=None, zoom=False):
     ).format(
         " blink-zoom" if zoom else "",
         _escape(json.dumps(frames, separators=(",", ":"))),
+        len(frames) - 1,
+        len(frames),
         _overlay_toggle_html(paths, plain_plots),
         scale_control,
         _escape(first_href),
@@ -5442,6 +5967,8 @@ def _status(status):
         return "Stopped early", "stopped"
     if value == "diverged":
         return "Stopped: calibration diverged", "failed"
+    if value == "stopped_on_request":
+        return "Stopped on request", "completed"
     return "Status not recorded", "unknown"
 
 
@@ -5553,6 +6080,55 @@ def _ddpsfgrid_cycle_cell(record):
     )
 
 
+def _short_count(value):
+    """Iteration count for a table cell: 950, 15k, 1.2M."""
+    if value is None:
+        return "-"
+    value = int(value)
+    if value >= 1000000:
+        return "{:.3g}M".format(value / 1e6)
+    if value >= 10000:
+        return "{:.0f}k".format(value / 1e3)
+    if value >= 1000:
+        return "{:.3g}k".format(value / 1e3)
+    return str(value)
+
+
+def _niter_cycle_cell(record):
+    """Progression-table cell: iterations / niter, the limit that stopped CLEAN, the suggested niter."""
+    if not record:
+        return "&mdash;"
+    text = "{} / {}".format(_short_count(record.get("iterations")), _short_count(record.get("used")))
+    reason = record.get("reason")
+    detail = "Iterations {} of niter {}; CLEAN stopped at {}".format(
+        record.get("iterations") if record.get("iterations") is not None else "unknown",
+        record.get("used"), reason)
+    if record.get("ratio") is not None:
+        detail += "; residual peak {:.2f}x the final threshold".format(record["ratio"])
+    if record.get("suggested"):
+        detail += "; about {} needed".format(record["suggested"])
+    if record.get("reset"):
+        detail += "; niter was reset to its starting value at the restart (CLEAN settings changed)"
+    if record.get("next") is not None:
+        detail += "; --auto-niter: next niter {}".format(record["next"])
+    if reason not in ("niter", "nmiter"):
+        if record.get("reset"):
+            return '<span title="{0}">{1}<br><span class="niter-limit">reset</span></span>'.format(
+                _escape(detail), _escape(text))
+        return '<span title="{}">{}</span>'.format(_escape(detail), _escape(text))
+    label = reason
+    if record.get("next") is not None and record["next"] > (record.get("used") or 0):
+        label += " \u2192 " + _short_count(record["next"])
+    elif record.get("next") is not None:
+        label += " (kept)"
+    elif record.get("suggested"):
+        label += " (\u2192 {})".format(_short_count(record["suggested"]))
+    if record.get("reset"):
+        label = "reset, " + label
+    return '<span title="{0}">{1}<br><span class="niter-limit">{2}</span></span>'.format(
+        _escape(detail), _escape(text), _escape(label))
+
+
 def _image_metric_cycle_cell(records, field, stack_mode=False):
     if stack_mode:
         latest_by_stack = {}
@@ -5595,7 +6171,7 @@ def _image_metric_cycle_cell(records, field, stack_mode=False):
 def _primary_image_rank(record):
     """Rank image records so the flat-noise MFS image represents its cycle."""
     name = Path(str(record.get("image", ""))).name.casefold()
-    for suffix in (".gz",):
+    for suffix in (".gz", ".fz"):
         if name.endswith(suffix):
             name = name[: -len(suffix)]
     if name.endswith("-mfs-image.fits"):
@@ -5883,6 +6459,810 @@ def _image_metrics_content(records):
     )
 
 
+# ------------------------------------------------------------------ run summary (overview)
+
+# observing bands per telescope photo key: (low MHz, high MHz, name); the band whose range holds
+# the centre frequency of the data is shown
+_TELESCOPE_BANDS = {
+    "meerkat": ((544, 1088, "UHF"), (856, 1712, "L-band"), (1750, 3500, "S-band")),
+    "vla": (
+        (50, 100, "4-band"), (200, 500, "P-band"), (1000, 2000, "L-band"), (2000, 4000, "S-band"),
+        (4000, 8000, "C-band"), (8000, 12000, "X-band"), (12000, 18000, "Ku-band"),
+        (18000, 26500, "K-band"), (26500, 40000, "Ka-band"), (40000, 50000, "Q-band"),
+    ),
+    "atca": ((1100, 3100, "16 cm"), (3900, 11000, "4 cm"), (16000, 25000, "15 mm"),
+             (30000, 50000, "7 mm"), (83000, 105000, "3 mm")),
+    "gmrt": ((120, 250, "band 2"), (250, 500, "band 3"), (550, 950, "band 4"), (1000, 1460, "band 5")),
+}
+
+
+def _config_flag(config, key):
+    """True when a full_config.txt value is True (also the string 'True')."""
+    value = config.get(key)
+    if isinstance(value, str):
+        return value.strip().casefold() == "true"
+    return value is True
+
+
+def _config_is_set(value):
+    """A real setting: not None, 'None', '' or a list of those."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return value.strip().strip("'\"") not in ("", "None")
+    if isinstance(value, (list, tuple)):
+        return any(_config_is_set(item) for item in value)
+    return True
+
+
+def _summary_float(value):
+    try:
+        number = float(str(value).strip().strip("'\""))
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _summary_number(value):
+    """Compact number text: 1.0 -> '1', 0.25 -> '0.25'; other values unchanged."""
+    number = _summary_float(value)
+    if number is None:
+        return str(value).strip().strip("'\"")
+    if number.is_integer():
+        return str(int(number))
+    return "{:g}".format(round(number, 3 if abs(number) < 10 else 1))
+
+
+def _path_names(value, limit=2):
+    """Basenames of a path or list of paths, at most `limit` and then a count."""
+    names = [Path(str(item).strip("'\"")).name for item in _flatten_config_list(value)
+             if _config_is_set(item)]
+    if len(names) > limit:
+        return "{} files".format(len(names))
+    return ", ".join(names)
+
+
+def _flatten_config_list(value):
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            items.extend(_flatten_config_list(item))
+        return items
+    return [value]
+
+
+def _format_freq_mhz(value):
+    return "{:.0f}".format(value) if value >= 100 else "{:.1f}".format(value)
+
+
+def _telescope_band(name, start_mhz, end_mhz):
+    key = _telescope_photo_key(name, start_mhz)
+    if key == "lofar_lba":
+        return "LBA"
+    if key == "lofar_hba":
+        return "HBA"
+    if start_mhz is None or end_mhz is None:
+        return ""
+    centre = 0.5 * (start_mhz + end_mhz)
+    for low, high, band in _TELESCOPE_BANDS.get(key, ()):
+        if low <= centre <= high:
+            return band
+    return ""
+
+
+def _telescope_names(config, ms_records):
+    """Distinct telescope names of the run: config first, then the logged MS metadata."""
+    names = []
+    for name in _as_list(config.get("telescope")) + [meta.get("Telescope") for meta in ms_records]:
+        name = str(name or "").strip()
+        if name and name.casefold() not in {n.casefold() for n in names}:
+            names.append(name)
+    return names
+
+
+def _summary_ms_records(config, run_root):
+    """Logged MS metadata blocks of the configured MSs (all logged blocks if none match)."""
+    metadata_by_ms = _measurement_set_metadata(run_root)
+    records = []
+    for path in _as_list(config.get("ms")):
+        meta = _measurement_set_metadata_for_path(path, metadata_by_ms, run_root)
+        if meta and all(meta is not seen for seen in records):
+            records.append(meta)
+    return records or list(metadata_by_ms.values())
+
+
+def _range_text(values, unit, fmt=_summary_number):
+    """'8 s' when all values agree, otherwise '2–8 s'."""
+    if not values:
+        return ""
+    low, high = min(values), max(values)
+    if high - low <= 0.02 * max(abs(high), 1e-9):
+        return "{} {}".format(fmt(high), unit)
+    return "{}–{} {}".format(fmt(low), fmt(high), unit)
+
+
+def _uv_range_text(uvmin, uvmax):
+    low = _summary_float(uvmin) if _config_is_set(uvmin) else None
+    high = _summary_float(uvmax) if _config_is_set(uvmax) else None
+    if low and high:
+        return "uv {}–{} λ".format(_summary_number(low), _summary_number(high))
+    if low:
+        return "uv > {} λ".format(_summary_number(low))
+    if high:
+        return "uv < {} λ".format(_summary_number(high))
+    return ""
+
+
+def _summary_data_band(config, ms_records, telescope_names):
+    facts, chips = [], []
+    telescope_parts = []
+    for name in telescope_names:
+        records = [meta for meta in ms_records
+                   if str(meta.get("Telescope") or "").casefold() == name.casefold()]
+        starts = [v for v in (_start_freq_mhz(meta) for meta in records) if v is not None]
+        ends = [v for v in (_summary_float(meta.get("End frequency (MHz)")) for meta in records)
+                if v is not None]
+        band = _telescope_band(name, min(starts) if starts else None, max(ends) if ends else None)
+        telescope_parts.append(" ".join(part for part in (name, band) if part))
+    if telescope_parts:
+        facts.append("<strong>{}</strong>".format(_escape(" + ".join(telescope_parts))))
+
+    starts = [v for v in (_start_freq_mhz(meta) for meta in ms_records) if v is not None]
+    ends = [v for v in (_summary_float(meta.get("End frequency (MHz)")) for meta in ms_records)
+            if v is not None]
+    if starts and ends:
+        low, high = min(starts), max(ends)
+        if low >= 2000:
+            text = "{:.2f}–{:.2f} GHz".format(low / 1000, high / 1000)
+        else:
+            text = "{}–{} MHz".format(_format_freq_mhz(low), _format_freq_mhz(high))
+        facts.append(_escape(text))
+
+    durations = [v for v in (_summary_float(meta.get("Observation duration (hr)")) for meta in ms_records)
+                 if v is not None]
+    if durations:
+        # short scans (calibrators, split chunks) read better in minutes
+        scale, unit = (60.0, "min") if max(durations) < 1 else (1.0, "h")
+        durations = [value * scale for value in durations]
+        fmt = (lambda v: "{:.0f}".format(v)) if unit == "min" else (lambda v: "{:.1f}".format(v))
+        duration = _range_text(durations, unit, fmt=fmt)
+        if len(ms_records) > 1:
+            each = " each" if "–" in duration else ""
+            duration = "{} MS × {}{}".format(len(ms_records), duration, each)
+            # MSs that cover the same band are separate stretches of time: their sum is the
+            # time on source (MSs split in frequency are not summed)
+            bands = {(round(_start_freq_mhz(meta) or 0), round(
+                _summary_float(meta.get("End frequency (MHz)")) or 0)) for meta in ms_records}
+            if len(bands) == 1 and len(durations) == len(ms_records):
+                total = sum(durations) / scale  # hours
+                duration += " = {:.1f} h".format(total) if total >= 1 else " = {:.0f} min".format(total * 60)
+        facts.append(_escape(duration))
+
+    integrations = [v for v in (_summary_float(meta.get("Integration time (s)")) for meta in ms_records)
+                    if v is not None]
+    widths = [v for v in (_summary_float(meta.get("Channel width (kHz)")) for meta in ms_records)
+              if v is not None]
+    if integrations:
+        facts.append('<span title="integration time">{}</span>'.format(
+            _escape(_range_text(integrations, "s"))))
+    # channels over the band: MSs covering the same band count once, MSs split in frequency add up
+    channels_by_band = {}
+    for meta in ms_records:
+        nchan = _summary_float(meta.get("Number of channels"))
+        if nchan:
+            band = (round(_start_freq_mhz(meta) or 0, 1),
+                    round(_summary_float(meta.get("End frequency (MHz)")) or 0, 1))
+            channels_by_band[band] = int(nchan)
+    channel_text = ""
+    if channels_by_band:
+        channel_text = "{} channel{}".format(
+            sum(channels_by_band.values()), "" if sum(channels_by_band.values()) == 1 else "s")
+    if widths:
+        channel_text = " × ".join(part for part in (channel_text, _range_text(widths, "kHz")) if part)
+    if channel_text:
+        facts.append('<span title="number of channels × channel width">{}</span>'.format(
+            _escape(channel_text)))
+
+    for key, label in (("avgfreqstep", "averaged in frequency: {}"),
+                       ("avgtimestep", "averaged in time: {}")):
+        value = config.get(key)
+        if _config_is_set(value) and _summary_number(value) != "1":
+            chips.append(label.format(_summary_number(value)))
+    if _config_flag(config, "autofrequencyaverage"):
+        chips.append("automatic frequency averaging")
+    if _config_is_set(config.get("msinnchan")):
+        chips.append("channel subset: {} from {}".format(
+            _summary_number(config.get("msinnchan")), _summary_number(config.get("msinstartchan") or 0)))
+    if _config_is_set(config.get("phaseupstations")):
+        chips.append("phase-up: {}".format(_summary_number(config.get("phaseupstations"))))
+    if _config_flag(config, "removeinternational"):
+        chips.append("international stations removed")
+    if _extraction_enabled(config):
+        box = config.get("remove_outside_center_box")
+        if not _config_is_set(box):
+            chips.append("extracted (automatic box)")
+        elif _summary_float(box) is not None:
+            chips.append("extracted ({}° box)".format(_summary_number(box)))
+        else:
+            chips.append("extracted ({})".format(_path_names(box)))
+    if _config_flag(config, "stack"):
+        chips.append("stacked")
+    return facts, [_escape(chip) for chip in chips]
+
+
+def _latest_restoring_beam(image_metrics):
+    """Restoring beam of the primary image of the latest cycle that has a valid one."""
+    best = None
+    for record in image_metrics:
+        beam = record.get("restoring_beam") or {}
+        if beam.get("bmaj_status") != "valid" or beam.get("bmin_status") != "valid":
+            continue
+        try:
+            cycle = int(record.get("cycle"))
+        except (TypeError, ValueError):
+            continue
+        key = (cycle, _primary_image_rank(record), record.get("_order", -1))
+        if best is None or key > best[0]:
+            best = (key, beam)
+    return best[1] if best else None
+
+
+def _summary_imaging_band(config, logs):
+    facts, chips = [], []
+    imager = str(config.get("imager") or "").strip()
+    if imager and imager.casefold() != "wsclean":
+        facts.append("imager {}".format(_escape(imager)))
+    imsize = config.get("imsize")
+    sizes = [_summary_float(v) for v in _flatten_config_list(imsize)] if _config_is_set(imsize) else []
+    sizes = [v for v in sizes if v]
+    pixelscale = _summary_float(config.get("pixelscale"))
+    if sizes:
+        size_text = " × ".join(_summary_number(v) for v in sizes[:2]) + " px"
+        if pixelscale:
+            fov = max(sizes) * pixelscale / 3600.0
+            size_text += " × {}″ = {}".format(
+                _summary_number(pixelscale),
+                "{:.2f}°".format(fov) if fov < 10 else "{:.0f}°".format(fov))
+        facts.append('<span title="image size × pixel scale = field of view">{}</span>'.format(
+            _escape(size_text)))
+    if _config_is_set(config.get("robust")):
+        facts.append(_escape("robust {}".format(_summary_number(config.get("robust")))))
+    beam = _latest_restoring_beam(logs.get("image_metrics", []))
+    if beam is not None:
+        major, minor, _ = _restoring_beam_components(beam)
+        facts.append('<span title="restoring beam of the latest image">beam {} × {}</span>'.format(
+            _escape(major), _escape(minor)))
+    channelsout = _summary_float(config.get("channelsout"))
+    if channelsout and channelsout > 1:
+        text = "{} output channels".format(_summary_number(channelsout))
+        fitspectralpol = _summary_float(config.get("fitspectralpol"))
+        if fitspectralpol is not None:
+            text += " (fitspectralpol {})".format(_summary_number(fitspectralpol))
+        facts.append(_escape(text))
+    uv_text = _uv_range_text(config.get("uvminim"), config.get("uvmaxim"))
+    if uv_text:
+        facts.append(_escape(uv_text))
+    for key, label in (("tapergaussian", "Gaussian taper {}"),
+                       ("tapertukey", "Tukey taper {} λ"),
+                       ("taperinnertukey", "inner Tukey taper {} λ")):
+        if _config_is_set(config.get(key)):
+            facts.append(_escape(label.format(_summary_number(config.get(key)))))
+
+    if _config_flag(config, "multiscale"):
+        start = _summary_float(config.get("multiscale_start"))
+        chips.append("multiscale" + (" from cycle {}".format(_summary_number(start)) if start else ""))
+    if _config_flag(config, "auto_wrnnls"):
+        region = config.get("wrnnls_region")
+        chip = "WR-NNLS" + (": {}".format(_path_names(region)) if _config_is_set(region) else "")
+        cycles = (logs.get("wrnnls") or {}).get("cycles") or []
+        if cycles and _wrnnls_cycle_warnings(cycles[-1]):
+            chip += " (fit warnings in cycle {}, see the Imaging page)".format(cycles[-1]["cycle"])
+        chips.append(chip)
+    if _config_is_set(config.get("fitsmask")):
+        chips.append("mask: {}".format(_path_names(config.get("fitsmask"))))
+    if _config_is_set(config.get("DS9cleanmaskregionfile")):
+        chips.append("mask region: {}".format(_path_names(config.get("DS9cleanmaskregionfile"))))
+    if _config_flag(config, "mask_extended"):
+        start = _summary_float(config.get("mask_extended_start"))
+        chips.append("extended-emission mask" + (
+            " from cycle {}".format(_summary_number(start)) if start else ""))
+    if _config_flag(config, "auto_tapertukey"):
+        chips.append("automatic Tukey taper")
+    if _config_flag(config, "auto_niter"):
+        chips.append("automatic niter")
+    if _config_flag(config, "solve_imaging_weights"):
+        chips.append("solved imaging weights")
+    if _dde_enabled(config):
+        if _config_flag(config, "auto_ddpsfgrid"):
+            chips.append("automatic dd-psf-grid")
+        elif _config_is_set(config.get("ddpsfgrid")):
+            chips.append("dd-psf-grid {}".format(_summary_number(config.get("ddpsfgrid"))))
+    for key, label in (("idg", "IDG"), ("DP3_BDA_imaging", "BDA imaging"),
+                       ("gapchanneldivision", "gap channel division"),
+                       ("makeimage_fullpol", "full-Stokes image"),
+                       ("makeimage_ILTlowres_HBA", "ILT low-resolution image")):
+        if _config_flag(config, key):
+            chips.append(label)
+    return facts, [_escape(chip) for chip in chips]
+
+
+def _starting_model_text(config):
+    for key, label in (("skymodel", "sky model"), ("wscleanskymodel", "WSClean model")):
+        if _config_is_set(config.get(key)):
+            return "{} {}".format(label, _path_names(config.get(key)))
+    for key, label in (("startfromtgss", "TGSS"), ("startfromvlass", "VLASS"),
+                       ("startfromgsm", "GSM"), ("startfromimage", "image")):
+        if _config_flag(config, key):
+            return label
+    if _config_flag(config, "skymodelsetjy"):
+        return "calibrator model (setjy)"
+    if _config_is_set(config.get("skymodelpointsource")):
+        return "point source of {} Jy".format(_summary_number(config.get("skymodelpointsource")))
+    return "first image of the data"
+
+
+def _summary_directions_html(run_root, config, artifacts):
+    by_cycle, _ = _directions_by_cycle(run_root, config, artifacts)
+    numbered = sorted(key for key in by_cycle if key.isdigit())
+    if numbered:
+        latest = numbered[-1]
+        return '<a href="directions.html">{} directions</a> (cycle {})'.format(
+            len(by_cycle[latest]), _escape(latest))
+    if "all" in by_cycle:
+        return '<a href="directions.html">{} directions</a>'.format(len(by_cycle["all"]))
+    if _config_is_set(config.get("facetdirections")):
+        return "directions from {}".format(_escape(_path_names(config.get("facetdirections"))))
+    nfacets = _summary_float(config.get("Nfacets"))
+    if nfacets:
+        return "{} facets".format(_summary_number(nfacets))
+    if _config_flag(config, "auto_directions"):
+        return "directions not chosen yet (--auto-directions)"
+    return "directions not chosen yet (target flux {} Jy)".format(
+        _escape(_summary_number(config.get("targetFlux", 2.0))))
+
+
+def _summary_calibration_band(run_root, config, artifacts, telescope_names):
+    facts, chips = [], []
+    if _dde_enabled(config):
+        facts.append("<strong>Direction dependent</strong> · {}".format(
+            _summary_directions_html(run_root, config, artifacts)))
+        if _config_is_set(config.get("DDE_predict")):
+            facts.append("predict {}".format(_escape(_summary_number(config.get("DDE_predict")))))
+    else:
+        facts.append("<strong>Direction independent</strong>")
+    facts.append("start model: {}".format(_escape(_starting_model_text(config))))
+    uv_text = _uv_range_text(config.get("uvmin"), config.get("uvmax"))
+    if uv_text:
+        facts.append('<span title="uv range of the solves">solve {}</span>'.format(_escape(uv_text)))
+    if _config_is_set(config.get("refant")):
+        facts.append(_escape("refant {}".format(_summary_number(config.get("refant")))))
+
+    for key in ("meerkatcal", "vlacal"):
+        if _config_flag(config, key):
+            level = config.get(key + "_level")
+            chips.append(key + (" ({})".format(level) if _config_is_set(level) else ""))
+    if _config_flag(config, "delaycal"):
+        chips.append("delay calibration")
+    if _config_is_set(config.get("preapplyH5_list")):
+        chips.append("preapply: {}".format(_path_names(config.get("preapplyH5_list"))))
+    if _config_is_set(config.get("preapplybandpassH5_list")):
+        chips.append("preapply bandpass: {}".format(_path_names(config.get("preapplybandpassH5_list"))))
+    if _bandpass_enabled(config):
+        chips.append("bandpass solve")
+    if not _config_flag(config, "normamps") and "normamps" in config:
+        chips.append("no normamps")
+    elif _config_flag(config, "normamps_per_ms"):
+        chips.append("normamps per MS")
+    if _config_is_set(config.get("blcal_cycles")):
+        chips.append("blcal (cycles {})".format(_summary_number(config.get("blcal_cycles"))))
+    for key, label in (("closure_chi2", "closure χ²"), ("auto_flag_antennas", "auto flag antennas"),
+                       ("QualityBasedWeights", "quality-based weights"),
+                       ("aoflagger", "AOFlagger"), ("doflagging", "solution flagging"),
+                       ("keepusingstartingskymodel", "keeps using the start model"),
+                       ("disable_primary_beam", "no primary-beam correction"),
+                       ("early_stopping", "early stopping")):
+        if _config_flag(config, key):
+            chips.append(label)
+    noise_factor = _summary_float(config.get("stop_noise_increase_factor"))
+    if noise_factor:
+        chips.append("stops if noise rises {}×".format(_summary_number(noise_factor)))
+    beamcor = str(config.get("beamcor") or "").strip()
+    if (beamcor and beamcor.casefold() != "auto"
+            and any(name.casefold() == "lofar" for name in telescope_names)):
+        chips.append("beamcor {}".format(beamcor))
+    return facts, [_escape(chip) for chip in chips]
+
+
+def _solve_chain_html(config, resolved, last_cycle):
+    """Solves of the run as linked step cards; solves that never start are left out."""
+    if not resolved:
+        return ('<p class="summary-pending">Set at the end of preparation, after facetselfcal '
+                'has made its automatic and telescope-specific choices.</p>')
+    soltypes = [str(v).strip("'\"") for v in _flatten_config_list(config.get("soltype_list"))
+                if _config_is_set(v)]
+    if not soltypes:
+        return ""
+    if last_cycle is not None and last_cycle < _summary_float(config.get("start") or 0):
+        return '<p class="summary-pending">This run images{} only; it does no solves.</p>'.format(
+            " and extracts" if _extraction_enabled(config) else "")
+
+    def value_at(key, index):
+        values = config.get(key)
+        values = list(values) if isinstance(values, (list, tuple)) else [values]
+        if not values:
+            return None
+        value = values[index] if index < len(values) else values[0]
+        while isinstance(value, (list, tuple)):  # per-MS lists: the first MS
+            value = value[0] if value else None
+        return value
+
+    steps, unused = [], []
+    for index, soltype in enumerate(soltypes):
+        start = _summary_float(value_at("soltypecycles_list", index))
+        if start is not None and last_cycle is not None and start > last_cycle:
+            unused.append(soltype)
+            continue
+        details = []
+        solint = value_at("solint_list", index)
+        if _config_is_set(solint):
+            details.append("solint {}".format(_format_overview_interval(str(solint).strip("'\""))))
+        nchan = value_at("nchan_list", index)
+        if _config_is_set(nchan):
+            details.append("nchan {}".format(_summary_number(nchan)))
+        smoothness = _summary_float(value_at("smoothnessconstraint_list", index))
+        smooth_text = ("smoothness {} MHz".format(_summary_number(smoothness))
+                       if smoothness else "no smoothness constraint")
+        # per-solve options that change what the solve does
+        options = []
+        for key, label in (("antennaconstraint_list", "antennaconstraint {}"),
+                           ("resetsols_list", "resetsols {}"),
+                           ("normamps_list", "{}")):
+            value = value_at(key, index)
+            if _config_is_set(value) and not (key == "normamps_list" and value == "normamps"):
+                options.append(label.format(_summary_number(value)))
+        blsmooth = value_at("BLsmooth_list", index)
+        if blsmooth is True or str(blsmooth) == "True":
+            options.append("BLsmooth")
+        options_html = "".join('<span class="chip">{}</span>'.format(_escape(option))
+                               for option in options)
+        steps.append(
+            '<li class="solve-step"><span class="solve-index">{}</span>'
+            '<code class="solve-type">{}</code>'
+            '<span class="solve-detail">{}</span><span class="solve-detail">{}</span>'
+            '{}<span class="solve-start">from cycle {}</span></li>'.format(
+                len(steps) + 1, _escape(soltype), _escape(" · ".join(details)),
+                _escape(smooth_text),
+                '<span class="solve-options">{}</span>'.format(options_html) if options else "",
+                _escape(_summary_number(start) if start is not None else "0"),
+            )
+        )
+    html = '<ol class="solve-chain">{}</ol>'.format("".join(steps)) if steps else ""
+    notes = []
+    if unused:
+        notes.append("{} configured solve{} ({}) start{} after the last cycle ({}) and {} not used.".format(
+            len(unused), "s" if len(unused) > 1 else "", ", ".join(unused),
+            "" if len(unused) > 1 else "s", _summary_number(last_cycle),
+            "are" if len(unused) > 1 else "is"))
+    if steps and _dde_enabled(config):
+        notes.append("With --DDE, solint and smoothness can differ per direction (Directions page).")
+    if notes:
+        html += '<p class="summary-note">{}</p>'.format(_escape(" ".join(notes)))
+    return html
+
+
+def _summary_size(gib):
+    if gib >= 1024:
+        return "{:.1f} TiB".format(gib / 1024.0)
+    return "{:.0f} GiB".format(gib) if gib >= 100 else "{:.1f} GiB".format(gib)
+
+
+def _host_summary_facts(logs):
+    host_info = logs.get("host_info") or {}
+    facts = []
+    if host_info.get("host"):
+        facts.append(host_info["host"].split(".")[0])
+    match = re.search(r"(\d+)\s+logical", host_info.get("cpu", ""))
+    if match:
+        facts.append("{} CPUs".format(match.group(1)))
+    match = re.search(r"([\d.]+)\s*GiB total", host_info.get("ram", ""))
+    if match:
+        facts.append("{:.0f} GiB RAM".format(float(match.group(1))))
+    res = logs.get("resources") or {}
+    peaks = []
+    if res.get("peak_tree_rss_gib") is not None:
+        peaks.append("{:.1f} GiB".format(res["peak_tree_rss_gib"]))
+    if res.get("peak_tree_cpu_pct") is not None:
+        peaks.append("{:.0f}% CPU".format(res["peak_tree_cpu_pct"]))
+    if peaks:
+        facts.append("peak " + " / ".join(peaks))
+    match = re.search(r"([\d.]+)\s*GiB free of\s*([\d.]+)\s*GiB total", host_info.get("disk", ""))
+    if match:
+        free, total = float(match.group(1)), float(match.group(2))
+        facts.append("disk {} used / {} free at start".format(
+            _summary_size(total - free), _summary_size(free)))
+    if host_info.get("container"):
+        facts.append(Path(host_info["container"]).name)
+    return [_escape(fact) for fact in facts]
+
+
+def _summary_band(label, facts, chips=(), extra=""):
+    if not facts and not chips and not extra:
+        return ""
+    body = ""
+    if facts:
+        body += '<div class="summary-facts">{}</div>'.format(
+            "".join('<span class="summary-fact">{}</span>'.format(fact) for fact in facts))
+    if chips:
+        body += '<div class="summary-chips">{}</div>'.format(
+            "".join('<span class="chip">{}</span>'.format(chip) for chip in chips))
+    return ('<div class="summary-band"><div class="summary-label">{}</div>'
+            '<div class="summary-body">{}{}</div></div>').format(_escape(label), body, extra)
+
+
+_CALIBRATION_ROLE_LABELS = (
+    ("bpcal", "bandpass"), ("fluxcal", "flux / bandpass"), ("phasecal", "phase"),
+    ("polcal", "polarisation angle"), ("leakcal", "leakage"), ("targets", "targets"),
+)
+
+
+def _calibration_mode_bands(config, ms_records, telescope_names):
+    """Data, Calibration and Fields bands of a --meerkatcal / --vlacal run (no selfcal imaging or
+    solves; the settings come from the calibration report JSON, or full_config.txt while it runs)."""
+    mode = "meerkatcal" if _config_flag(config, "meerkatcal") else "vlacal"
+    report = _meerkatcal_report(config) or {}
+    telescope = _report_telescope(report) if report else (
+        " + ".join(telescope_names) or ("MeerKAT" if mode == "meerkatcal" else "VLA"))
+    band = str(report.get("band") or config.get(mode + "_band") or "").strip()
+    if band in ("None",):
+        band = ""
+    if band and band.casefold() != "uhf" and not band.casefold().endswith("band"):
+        band += "-band"
+    data_facts = ["<strong>{}</strong>".format(_escape(" ".join(p for p in (telescope, band) if p)))]
+    n_ms = len(_as_list(config.get("ms")))
+    if n_ms:
+        data_facts.append(_escape("{} input MS".format(n_ms)))
+
+    level = report.get("level") or config.get(mode + "_level")
+    levels = _VLACAL_LEVELS if mode == "vlacal" else _MEERKATCAL_LEVELS
+    cal_facts = ["<strong>--{}</strong>".format(mode)]
+    if _config_is_set(level):
+        cal_facts.append(_escape("level {}{}".format(
+            level, " ({})".format(levels[level]) if level in levels else "")))
+    xf = _report_xfsolve(report) if report else None
+    if xf is not None and report.get("angle"):
+        cal_facts.append(_escape("angle: {}".format(
+            _MEERKATCAL_ANGLES.get(report["angle"], report["angle"]).split(":")[0])))
+    refant = report.get("refant") or config.get("refant")
+    if _config_is_set(refant):
+        cal_facts.append(_escape("refant {}".format(refant)))
+    chips = []
+    if isinstance(report.get("leakage"), dict):
+        chips.append("leakage solved")
+    if xf is not None:
+        chips.append("xfsolve solved")
+    if _mapping(report.get("rm")):
+        chips.append("ionospheric RM applied")
+    if report.get("weightgain"):
+        chips.append("weights from gains")
+
+    roles = _mapping(report.get("roles"))
+    field_facts = []
+    for key, label in _CALIBRATION_ROLE_LABELS:
+        names = _string_list(roles.get(key)) or _string_list(_as_list(config.get(
+            "{}_{}".format(mode, key))))
+        if key == "leakcal" and not names and isinstance(report.get("leakage"), dict):
+            names = _string_list(report["leakage"].get("calibrators"))  # --meerkatcal
+        if names:
+            field_facts.append("{} {}".format(_escape(label), _escape(", ".join(names))))
+    if not field_facts:
+        field_facts.append("found from the observation once the run has discovered its fields")
+    return [
+        _summary_band("Data", data_facts),
+        _summary_band("Calibration", cal_facts, [_escape(chip) for chip in chips]),
+        _summary_band("Fields", field_facts),
+    ]
+
+
+def _linked_report_facts(run_root, site_dir):
+    """Links to the reports of facetselfcal runs nested in this run directory (the phase
+    calibrator selfcal runs of --meerkatcal/--vlacal in phasecal_selfcal/<field>, and any run in a
+    subdirectory) and, for such a nested run, to the report of the run it is part of."""
+    def link(index, label):
+        return '<a href="{}">{}</a>'.format(_escape(_relative_url(index, site_dir)), _escape(label))
+
+    facts = []
+    if run_root.parent.name == "phasecal_selfcal":
+        parent_index = run_root.parent.parent / "html_overview" / "index.html"
+        if parent_index.is_file():
+            facts.append("part of " + link(parent_index, "the calibration run"))
+    phasecal_dir = run_root / "phasecal_selfcal"
+    phasecal = sorted(phasecal_dir.glob("*/html_overview/index.html")) if phasecal_dir.is_dir() else []
+    if phasecal:
+        facts.append("phase calibrator selfcal: " + ", ".join(
+            link(index, index.parent.parent.name) for index in phasecal))
+    try:
+        nested = sorted(index for index in run_root.glob("*/html_overview/index.html")
+                        if index.parent.parent.name != "phasecal_selfcal")
+    except OSError:
+        nested = []
+    if nested:
+        facts.append("runs in subdirectories: " + ", ".join(
+            link(index, index.parent.parent.name) for index in nested))
+    return facts
+
+
+def _settings_resolved(config, logs, status):
+    """Whether full_config.txt holds the settings the run uses, not the startup defaults."""
+    flag = config.get("settings_resolved")
+    if isinstance(flag, bool):
+        return flag
+    # runs from before the flag: the current run has logged its solve settings
+    if logs.get("solve_settings_logged"):
+        return True
+    has_log = any(log["path"].name == "selfcal.log" for log in logs.get("files", []))
+    return not has_log and status != "running"
+
+
+def _run_summary_html(run_root, site_dir, config, artifacts, logs, status):
+    resolved = _settings_resolved(config, logs, status)
+    ms_records = _summary_ms_records(config, run_root)
+    telescope_names = _telescope_names(config, ms_records)
+    if _meerkatcal_enabled(config):
+        # calibration runs stop after calibration: no selfcal imaging or solves to summarise
+        bands = _calibration_mode_bands(config, ms_records, telescope_names) + [
+            _summary_band("Host", _host_summary_facts(logs)),
+            _summary_band("Live", [], extra=_resource_live_frame(site_dir)),
+            _summary_band("Reports", _linked_report_facts(run_root, site_dir)),
+        ]
+        return _run_summary_section(
+            "Calibration settings and fields; full details on the Calibration and Polarisation pages.",
+            bands, logs)
+
+    last_cycle = None
+    stop = _summary_float(config.get("stop"))
+    if resolved and stop is not None:
+        last_cycle = stop - 1
+        logged = [int(c["cycle"]) for c in logs.get("cycle_timeline", [])
+                  if str(c.get("cycle", "")).isdigit()]
+        if status not in ("running", None, "unknown") and logged:
+            last_cycle = min(last_cycle, max(logged))
+
+    data_facts, data_chips = _summary_data_band(config, ms_records, telescope_names)
+    imaging_facts, imaging_chips = _summary_imaging_band(config, logs)
+    calibration_facts, calibration_chips = _summary_calibration_band(
+        run_root, config, artifacts, telescope_names)
+    if not resolved:
+        # the startup full_config.txt holds defaults that basicsetup still changes (--auto,
+        # telescope defaults): show only the MS metadata and DI/DD until the settings are set
+        data_chips, imaging_facts, imaging_chips = [], [], []
+        calibration_facts, calibration_chips = calibration_facts[:1], []
+    bands = [
+        _summary_band("Data", data_facts, data_chips),
+        _summary_band("Imaging", imaging_facts, imaging_chips),
+        _summary_band("Calibration", calibration_facts, calibration_chips),
+        _summary_band("Solves", [], extra=_solve_chain_html(config, resolved, last_cycle)),
+        _summary_band("Host", _host_summary_facts(logs)),
+        _summary_band("Live", [], extra=_resource_live_frame(site_dir)),
+        _run_control_band(run_root, status),
+        _summary_band("Reports", _linked_report_facts(run_root, site_dir)),
+    ]
+    note = "Settings this run uses; features that are off are not listed."
+    if not resolved:
+        note = "Preparation is running: values chosen automatically are shown once they are set."
+    return _run_summary_section(note, bands, logs)
+
+
+def _stop_request_fact(path):
+    """'cycle N: --stop M' for a handled misc/stop.cycleNNN.done (or .rejected) file."""
+    match = re.match(r"stop\.cycle(\d+)(\.mirror)?\.(done|rejected)$", path.name)
+    if not match:
+        return None
+    where = " (in the mirror directory)" if match.group(2) else ""
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+    except OSError:
+        return None
+    values = [line for line in lines if line and not line.startswith("#")]
+    if match.group(3) == "rejected":
+        what = "request not readable, ignored"
+    elif not values:
+        what = "stop after this cycle"
+    else:
+        what = "--stop " + values[0].split("=", 1)[-1].strip()
+    return "stop request{} at the end of cycle {}: {}".format(where, int(match.group(1)), what)
+
+
+def _settings_update_fact(path):
+    """'settings update at the end of cycle N: key = value, ...' for a handled
+    misc/update_settings.cycleNNN.done (or .rejected) file."""
+    match = re.match(r"update_settings\.cycle(\d+)(\.mirror)?\.(done|rejected)$", path.name)
+    if not match:
+        return None
+    where = " (in the mirror directory)" if match.group(2) else ""
+    if match.group(3) == "rejected":
+        what = "not applied (see the log)"
+    else:
+        try:
+            lines = [line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+        except OSError:
+            return None
+        settings = [" ".join(line.split()) for line in lines if line and not line.startswith(("#", ";"))]
+        what = ", ".join(settings) + "; continued in a new process"
+    return "settings update{} at the end of cycle {}: {}".format(where, int(match.group(1)), what)
+
+
+def _handled_request_cycle(path):
+    match = re.search(r"\.cycle(\d+)\.", path.name)
+    return (int(match.group(1)) if match else -1, path.name)
+
+
+def _run_control_band(run_root, status):
+    """How to stop, change the number of cycles or change settings, the handled requests, and the
+    restart command (misc/stop, misc/update_settings, misc/restart_command.txt; see
+    submods/run_control.py)."""
+    misc = run_root / "misc"
+    facts = []
+    if status == "running":
+        facts.append(
+            "To change the number of cycles, write a number N (as --stop N), or nothing to stop "
+            "after the current cycle, to <code>misc/stop</code> in the run directory or the "
+            "--html-mirror directory; it is read at the end of each cycle.")
+        facts.append(
+            "To change settings, write them as <code>key = value</code> lines (as in the config file) "
+            "to <code>misc/update_settings</code>; at the end of the cycle the run continues in a new "
+            "process with the changed settings.")
+    handled = []
+    if misc.is_dir():
+        handled = sorted(list(misc.glob("stop.cycle*.*")) + list(misc.glob("update_settings.cycle*.*")),
+                         key=_handled_request_cycle)
+    for path in handled:
+        fact = _stop_request_fact(path) or _settings_update_fact(path)
+        if fact:
+            facts.append(_escape(fact))
+    extra = ""
+    command_file = misc / "restart_command.txt"
+    if command_file.is_file():
+        try:
+            text = command_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if text:
+            extra = ('<details class="summary-command"><summary>Restart command '
+                     '(misc/restart_command.txt)</summary><pre>{}</pre></details>').format(_escape(text))
+    return _summary_band("Run control", facts, extra=extra)
+
+
+def _run_summary_section(note, bands, logs):
+    command_html = ""
+    command_record = logs.get("command_record")
+    if command_record:
+        command_html = '<details class="summary-command"><summary>Command line</summary><pre>{}</pre></details>'.format(
+            _escape(command_record["command"]))
+    return (
+        '<section id="run-summary"><div class="section-heading"><h2>Run summary</h2>'
+        '<p>{} <a href="run-details.html">Full configuration and logs</a></p></div>'
+        '<div class="run-summary">{}</div>{}</section>'
+    ).format(_escape(note), "".join(bands), command_html)
+
+
+# pipeline stages of --meerkatcal / --vlacal in run order (STAGES in submods/meerkat_cal/pipeline.py and
+# submods/vla_cal/pipeline.py); a finished stage leaves misc/<mode>_<stage>.done
+_CALIBRATION_STAGES = {
+    "meerkatcal": ("discover", "prepare", "bandpass", "leakage", "phasecal", "polangle", "polcheck", "targets"),
+    "vlacal": ("discover", "prepare", "fluxcal", "phasecal", "leakage", "polangle", "polcheck", "targets"),
+}
+
+
+def _calibration_stage_text(run_root, mode):
+    """'complete' when the targets stage is done, otherwise the last finished stage."""
+    stages = _CALIBRATION_STAGES[mode]
+    done = [stage for stage in stages
+            if (run_root / "misc" / "{}_{}.done".format(mode, stage)).is_file()]
+    if stages[-1] in done:
+        return "complete"
+    return "{} done".format(done[-1]) if done else "starting"
+
+
 def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
     title = str(config.get("imagename") or run_root.name)
     stack_mode = _stack_enabled(config)
@@ -5891,13 +7271,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
     status_text, status_class = _status(status)
     ms_inputs = _as_list(config.get("ms"))
     # Combined runs can mix telescopes: list every distinct one.
-    telescope_names = []
-    for name in _as_list(config.get("telescope")) + [
-        meta.get("Telescope") for meta in _measurement_set_metadata(run_root).values()
-    ]:
-        name = str(name or "").strip()
-        if name and name.casefold() not in {n.casefold() for n in telescope_names}:
-            telescope_names.append(name)
+    telescope_names = _telescope_names(config, list(_measurement_set_metadata(run_root).values()))
     telescope_val = ", ".join(telescope_names)
     if not telescope_val:
         telescope_val = "Unknown"
@@ -5933,22 +7307,36 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
     )
     facetselfcal_version = logs.get("host_info", {}).get("version") or "Not recorded"
 
-    metrics = [
-        (facetselfcal_version, "facetselfcal Version"),
-        (len(ms_inputs), "Configured MS Datasets"),
-        (cycle_value, "Solution Cycles"),
-        (solve_type, "Solve Type"),
-        (logs["warning_count"] + logs["error_count"], "Warnings and Errors"),
-    ]
+    if _meerkatcal_enabled(config):
+        # calibration runs stop after calibration: no selfcal cycles or DI/DD solve type
+        mode = "meerkatcal" if _config_flag(config, "meerkatcal") else "vlacal"
+        level = (_meerkatcal_report(config) or {}).get("level") or config.get(mode + "_level")
+        metrics = [
+            (facetselfcal_version, "facetselfcal Version"),
+            (len(ms_inputs), "Input MS Datasets"),
+            ("{} {}".format(mode, level if _config_is_set(level) else "").strip(), "Calibration Level"),
+            (_calibration_stage_text(run_root, mode), "Pipeline Stage"),
+            (logs["warning_count"] + logs["error_count"], "Warnings and Errors"),
+        ]
+    else:
+        metrics = [
+            (facetselfcal_version, "facetselfcal Version"),
+            (len(ms_inputs), "Configured MS Datasets"),
+            (cycle_value, "Solution Cycles"),
+            (solve_type, "Solve Type"),
+            (logs["warning_count"] + logs["error_count"], "Warnings and Errors"),
+        ]
     if logs.get("total_elapsed"):
         metrics.append((logs["total_elapsed"], "Total Elapsed Time"))
-    res = logs.get("resources")
 
     metric_html_parts = []
     for value, label in metrics:
         metric_content = (
-            '<span class="metric-value">{}</span><span class="metric-label">{}</span>'
-        ).format(_escape(value), _escape(label))
+            '<span class="metric-value"{}>{}</span><span class="metric-label">{}</span>'
+        ).format(
+            " data-elapsed-tick" if label == "Total Elapsed Time" else "",
+            _escape(value), _escape(label),
+        )
         if label == "Warnings and Errors":
             metric_html_parts.append(
                 '<a class="metric metric-link" href="#warnings">{}</a>'.format(
@@ -5976,20 +7364,22 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
     elif status == "diverged":
         status_detail = ("The image noise rose above --stop-noise-increase-factor times the best cycle, "
                          "so self-calibration stopped before the next solve.")
+    elif status == "stopped_on_request":
+        status_detail = ("A stop request (misc/stop) ended self-calibration early; the steps after "
+                         "self-calibration ran as usual.")
 
+    # while the run is active: the current step next to the badge (refreshed by the resource monitor)
+    status_live = _status_live_frame(site_dir) if status == "running" else ""
     body_parts = [
         '<p class="page-intro">Summary of the products and logs currently present in this run directory. The report uses local files and does not require a network connection.</p>',
-        '<div class="statusline"><span class="status status-{}">{}</span><span class="status-detail">{}</span></div>'.format(
-            status_class, _escape(status_text), _escape(status_detail)
+        '<div class="statusline"><span class="status status-{}">{}{}</span>{}</div>'.format(
+            status_class,
+            '<span class="status-pulse" aria-hidden="true"></span>' if status_live else "",
+            _escape(status_text),
+            status_live or '<span class="status-detail">{}</span>'.format(_escape(status_detail)),
         ),
         '<div class="metrics">{}</div>'.format(metric_html),
     ]
-    live_resource_frame = _resource_live_frame(site_dir)
-    if live_resource_frame:
-        body_parts.append(
-            _section("Live Resource Usage", live_resource_frame)
-        )
-
     if error:
         body_parts.append(_error_notice(status, error))
     if logs["invocations"] > 1:
@@ -5999,30 +7389,17 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             )
         )
 
-    # Host & Execution Environment card
-    host_info = logs.get("host_info", {})
-    if host_info:
-        env_cards = []
-        if "host" in host_info:
-            env_cards.append('<div class="env-card"><strong>Run Host</strong><span>{}</span></div>'.format(_escape(host_info["host"])))
-        if "cpu" in host_info:
-            env_cards.append('<div class="env-card"><strong>Processors</strong><span>{}</span></div>'.format(_escape(host_info["cpu"])))
-        if "ram" in host_info:
-            env_cards.append('<div class="env-card"><strong>RAM (Total / Avail)</strong><span>{}</span></div>'.format(_escape(host_info["ram"])))
-        if "disk" in host_info:
-            env_cards.append('<div class="env-card"><strong>Disk at Start</strong><span>{}</span></div>'.format(_escape(host_info["disk"])))
-        if "os" in host_info:
-            env_cards.append('<div class="env-card"><strong>Operating System</strong><span>{}</span></div>'.format(_escape(host_info["os"])))
-        if res and res.get("peak_tree_rss_gib") is not None:
-            env_cards.append('<div class="env-card"><strong>Peak Process RAM</strong><span>{:.1f} GiB</span></div>'.format(res["peak_tree_rss_gib"]))
-        if res and res.get("peak_tree_cpu_pct") is not None:
-            env_cards.append('<div class="env-card"><strong>Peak Process CPU</strong><span>{:.0f}%</span></div>'.format(res["peak_tree_cpu_pct"]))
-        if env_cards:
-            body_parts.append(_section("Execution Environment", '<div class="env-grid">{}</div>'.format("".join(env_cards)), "Startup system snapshot from logs/selfcal.log."))
+    # what the run is (data, imaging, calibration, solves, host) before how it is doing
+    summary_config = _RunConfig(config)
+    summary_config.__dict__.update(getattr(config, "__dict__", {}))  # calibration report JSON
+    summary_config.update(logs.get("effective_settings", {}))
+    summary_config.update(logs.get("effective_cycle_config", {}))
+    body_parts.append(_run_summary_html(run_root, site_dir, summary_config, artifacts, logs, status))
 
     setup_step_details = logs.get("setup_step_details", [])
     cycle_timeline = logs.get("cycle_timeline", [])
     ddpsfgrid_suggestions = logs.get("ddpsfgrid_suggestions", {})
+    niter_checks = logs.get("niter_checks", {})
     image_metrics_by_cycle = defaultdict(list)
     for image_metric in logs.get("image_metrics", []):
         cycle = image_metric.get("cycle")
@@ -6049,6 +7426,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 '<td class="numeric"><span class="cycle-duration">{}</span></td>'
                 '{}'
                 '<td class="numeric">&mdash;</td>'
+                '<td class="numeric">&mdash;</td>'
                 '<td class="nowrap">&mdash;</td>'
                 '<td class="numeric">&mdash;</td>'
                 '<td class="numeric">&mdash;</td>'
@@ -6063,7 +7441,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 )
             ]
             preparation_rows.append(
-                '<tr class="progression-workflow-row"><td colspan="10">{}</td></tr>'.format(
+                '<tr class="progression-workflow-row"><td colspan="11">{}</td></tr>'.format(
                     preparation_steps_html
                 )
             )
@@ -6097,6 +7475,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 '<td class="numeric"><span class="cycle-duration">{}</span></td>'
                 '{}'
                 '<td class="numeric">{}</td>'
+                '<td class="numeric">{}</td>'
                 '<td class="cycle-config">{}</td>'
                 '<td class="numeric cycle-config">{}</td>'
                 '<td class="numeric cycle-config">{}</td>'
@@ -6107,6 +7486,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                     _escape(cdata["duration_str"]),
                     metric_cells,
                     _ddpsfgrid_cycle_cell(ddpsfgrid_suggestions.get(c_int)),
+                    _niter_cycle_cell(niter_checks.get(c_int)),
                     _cycle_config_values_html(c_cfg["soltype"]),
                     _cycle_config_values_html(c_cfg["solint"], _format_overview_interval),
                     _cycle_config_values_html(c_cfg["smoothness"], _format_overview_smoothness),
@@ -6115,7 +7495,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             ]
             if cycle_step_details:
                 cycle_rows.append(
-                    '<tr class="progression-workflow-row"><td colspan="10">{}</td></tr>'.format(
+                    '<tr class="progression-workflow-row"><td colspan="11">{}</td></tr>'.format(
                         steps_html
                     )
                 )
@@ -6132,6 +7512,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             '<th scope="col">RMS noise</th>'
             '<th scope="col">Dynamic range</th>'
             '<th scope="col">DD PSF grid</th>'
+            '<th scope="col">Niter</th>'
             '<th scope="col">Solution Type</th>'
             '<th scope="col">Interval</th>'
             '<th scope="col">Smoothness</th>'
@@ -6153,6 +7534,15 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 "where it differs from the size --auto-ddpsfgrid would choose from that image "
                 "(dynamic range, w coordinates and beam), the cell shows used \u2192 suggested "
                 "and a warning is logged."
+            )
+        if niter_checks:
+            timeline_note += (
+                " Niter is the number of CLEAN iterations of the image of the cycle and the "
+                "-niter limit, read from the WSClean log; a marked cell shows that niter or nmiter "
+                "stopped CLEAN before the final threshold, with the niter that would have been "
+                "needed (with --auto-niter: \u2192 the niter of the next image, kept when it was not raised, "
+                "reset when a restart changed the CLEAN settings). Details are on the Imaging page, under "
+                "Deconvolution depth."
             )
         effective_settings = logs.get("effective_cycle_config", {})
         if effective_settings:
@@ -6187,40 +7577,6 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         body_parts.append(
             _section("Self-Calibration Progression", timeline_html, timeline_note)
         )
-
-    summary_config = dict(config)
-    logged_settings = dict(logs.get("effective_settings", {}))
-    logged_settings.update(logs.get("effective_cycle_config", {}))
-    summary_config.update(logged_settings)
-    if (
-        _dde_enabled(config)
-        and summary_config.get("facetdirections") in (None, "None")
-        and artifacts.get("dde_direction_files")
-    ):
-        summary_config["facetdirections"] = "Automatic (directions/directions_NNN.txt)"
-    summary_html = _config_table(summary_config, _SUMMARY_KEYS)
-    summary_note = "Selected values from full_config.txt"
-    logged_keys = [key for key in _SUMMARY_KEYS if key in logged_settings]
-    if logged_keys:
-        summary_note += (
-            "; {} are the values logged in selfcal.log after facetselfcal set its "
-            "automatic choices".format(", ".join(logged_keys))
-        )
-    summary_note += "."
-    if _dde_enabled(config):
-        summary_note += (
-            " With --DDE, solution intervals and smoothness can differ per direction; "
-            "see the Directions page."
-        )
-    command_record = logs.get("command_record")
-    if command_record:
-        summary_html = (
-            '<details><summary>Command line</summary><pre>{}</pre></details>'.format(
-                _escape(command_record["command"])
-            )
-            + summary_html
-        )
-    body_parts.append(_section("Run configuration", summary_html, summary_note))
 
     overview_plots = artifacts.get("all_overview_plots", artifacts["overview_plots"])
     if overview_plots:
@@ -6275,6 +7631,804 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         subtitle=" / ".join(subtitle_parts),
         optional_pages=_optional_pages(config),
     )
+
+
+def _read_auto_niter_state(run_root):
+    """misc/auto_niter.json (submods/auto_niter.py) as {cycle: entry}, sorted by cycle; {} if absent."""
+    path = run_root / AUTO_NITER_STATE
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        cycles = state.get("cycles", {})
+        return {int(k): v for k, v in sorted(cycles.items(), key=lambda item: int(item[0]))
+                if isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _log_ticks(lo, hi):
+    """Tick values 1, 2, 5 x 10^k inside [lo, hi] (decades only when the range is wide)."""
+    if not (lo > 0 and hi > lo):
+        return [lo] if lo > 0 else []
+    ticks = []
+    steps = (1,) if hi / lo > 1e3 else (1, 2, 5)
+    for k in range(int(math.floor(math.log10(lo))), int(math.ceil(math.log10(hi))) + 1):
+        for step in steps:
+            value = step * 10 ** k
+            if lo <= value <= hi:
+                ticks.append(value)
+    return ticks or [lo, hi]
+
+
+def _niter_chart(cycles):
+    """
+    Log-log chart: cumulative CLEAN iterations against the major-cycle threshold, one line per
+    image; the latest cycle highlighted, with the extrapolation to the final threshold when niter
+    stopped CLEAN short of it.
+    """
+    series = []
+    for cycle, entry in cycles.items():
+        for image in entry.get("images", []):
+            points = [(float(t), float(n)) for t, n in image.get("points") or [] if t > 0 and n > 0]
+            if image.get("reason") == "niter" and image.get("t_last") and image.get("iterations"):
+                points.append((float(image["t_last"]), float(image["iterations"])))
+            if points:
+                series.append((cycle, image, points))
+    if not series:
+        return ""
+    latest = max(cycle for cycle, _, _ in series)
+    target = None
+    for cycle, image, points in series:
+        if cycle == latest and image.get("n_needed") and image.get("t_end") and image.get("reason") == "niter":
+            via = None
+            if image.get("n_automask") and image.get("t_automask"):
+                via = (float(image["t_automask"]), float(image["n_automask"]))
+            target = (cycle, image, (float(image["t_end"]), float(image["n_needed"])), points[-1], via)
+    xs = [t for _, _, pts in series for t, _ in pts]
+    ys = [n for _, _, pts in series for _, n in pts]
+    niter_latest = next((image.get("niter") for cycle, image, _ in series if cycle == latest and image.get("niter")), None)
+    if target:
+        xs.append(target[2][0])
+        ys.append(target[2][1])
+        if target[4]:
+            xs.append(target[4][0])
+            ys.append(target[4][1])
+    if niter_latest:
+        ys.append(float(niter_latest))
+    x_lo, x_hi = min(xs) / 1.3, max(xs) * 1.3
+    y_lo, y_hi = min(ys) / 1.5, max(ys) * 1.5
+    width, height = 680, 330
+    left, right, top, bottom = 70, width - 20, 44, height - 44
+    lx_lo, lx_hi, ly_lo, ly_hi = (math.log10(x_lo), math.log10(x_hi), math.log10(y_lo), math.log10(y_hi))
+
+    def px(t):  # threshold decreases to the right: CLEAN goes deeper from left to right
+        return left + (lx_hi - math.log10(t)) / (lx_hi - lx_lo) * (right - left)
+
+    def py(n):
+        return bottom - (math.log10(n) - ly_lo) / (ly_hi - ly_lo) * (bottom - top)
+
+    scale, unit = _jy_display_scale([x_hi])
+    parts = ['<div class="image-metrics-chart"><svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{1}" '
+             'viewBox="0 0 {0} {1}" role="img" aria-label="CLEAN iterations against major-cycle threshold">'
+             .format(width, height)]
+    for t in _log_ticks(x_lo, x_hi):
+        x = px(t)
+        parts.append('<line x1="{0:.1f}" y1="{1}" x2="{0:.1f}" y2="{2}" class="metric-chart-grid"/>'.format(x, top, bottom))
+        parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">{}</text>'.format(
+            x, bottom + 16, _escape("{:.3g}".format(t * scale))))
+    for n in _log_ticks(y_lo, y_hi):
+        y = py(n)
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="metric-chart-grid"/>'.format(left, y, right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="end" dominant-baseline="middle" class="metric-chart-axis">{}</text>'
+                     .format(left - 8, y, _escape(_short_count(n))))
+    parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">Major-cycle threshold ({}), deeper to the right</text>'
+                 .format((left + right) / 2, height - 8, _escape(unit)))
+    parts.append('<text x="14" y="{:.1f}" text-anchor="middle" transform="rotate(-90 14 {:.1f})" class="metric-chart-axis">'
+                 'Cumulative iterations</text>'.format((top + bottom) / 2, (top + bottom) / 2))
+    if niter_latest:
+        y = py(float(niter_latest))
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="niter-chart-niter"/>'.format(left, y, right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="start" class="metric-chart-axis">niter {}</text>'.format(
+            left + 6, y - 5, _escape(niter_latest)))
+    # earlier cycles first, so the latest is drawn on top
+    for cycle, image, points in sorted(series, key=lambda item: item[0] == latest):
+        style = "latest" if cycle == latest else "earlier"
+        coords = " ".join("{:.1f},{:.1f}".format(px(t), py(n)) for t, n in points)
+        if len(points) > 1:
+            parts.append('<polyline points="{}" class="niter-chart-{}"/>'.format(coords, style))
+        for t, n in points:
+            parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="4" class="niter-chart-point-{}"><title>{}</title></circle>'.format(
+                px(t), py(n), style, _escape("Cycle {} ({}): threshold {}, {} iterations".format(
+                    cycle, image.get("image", ""), _format_jy_value(t), int(n)))))
+    if target:
+        cycle, image, (t_end, n_needed), (t_stop, n_stop), via = target
+        path = [(t_stop, n_stop)] + ([via] if via else []) + [(t_end, n_needed)]
+        parts.append('<polyline points="{}" class="niter-chart-extrapolation"/>'.format(
+            " ".join("{:.1f},{:.1f}".format(px(t), py(n)) for t, n in path)))
+        parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="5" class="niter-chart-target"><title>{}</title></circle>'.format(
+            px(t_end), py(n_needed), _escape("Cycle {}: about {:.0f} iterations to reach the final threshold {}".format(
+                cycle, n_needed, _format_jy_value(t_end)))))
+    # legend (identity is not color alone: solid/dashed/gray and labels)
+    legend = [("niter-chart-latest", "Cycle {}".format(latest)), ("niter-chart-earlier", "Earlier cycles")]
+    if target:
+        legend.append(("niter-chart-extrapolation", "Extrapolation to the final threshold"))
+    x = left
+    for css, label in legend:
+        parts.append('<line x1="{0}" y1="20" x2="{1}" y2="20" class="{2}"/>'.format(x, x + 22, css))
+        parts.append('<text x="{}" y="24" class="niter-chart-legend">{}</text>'.format(x + 28, _escape(label)))
+        x += 40 + 7 * len(label)
+    parts.append("</svg></div>")
+    return "".join(parts)
+
+
+def _format_seconds(value):
+    if value is None:
+        return "-"
+    value = float(value)
+    if value >= 3600:
+        return "{:.1f} h".format(value / 3600)
+    if value >= 60:
+        return "{:.1f} min".format(value / 60)
+    return "{:.0f} s".format(value)
+
+
+def _deconvolution_depth_content(run_root, site_dir):
+    """Imaging-page section: why CLEAN stopped per image, and the niter needed; None without data."""
+    cycles = _read_auto_niter_state(run_root)
+    if not cycles:
+        return None
+    rows = []
+    auto = any("next" in entry for entry in cycles.values())
+    for cycle, entry in cycles.items():
+        for index, image in enumerate(entry.get("images", [])):
+            reason = image.get("reason", "-")
+            stopped = _escape(reason)
+            if reason in ("niter", "nmiter"):
+                stopped = '<span class="niter-limit">{}</span>'.format(stopped)
+            niter, iterations = image.get("niter"), image.get("iterations")
+            iter_text = "-" if iterations is None else "{} / {}".format(iterations, niter)
+            if iterations is not None and niter:
+                iter_text += " ({:.0f}%)".format(100.0 * iterations / niter)
+            ratio = image.get("ratio")
+            peak = "-" if image.get("t_last") is None else _format_jy_value(image["t_last"])
+            if ratio is not None:
+                peak += " ({:.2f}×)".format(ratio)
+            def _beta_text(value, fit):
+                if value is None:
+                    return None
+                return "{:.2f}{}".format(value, " (default)" if fit is None else "")
+            stages = [text for text in (
+                _beta_text(image.get("beta_unmasked"), image.get("beta_unmasked_fit")),
+                _beta_text(image.get("beta_masked"), image.get("beta_masked_fit"))) if text]
+            if stages and image.get("beta_masked") is not None:
+                beta_text = "{} / {}".format(*stages)
+            elif stages:
+                beta_text = stages[0]
+            else:
+                beta_text = "-"
+            times = image.get("times") or {}
+            time_text = "-" if not times else "{} / {} / {}".format(
+                _format_seconds(times.get("inversion")), _format_seconds(times.get("prediction")),
+                _format_seconds(times.get("deconvolution")))
+            needed = _escape(image["suggested"]) if image.get("suggested") else "-"
+            if image.get("rule") and (image.get("suggested") or reason == "niter"):
+                needed += '<span class="niter-rule">{}</span>'.format(_escape(image["rule"]))
+            log_path = run_root / image["log"] if image.get("log") else None
+            log_html = _link(log_path, site_dir, "log") if log_path and log_path.is_file() else "-"
+            next_cell = ""
+            if auto:
+                # one value per cycle (the largest over its images), shown on the first image row
+                next_html = "-"
+                if index == 0 and entry.get("next") is not None:
+                    next_html = _escape(entry["next"])
+                    if entry.get("next_rule"):
+                        next_html += '<span class="niter-rule">{}</span>'.format(_escape(entry["next_rule"]))
+                if index == 0 and entry.get("reset"):
+                    next_html += '<span class="niter-rule">{}</span>'.format(
+                        _escape("niter reset at the restart: " + "; ".join(entry["reset"])))
+                elif index > 0:
+                    next_html = ""
+                next_cell = '<td>{}</td>'.format(next_html)
+            rows.append(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"numeric\">{}</td><td class=\"numeric\">{}</td>"
+                "<td class=\"numeric\">{}</td><td class=\"numeric\">{}</td><td class=\"numeric\">{}</td>"
+                "<td class=\"numeric\">{}</td><td>{}</td>{}<td class=\"numeric\">{}</td><td class=\"numeric\">{}</td>"
+                "<td>{}</td></tr>".format(
+                    _escape(cycle), _escape(image.get("image", "")), stopped, _escape(iter_text),
+                    _escape("{} / {}".format(image.get("n_major", "-"), image.get("nmiter") or "-")),
+                    _escape(_format_jy_value(image.get("sigma")) if image.get("sigma") else "-"),
+                    _escape(_format_jy_value(image.get("t_end")) if image.get("t_end") else "-"),
+                    _escape(peak), _escape(beta_text), needed, next_cell, _escape(time_text),
+                    _escape(_format_seconds(image.get("extra_deconvolution_time"))
+                            if image.get("extra_deconvolution_time") else "-"),
+                    log_html))
+    table = (
+        '<div class="table-scroll"><table class="data-table"><thead><tr>'
+        '<th scope="col">Cycle</th><th scope="col">Image</th><th scope="col">Stopped at</th>'
+        '<th scope="col">Iterations / niter</th><th scope="col">Major cycles / nmiter</th>'
+        '<th scope="col">Noise</th><th scope="col">Final threshold</th>'
+        '<th scope="col">Residual peak at stop</th><th scope="col">Fit slope (above / below auto-mask)</th>'
+        '<th scope="col">Needed niter (rule)</th>{}<th scope="col">Inversion / prediction / deconvolution</th>'
+        '<th scope="col">Extra deconvolution time</th><th scope="col">WSClean log</th>'
+        '</tr></thead><tbody>{}</tbody></table></div>'.format(
+            '<th scope="col">Next niter (--auto-niter)</th>' if auto else "", "".join(rows))
+    )
+    note = (
+        '<p>How deep WSClean cleaned the selfcal image of each cycle, read from its log. CLEAN stops at '
+        'the final threshold (-auto-threshold &times; the noise WSClean estimated), at niter, or at nmiter. '
+        'When niter stopped it more than 1.15&times; above the final threshold, the needed niter is '
+        'extrapolated from the earlier major cycles with a power law, iterations &prop; '
+        'threshold<sup>&minus;&beta;</sup>, with &beta; the slope of the line in the chart (Fit slope). '
+        'It has two stages: down to the auto-mask threshold CLEAN works on the whole image, below it only '
+        'inside the mask, where the iterations grow more slowly (a default &beta; of 0.7 when the run has '
+        'too few major cycles there). The result plus 25% is kept between 1.5&times; '
+        'and 4&times; the niter used. niter is only a cap: a higher value costs time only when CLEAN uses '
+        'the iterations. With parallel deconvolution, niter limits each sub-image, and the largest '
+        'sub-image count is shown. Extra deconvolution time is the deconvolution time scaled to the '
+        'needed niter.' + (
+            ' With --auto-niter, the next image uses the needed niter of the cycle (the largest over its '
+            'images), never lowered, not raised when the noise rose by more than 5% since the previous '
+            'cycle, and at most the --auto-niter-max limit; Next niter shows the value and what decided it.'
+            if auto else '') + '</p>'
+    )
+    return note + _niter_chart(cycles) + table
+
+
+# matplotlib RdBu_r (ColorBrewer RdBu reversed): the colormap of the cycle difference PNGs
+_DIVERGING_COLORBAR = ("#053061", "#2166ac", "#4393c3", "#92c5de", "#d1e5f0", "#f7f7f7",
+                       "#fddbc7", "#f4a582", "#d6604d", "#b2182b", "#67001f")
+
+
+def _read_cycle_difference_manifest(path):
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        report_warning("Could not read cycle difference manifest {}: {}".format(path, exc))
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("differences"), dict):
+        report_warning("Invalid cycle difference manifest: {}".format(path))
+        return None
+    return manifest
+
+
+def _lag_label(lag):
+    return "previous cycle" if lag == 1 else "{} cycles back".format(lag)
+
+
+def _cycle_difference_chart(entries, lags, noise):
+    """
+    Log-scale chart of the rms of the cycle differences against cycle, one group of lines per lag
+    (the page shows the group of the selected lag); the cycle-0 image noise as reference line.
+    """
+    values = [entry[key] for entry in entries for key in ("rms", "rms_robust")
+              if isinstance(entry.get(key), (int, float)) and entry[key] > 0]
+    if noise:
+        values.append(noise)
+    cycles = [entry["cycle"] for entry in entries if entry.get("png")]
+    if not values or not cycles:
+        return ""
+    y_lo, y_hi = min(values) / 1.5, max(values) * 1.5
+    x_lo, x_hi = min(cycles) - 0.5, max(cycles) + 0.5
+    width, height = 680, 300
+    left, right, top, bottom = 70, width - 20, 44, height - 44
+    ly_lo, ly_hi = math.log10(y_lo), math.log10(y_hi)
+
+    def px(cycle):
+        return left + (cycle - x_lo) / (x_hi - x_lo) * (right - left)
+
+    def py(value):
+        return bottom - (math.log10(value) - ly_lo) / (ly_hi - ly_lo) * (bottom - top)
+
+    scale, unit = _jy_display_scale([y_hi])
+    parts = ['<div class="image-metrics-chart cycdiff-chart"><svg xmlns="http://www.w3.org/2000/svg" width="{0}" '
+             'height="{1}" viewBox="0 0 {0} {1}" role="img" aria-label="rms of the cycle differences per cycle">'
+             .format(width, height)]
+    for value in _log_ticks(y_lo, y_hi):
+        y = py(value)
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="metric-chart-grid"/>'.format(left, y, right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="end" dominant-baseline="middle" class="metric-chart-axis">'
+                     '{}</text>'.format(left - 8, y, _escape("{:.3g}".format(value * scale))))
+    span = max(cycles) - min(cycles)
+    tick_step = 1 if span <= 15 else (2 if span <= 30 else 5)
+    for cycle in range(min(cycles), max(cycles) + 1):
+        if (cycle - min(cycles)) % tick_step:
+            continue
+        parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">{}</text>'.format(
+            px(cycle), bottom + 16, cycle))
+    parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">Self-calibration cycle N</text>'
+                 .format((left + right) / 2, height - 8))
+    parts.append('<text x="14" y="{0:.1f}" text-anchor="middle" transform="rotate(-90 14 {0:.1f})" '
+                 'class="metric-chart-axis">rms of image N − image N−k ({1})</text>'.format((top + bottom) / 2, _escape(unit)))
+    if noise:
+        y = py(noise)
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="cycdiff-chart-noise"/>'.format(left, y, right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="end" class="metric-chart-axis">image noise, cycle 0</text>'
+                     .format(right - 4, y - 5))
+    for lag in lags:
+        group = sorted((entry for entry in entries if entry.get("lag") == lag and entry.get("png")),
+                       key=lambda entry: entry["cycle"])
+        parts.append('<g data-cycdiff-lag-group="{}"{}>'.format(lag, "" if lag == lags[0] else " hidden"))
+        for key, css, label in (("rms", "cycdiff-chart-rms", "rms"),
+                                ("rms_robust", "cycdiff-chart-robust", "robust rms")):
+            points = [(entry["cycle"], entry[key]) for entry in group
+                      if isinstance(entry.get(key), (int, float)) and entry[key] > 0]
+            if len(points) > 1:
+                parts.append('<polyline points="{}" class="{}"/>'.format(
+                    " ".join("{:.1f},{:.1f}".format(px(c), py(v)) for c, v in points), css))
+            for cycle, value in points:
+                parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="3.5" class="{}-point"><title>{}</title></circle>'.format(
+                    px(cycle), py(value), css, _escape("Cycle {} − {}: {} {}".format(
+                        cycle, cycle - lag, label, _format_jy_value(value)))))
+        parts.append("</g>")
+    legend = [("cycdiff-chart-rms", "rms (all pixels)"), ("cycdiff-chart-robust", "robust rms (MAD)")]
+    if noise:
+        legend.append(("cycdiff-chart-noise", "cycle 0 image noise"))
+    x = left
+    for css, label in legend:
+        parts.append('<line x1="{0}" y1="20" x2="{1}" y2="20" class="{2}"/>'.format(x, x + 22, css))
+        parts.append('<text x="{}" y="24" class="niter-chart-legend">{}</text>'.format(x + 28, _escape(label)))
+        x += 44 + 7 * len(label)
+    parts.append("</svg></div>")
+    return "".join(parts)
+
+
+def _cycle_differences_html(site_dir, manifest_path, heading=None):
+    """Difference images between self-calibration cycles, with a choice of the cycle step.
+
+    ``plot_cycle_differences`` (submods/plotting.py) writes the PNGs and a manifest with the cycles,
+    lag, display range and rms of each difference.
+    """
+    manifest = _read_cycle_difference_manifest(manifest_path)
+    if manifest is None:
+        return ""
+    entries = []
+    for entry in manifest["differences"].values():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            entry = dict(entry, cycle=int(entry["cycle"]), reference=int(entry["reference"]), lag=int(entry["lag"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if entry.get("png") and not (manifest_path.parent / entry["png"]).is_file():
+            continue
+        if entry.get("png") or entry.get("skipped"):
+            entries.append(entry)
+    lags = sorted({entry["lag"] for entry in entries})
+    if not lags:
+        return ""
+    try:
+        vmax = abs(float(manifest["vmax"]))
+    except (KeyError, TypeError, ValueError):
+        vmax = None
+    try:
+        panel_sigma = float(manifest.get("panel_sigma", 5.0))
+    except (TypeError, ValueError):
+        panel_sigma = 5.0
+    tiles = []
+    for entry in sorted(entries, key=lambda item: (-item["cycle"], item["lag"])):
+        caption = "Cycle {:03d} − {:03d}".format(entry["cycle"], entry["reference"])
+        if entry.get("png"):
+            shared = _relative_url(manifest_path.parent / entry["png"], site_dir)
+            panel = shared
+            if entry.get("png_panel") and (manifest_path.parent / entry["png_panel"]).is_file():
+                panel = _relative_url(manifest_path.parent / entry["png_panel"], site_dir)
+            details = []
+            if isinstance(entry.get("rms"), (int, float)):
+                details.append("rms {}".format(_format_jy_short(entry["rms"])))
+            if isinstance(entry.get("rms_robust"), (int, float)):
+                details.append("robust {}".format(_format_jy_short(entry["rms_robust"])))
+            panel_range = ""
+            if isinstance(entry.get("panel_vmax"), (int, float)):
+                panel_range = '<span class="cycdiff-panel-only"> · scale ±{}</span>'.format(
+                    _escape(_format_jy_short(entry["panel_vmax"])))
+            body = ('<a href="{src}" target="_blank" rel="noopener" title="Open full size" data-cycdiff-link>'
+                    '<img src="{src}" alt="{alt}" loading="lazy" data-cycdiff-image data-src-shared="{src}" '
+                    'data-src-panel="{panel}"></a>').format(src=_escape(shared), panel=_escape(panel), alt=_escape(caption))
+            badge = ('<span class="dircut-badge" title="The restoring beams of the two images differ, '
+                     'which adds a difference around compact sources">beam differs</span>'
+                     if entry.get("beam_changed") else "")
+        else:
+            details, panel_range = [], ""
+            body = '<div class="cycdiff-skipped">No difference: {}</div>'.format(_escape(entry["skipped"]))
+            badge = ""
+        tiles.append(
+            '<figure class="cycdiff-tile" data-cycdiff-tile data-lag="{lag}" data-cycle="{cycle}"{hidden}>{body}'
+            '<figcaption><strong>{caption}</strong>{badge}<span class="caption-detail">{details}{panel_range}</span>'
+            "</figcaption></figure>".format(
+                lag=entry["lag"], cycle=entry["cycle"], hidden="" if entry["lag"] == lags[0] else " hidden",
+                body=body, caption=_escape(caption), badge=badge, details=_escape(" · ".join(details)),
+                panel_range=panel_range,
+            )
+        )
+    counts = {lag: sum(1 for entry in entries if entry["lag"] == lag) for lag in lags}
+    buttons = "".join(
+        '<button type="button" class="pill-btn{active}" data-cycdiff-lag="{lag}" aria-pressed="{pressed}">'
+        "{label} ({count})</button>".format(
+            active=" active" if lag == lags[0] else "", lag=lag, pressed="true" if lag == lags[0] else "false",
+            label=_escape(_lag_label(lag).capitalize()), count=counts[lag])
+        for lag in lags
+    )
+    shared_text = "±{}".format(_format_jy_short(vmax)) if vmax else "shared"
+    scale_buttons = (
+        '<button type="button" class="pill-btn active" data-cycdiff-scale="shared" aria-pressed="true" '
+        'title="All panels use the same range, so the differences of successive cycles can be compared">'
+        "Shared ({shared})</button>"
+        '<button type="button" class="pill-btn" data-cycdiff-scale="panel" aria-pressed="false" '
+        'title="Each panel uses its own range, so the structure of small differences is visible">'
+        "Per panel (±{sigma:g} × robust rms)</button>"
+    ).format(shared=_escape(shared_text), sigma=panel_sigma)
+    controls = (
+        '<div class="dircut-controls cycdiff-controls">'
+        '<div class="cycdiff-choice"><span>Compare with</span><div class="pill-group" role="group" '
+        'aria-label="Cycle step">{buttons}</div></div>'
+        '<div class="cycdiff-choice"><span>Colour scale</span><div class="pill-group" role="group" '
+        'aria-label="Colour scale">{scale_buttons}</div></div>'
+        '<label>Order<select data-cycdiff-order><option value="desc" selected>Newest first</option>'
+        '<option value="asc">Oldest first</option></select></label>'
+        '<label>Panel size<select data-cycdiff-size><option value="220">Small</option>'
+        '<option value="320" selected>Medium</option><option value="480">Large</option></select></label>'
+        "</div>"
+    ).format(buttons=buttons, scale_buttons=scale_buttons)
+    end_shared = "{}".format(_format_jy_short(vmax)) if vmax else ""
+    colorbar = (
+        '<div class="cycdiff-colorbar" aria-hidden="true">'
+        '<span class="cycdiff-colorbar-end"><span class="cycdiff-shared-only">−{shared}</span>'
+        '<span class="cycdiff-panel-only">−{sigma:g}σ<sub>d</sub></span></span>'
+        '<span class="cycdiff-colorbar-scale"><span class="cycdiff-gradient" style="background: '
+        'linear-gradient(to right, {stops})"></span>'
+        '<span class="cycdiff-colorbar-labels"><span>fainter in cycle N</span><span>0</span>'
+        '<span>brighter in cycle N</span></span></span>'
+        '<span class="cycdiff-colorbar-end"><span class="cycdiff-shared-only">+{shared}</span>'
+        '<span class="cycdiff-panel-only">+{sigma:g}σ<sub>d</sub></span></span></div>'
+    ).format(shared=_escape(end_shared), sigma=panel_sigma, stops=", ".join(_DIVERGING_COLORBAR))
+    noise = vmax / 3.0 if vmax else None
+    note = (
+        "Each panel is the image of cycle N minus the image of an earlier cycle, at the resolution of the "
+        "plain image plots. With the shared colour scale all panels run from −3σ to +3σ, with σ the noise "
+        "of the cycle 000 image: where selfcal converges the differences fade. With the per-panel scale "
+        "each panel runs from −{0:g}σd to +{0:g}σd, with σd the robust rms of that difference, so the "
+        "structure of small differences shows where the calibration or the model still changes. The robust "
+        "rms (1.4826 × median absolute deviation) follows field-wide changes; the rms of all pixels is "
+        "dominated by changes around bright sources."
+    ).format(panel_sigma)
+    return (
+        '<div class="cycdiff" data-cycdiff data-scale="shared">{heading}{controls}{colorbar}'
+        '<p class="section-note">{note}</p>{chart}<div class="cycdiff-grid" data-cycdiff-grid>{tiles}</div></div>'
+    ).format(
+        heading="<h3>{}</h3>".format(_escape(heading)) if heading else "",
+        controls=controls, colorbar=colorbar, note=_escape(note),
+        chart=_cycle_difference_chart(entries, lags, noise), tiles="".join(tiles),
+    )
+
+
+def _format_jy_short(value):
+    """Flux density with three significant digits in Jy, mJy or μJy."""
+    scale, unit = _jy_display_scale([value])
+    return "{:.3g} {}".format(float(value) * scale, unit)
+
+
+def _cycle_differences_content(site_dir, artifacts, stack_groups):
+    blocks = []
+    manifests = artifacts.get("cycle_difference_manifests", [])
+    for path in manifests:
+        match = re.fullmatch(r"differences_stack(\d+)\.json", path.name)
+        heading = _stack_group_label(match.group(1).zfill(2), stack_groups) if match else None
+        blocks.append(_cycle_differences_html(site_dir, path, heading if len(manifests) > 1 or match else None))
+    return "".join(blocks)
+
+
+# WR-NNLS-CLEAN (submods/wrnnls.py): the working directory of the run and why a channel was anchored
+_WRNNLS_DIR = "wrnnls"
+_WRNNLS_ANCHOR_REASONS = (
+    ("low_psf", "little sensitivity on the scale of the region"),
+    ("low_weight", "low weight"),
+    ("spectral", "spectrum off from the neighbouring channels"),
+)
+
+
+def _read_json_file(path):
+    """A JSON file, or None if it is missing or cannot be read."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_wrnnls_report(run_root, run_started_at=None, start_cycle=0):
+    """
+    WR-NNLS-CLEAN information of the run for the report, or None if the run did not use it.
+
+    Returns a dict with ``state`` (wrnnls_state.json: the trigger), ``sources`` (wrnnls_sources.json)
+    and ``cycles``: the entries of wrnnls_cycles.json (one per imaging cycle with WR-NNLS-CLEAN), sorted
+    by cycle. Entries of cycles before WR-NNLS-CLEAN switched on, and entries of cycles at or after
+    the --start of the current run that were written before it started, come from an earlier run in
+    the same directory and are left out.
+    """
+    wdir = run_root / _WRNNLS_DIR
+    state = _read_json_file(wdir / "wrnnls_state.json")
+    summary = _read_json_file(wdir / "wrnnls_cycles.json")
+    state = state if isinstance(state, dict) else None
+    summary = summary if isinstance(summary, dict) else {}
+    if state is None and not summary:
+        return None
+    sources = _read_json_file(wdir / "wrnnls_sources.json")
+    sources = [src for src in sources if isinstance(src, dict)] if isinstance(sources, list) else []
+    on_since = state.get("start_cycle") if state else None
+    by_cycle = {}
+    for tag, entry in summary.items():
+        if not isinstance(entry, dict):
+            continue
+        cycle = entry.get("cycle")
+        if not isinstance(cycle, int):
+            match = re.search(r"(\d+)$", str(tag))
+            if not match:
+                continue
+            cycle = int(match.group(1))
+        if isinstance(on_since, int) and cycle < on_since:
+            continue
+        npz = wdir / "positive_{}.npz".format(tag)
+        if cycle >= start_cycle and run_started_at is not None:
+            if not npz.is_file() or not _artifact_is_current(npz, run_started_at):
+                continue
+        png = run_root / entry["png"] if entry.get("png") else None
+        record = dict(entry, cycle=cycle, tag=str(tag),
+                      png_path=png if png is not None and png.is_file() else None)
+        mtime = npz.stat().st_mtime if npz.is_file() else 0.0
+        if cycle not in by_cycle or mtime >= by_cycle[cycle][0]:
+            by_cycle[cycle] = (mtime, record)
+    cycles = [by_cycle[cycle][1] for cycle in sorted(by_cycle)]
+    return {"state": state, "sources": sources, "cycles": cycles}
+
+
+def _channel_ranges(channels):
+    """Channel numbers as compact ranges: [1, 2, 3, 7] -> '1–3, 7'."""
+    channels = sorted(set(int(c) for c in channels))
+    ranges = []
+    for c in channels:
+        if ranges and c == ranges[-1][1] + 1:
+            ranges[-1][1] = c
+        else:
+            ranges.append([c, c])
+    return ", ".join(str(a) if a == b else "{}–{}".format(a, b) for a, b in ranges)
+
+
+def _wrnnls_cycle_warnings(entry):
+    """Plain-text warnings of one WR-NNLS cycle: anchored channels, fits at the iteration limit, facet crossings."""
+    channels = [c for c in entry.get("channels") or [] if isinstance(c, dict)]
+    warnings = []
+    anchored = defaultdict(list)
+    for index, channel in enumerate(channels):
+        if channel.get("anchored"):
+            anchored[channel["anchored"]].append(index)
+    if anchored:
+        reasons = "; ".join(
+            "{}: {}".format(label, _channel_ranges(anchored[key]))
+            for key, label in _WRNNLS_ANCHOR_REASONS if anchored.get(key))
+        count = sum(len(value) for value in anchored.values())
+        warnings.append(
+            "{} of {} channels fitted as a correction to the model interpolated from the other channels "
+            "({})".format(count, len(channels), reasons))
+    maxiter = [index for index, channel in enumerate(channels) if channel.get("maxiter")]
+    if maxiter:
+        warnings.append(
+            "{} of {} channels stopped at the iteration limit of the fit before reaching its convergence "
+            "tolerance (channels {})".format(len(maxiter), len(channels), _channel_ranges(maxiter)))
+    crossing = [int(k) + 1 for k in entry.get("facet_crossing") or []]
+    if crossing:
+        warnings.append(
+            "region part{} {} cross{} a facet border: the fit uses one PSF per part, while each side of the "
+            "border is imaged with the solutions of its own facet".format(
+                "s" if len(crossing) > 1 else "", ", ".join(str(k) for k in crossing),
+                "" if len(crossing) > 1 else "es"))
+    return warnings
+
+
+def _wrnnls_spectrum_chart(entry):
+    """SVG chart of the positive model flux per output channel of one cycle; anchored channels as open markers."""
+    points = []
+    for index, channel in enumerate(entry.get("channels") or []):
+        if not isinstance(channel, dict) or channel.get("empty"):
+            continue
+        freq, flux = channel.get("freq"), channel.get("flux")
+        if isinstance(freq, (int, float)) and isinstance(flux, (int, float)) and freq > 0:
+            points.append((index, freq / 1e6, flux, channel))
+    if len(points) < 2:
+        return ""
+    width, height = 680, 300
+    left, right, top, bottom = 76, width - 20, 44, height - 44
+    f_lo, f_hi = min(p[1] for p in points), max(p[1] for p in points)
+    pad = 0.03 * (f_hi - f_lo or 1.0)
+    f_lo, f_hi = f_lo - pad, f_hi + pad
+    fluxes = [p[2] for p in points]
+    y_hi = max(fluxes) * 1.08 if max(fluxes) > 0 else 1.0
+    y_lo = min(0.0, min(fluxes))
+    scale, unit = _jy_display_scale([y_hi])
+
+    def px(freq):
+        return left + (freq - f_lo) / (f_hi - f_lo) * (right - left)
+
+    def py(flux):
+        return bottom - (flux - y_lo) / (y_hi - y_lo) * (bottom - top)
+
+    parts = ['<div class="image-metrics-chart wrnnls-chart"><svg xmlns="http://www.w3.org/2000/svg" width="{0}" '
+             'height="{1}" viewBox="0 0 {0} {1}" role="img" aria-label="positive model flux per output channel">'
+             .format(width, height)]
+    step = 10 ** math.floor(math.log10((y_hi - y_lo) / 4.0)) if y_hi > y_lo else 1.0
+    for factor in (1, 2, 5, 10):
+        if (y_hi - y_lo) / (step * factor) <= 6:
+            step *= factor
+            break
+    value = math.ceil(y_lo / step) * step
+    while value <= y_hi:
+        y = py(value)
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="metric-chart-grid"/>'.format(left, y, right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="end" dominant-baseline="middle" class="metric-chart-axis">'
+                     '{}</text>'.format(left - 8, y, _escape("{:.4g}".format(value * scale))))
+        value += step
+    f_step = 10 ** math.floor(math.log10((f_hi - f_lo) / 4.0))
+    for factor in (1, 2, 5, 10):
+        if (f_hi - f_lo) / (f_step * factor) <= 7:
+            f_step *= factor
+            break
+    freq = math.ceil(f_lo / f_step) * f_step
+    while freq <= f_hi:
+        parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">{}</text>'.format(
+            px(freq), bottom + 16, _escape("{:g}".format(round(freq, 6)))))
+        freq += f_step
+    parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">Frequency (MHz)</text>'
+                 .format((left + right) / 2, height - 8))
+    parts.append('<text x="14" y="{0:.1f}" text-anchor="middle" transform="rotate(-90 14 {0:.1f})" '
+                 'class="metric-chart-axis">Positive model flux ({1})</text>'.format((top + bottom) / 2, _escape(unit)))
+    parts.append('<polyline points="{}" class="wrnnls-chart-line"/>'.format(
+        " ".join("{:.1f},{:.1f}".format(px(p[1]), py(p[2])) for p in points)))
+    labels = dict(_WRNNLS_ANCHOR_REASONS)
+    for index, freq, flux, channel in points:
+        tip = "Channel {}: {:.4g} MHz, {}".format(index, freq, _format_jy_value(flux))
+        if channel.get("anchored"):
+            tip += "; anchored ({})".format(labels.get(channel["anchored"], channel["anchored"]))
+        if channel.get("maxiter"):
+            tip += "; stopped at the iteration limit"
+        parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="4" class="{}"><title>{}</title></circle>'.format(
+            px(freq), py(flux), "wrnnls-chart-anchored" if channel.get("anchored") else "wrnnls-chart-point",
+            _escape(tip)))
+    x = left
+    for css, label in (("wrnnls-chart-point", "free fit"),
+                       ("wrnnls-chart-anchored", "anchored to the other channels")):
+        parts.append('<circle cx="{}" cy="20" r="4" class="{}"/>'.format(x + 6, css))
+        parts.append('<text x="{}" y="24" class="niter-chart-legend">{}</text>'.format(x + 16, _escape(label)))
+        x += 40 + 7 * len(label)
+    parts.append("</svg></div>")
+    return "".join(parts)
+
+
+def _wrnnls_content(site_dir, run_root, wr):
+    """Imaging-page section on WR-NNLS-CLEAN (run facts, warnings, region plots, table, spectrum); None without data."""
+    if not wr:
+        return None
+    state = wr.get("state") or {}
+    cycles = wr.get("cycles") or []
+    blocks = []
+
+    facts = []
+    if isinstance(state.get("start_cycle"), int):
+        text = "On since cycle {}".format(state["start_cycle"])
+        if isinstance(state.get("trigger_dr"), (int, float)):
+            text += ": dynamic range {:,.0f} in the image of cycle {}".format(
+                state["trigger_dr"], state["start_cycle"] - 1)
+            if isinstance(state.get("min_dr"), (int, float)):
+                text += " (threshold {:,.0f})".format(state["min_dr"])
+        facts.append(_escape(text))
+    sources = wr.get("sources") or []
+    ds9region = next((src.get("ds9region") for src in sources if src.get("ds9region")), None)
+    if ds9region:
+        path = Path(ds9region)
+        region_text = "Region from the DS9 file {}".format(
+            _link(path, site_dir) if path.is_file() else _escape(path.name))
+        region_text += _escape(", {} separate piece{}, limited each cycle to the emission above 5σ in the previous "
+                               "image".format(len(sources), "" if len(sources) == 1 else "s"))
+    elif sources:
+        region_text = _escape(
+            "Automatic region: the island{} of {} source{} (connected emission above 1% of the peak, plus 2 "
+            "restoring beams, within the clean mask), limited each cycle to the emission above 5σ in the "
+            "previous image".format("s" if len(sources) > 1 else "", len(sources),
+                                    "" if len(sources) == 1 else "s"))
+    else:
+        region_text = ""
+    if region_text:
+        facts.append(region_text)
+    region_fits = run_root / _WRNNLS_DIR / "wrnnls_region.fits"
+    if region_fits.is_file():
+        facts.append("Outer region of the latest cycle: {}".format(_link(region_fits, site_dir)))
+    if facts:
+        blocks.append('<ul class="wrnnls-facts">{}</ul>'.format("".join("<li>{}</li>".format(f) for f in facts)))
+    if sources:
+        rows = "".join(
+            '<tr><td class="numeric">{}</td><td title="{:.6f}">{}</td><td title="{:.6f}">{}</td>'
+            '<td class="numeric">{}</td></tr>'.format(
+                index + 1, src["ra"], _escape(_format_sexagesimal(src["ra"], hours=True)),
+                src["dec"], _escape(_format_sexagesimal(src["dec"])), _escape(_format_jy_value(src.get("peak"))))
+            for index, src in enumerate(sources)
+            if isinstance(src.get("ra"), (int, float)) and isinstance(src.get("dec"), (int, float)))
+        if rows:
+            blocks.append(
+                '<details><summary>{} ({})</summary><div class="table-scroll"><table class="data-table"><thead><tr>'
+                '<th scope="col">Part</th><th scope="col">RA</th><th scope="col">Dec</th>'
+                '<th scope="col">Peak (Jy/beam)</th></tr></thead><tbody>{}</tbody></table></div></details>'.format(
+                    "Pieces of the region" if ds9region else "Sources with their own part of the region",
+                    len(sources), rows))
+
+    if not cycles:
+        blocks.append('<p class="empty">No per-cycle WR-NNLS information was found. It is written by newer '
+                      'facetselfcal versions to wrnnls/wrnnls_cycles.json.</p>')
+        return "".join(blocks)
+
+    warning_items = []
+    for entry in cycles:
+        for text in _wrnnls_cycle_warnings(entry):
+            warning_items.append("<li>Cycle {}: {}</li>".format(entry["cycle"], _escape(text)))
+    if warning_items:
+        blocks.append('<div class="notice" role="note"><strong>WR-NNLS fit warnings</strong>'
+                      '<ul>{}</ul></div>'.format("".join(warning_items)))
+
+    plotted = [entry for entry in cycles if entry.get("png_path") is not None]
+    if plotted:
+        newest = plotted[-1]
+        blocks.append(
+            '<figure class="wrnnls-figure"><a href="{0}" title="Open full-size image"><img src="{0}" alt="{1}" '
+            'loading="lazy" decoding="async"></a><figcaption>Cycle {2}: the image, the positive model and the '
+            'CLEAN of the data minus the positive model ({3}). Solid: region of this cycle; dashed: the outer '
+            'region it was limited from.</figcaption></figure>'.format(
+                _escape(_relative_url(newest["png_path"], site_dir)), _escape(newest["png_path"].stem),
+                newest["cycle"], _escape("{:.0f}″ across".format(newest["crop_arcsec"]))
+                if isinstance(newest.get("crop_arcsec"), (int, float)) else "cropped to the region"))
+        if len(plotted) > 1:
+            blocks.append('<details><summary>All cycles ({})</summary>{}</details>'.format(
+                len(plotted), _blink_controls([entry["png_path"] for entry in plotted], site_dir)))
+
+    rows = []
+    for entry in reversed(cycles):
+        def beams(key):
+            value = entry.get(key)
+            return "{:.0f}".format(value) if isinstance(value, (int, float)) else "-"
+        region = "-"
+        if isinstance(entry.get("region_pixels"), int):
+            region = "{:,} / {:,}".format(entry["region_pixels"], entry.get("outer_pixels") or 0)
+        flux = entry.get("positive_flux")
+        share = "-"
+        if isinstance(flux, (int, float)) and isinstance(entry.get("model_flux"), (int, float)) \
+                and entry["model_flux"] > 0:
+            share = "{:.1f}%".format(100.0 * flux / entry["model_flux"])
+        dr = "-"
+        if isinstance(entry.get("dr_wrnnls"), (int, float)):
+            dr = "{:,.0f}".format(entry["dr_wrnnls"])
+            if isinstance(entry.get("dr_coresub"), (int, float)):
+                dr += " / {:,.0f}".format(entry["dr_coresub"])
+        rows.append(
+            '<tr><td>{}</td><td class="numeric">{}</td><td class="numeric">{} / {}</td><td class="numeric">{}</td>'
+            '<td class="numeric">{}</td><td class="numeric">{}</td><td class="numeric">{}</td></tr>'.format(
+                _escape(str(entry["cycle"]).zfill(3)), _escape(region), beams("region_beams"), beams("outer_beams"),
+                _escape(str(entry.get("nparts", "-"))),
+                _escape(_format_jy_value(flux) if isinstance(flux, (int, float)) else "-"),
+                _escape(share), _escape(dr)))
+    blocks.append(
+        '<div class="table-scroll"><table class="data-table"><thead><tr>'
+        '<th scope="col">Cycle</th><th scope="col">Region pixels (this cycle / outer)</th>'
+        '<th scope="col">Region area in beams (this cycle / outer)</th><th scope="col">Parts</th>'
+        '<th scope="col">Positive model flux (MFS)</th><th scope="col">Share of the model flux</th>'
+        '<th scope="col">Dynamic range (image / CLEAN of data minus positive model)</th>'
+        '</tr></thead><tbody>{}</tbody></table></div>'.format("".join(rows)))
+
+    chart = _wrnnls_spectrum_chart(cycles[-1])
+    if chart:
+        blocks.append('<h3>Positive model spectrum, cycle {}</h3>{}'.format(cycles[-1]["cycle"], chart))
+    note = (
+        "WR-NNLS-CLEAN fits a non-negative model in a region around the brightest emission and CLEANs the data "
+        "minus that model; the model is fitted per output channel. The share of the model flux is the positive "
+        "model divided by the complete MFS model (positive model plus CLEAN components). The dynamic range is "
+        "peak over rms of the final image and of the image of the CLEAN of the data minus the positive model. "
+        "A channel with little sensitivity on the scale of the region, a low weight, or a spectrum that departs "
+        "from the neighbouring channels is fitted as a correction to the model interpolated from the other channels."
+    )
+    return '<p class="section-note">{}</p>{}'.format(_escape(note), "".join(blocks))
 
 
 def _imaging_page(site_dir, run_root, config, artifacts, logs):
@@ -6563,14 +8717,23 @@ def _imaging_page(site_dir, run_root, config, artifacts, logs):
             " Stacked-run previews and image-statistics charts are grouped by "
             "imaging group; comparisons stay within each group."
         )
+    depth_content = _deconvolution_depth_content(run_root, site_dir)
+    wrnnls_content = _wrnnls_content(site_dir, run_root, logs.get("wrnnls"))
+    difference_content = _cycle_differences_content(site_dir, artifacts, stack_groups)
     body = (
         '<p class="page-intro">{}</p>\n'.format(_escape(page_intro))
         + _section("Image Progression & Comparisons", "".join(sections)) + "\n"
+        + (_section("Cycle differences", difference_content, section_id="cycle-differences") + "\n"
+           if difference_content else "")
         + _section(
             "Image Statistics & Trends",
             _image_metrics_content(logs.get("image_metrics", [])),
             "Maximum/minimum image values and RMS noise parsed from selfcal.log.",
         ) + "\n"
+        + (_section("WR-NNLS-CLEAN", wrnnls_content, section_id="wrnnls") + "\n"
+           if wrnnls_content else "")
+        + (_section("Deconvolution depth (niter)", depth_content, section_id="deconvolution-depth") + "\n"
+           if depth_content else "")
         + _section("FITS products", "".join(fit_sections), "{} files found.".format(len(fits_files)))
     )
     _write_page(
@@ -6604,6 +8767,149 @@ def _plot_direction_index(name):
     return int(match.group(1)) if match else None
 
 
+def _solution_series_key(name):
+    """Name of a solution plot without its selfcal cycle: plots with the same key show the same solutions."""
+    return re.sub(r"selfcalcycle\d+", "selfcalcycle*", name, flags=re.IGNORECASE)
+
+
+def _solution_series(entries):
+    """Group ``(path, cycle)`` solution plots that differ only in their selfcal cycle.
+
+    Returns a dict ``key -> [(cycle, path), ...]`` (ordered by cycle) of the series with
+    plots from at least two cycles, ordered by solution type, direction and name.
+    """
+    series = defaultdict(dict)
+    for path, cycle in entries:
+        if cycle == "other":
+            continue
+        series[_solution_series_key(path.name)][cycle] = path
+    result = {}
+    for key in sorted(
+        series,
+        key=lambda k: (
+            k.split("_selfcalcycle", 1)[0].lower(),
+            _plot_direction_index(k) if _plot_direction_index(k) is not None else -1,
+            k.lower(),
+        ),
+    ):
+        if len(series[key]) >= 2:
+            result[key] = sorted(series[key].items(), key=lambda item: _cycle_sort_key(item[0]))
+    return result
+
+
+_SERIES_QUANTITIES = (("poldiff", "phase XX-YY"), ("phase", "phase"), ("amp", "amplitude"))
+
+
+def _series_label(key):
+    """Option label of a solution series: plot quantity, direction, polarisation and plot axis."""
+    rest = re.sub(r"\.png$", "", key.partition("_selfcalcycle*")[2], flags=re.IGNORECASE)
+    if not rest:
+        return Path(key).stem.replace("_selfcalcycle*", "")
+    parts = []
+    for prefix, quantity in _SERIES_QUANTITIES:
+        if rest.lower().startswith(prefix):
+            parts.append(quantity)
+            rest = rest[len(prefix):]
+            break
+    if rest.lower().startswith("fl"):
+        parts.append("after flagging")
+        rest = rest[2:]
+    axis = re.match(r"(freq|time)([0-9.]+)_", rest, re.IGNORECASE)
+    if axis:
+        value = float(axis.group(2))
+        parts.append(
+            "at {:.4g} MHz".format(value / 1e6) if axis.group(1).lower() == "freq" else "at time {:.0f} s".format(value)
+        )
+        rest = rest[axis.end():]
+    direction = _plot_direction_index(rest)
+    if direction is not None:
+        parts.append("Dir{:02d}".format(direction))
+    polarization = re.search(r"_pol([A-Za-z0-9]+)$", rest)
+    if polarization:
+        label = polarization.group(1)
+        parts.append("Stokes I" if label.upper() == "I" else "pol{}".format(label))
+    return " \u00b7 ".join(parts) if parts else rest
+
+
+def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, optional_pages=()):
+    """Write a page to blink each solution plot series over the selfcal cycles; return its path."""
+    calibration_dir = site_dir / "calibration"
+    page_path = calibration_dir / "{}-blink.html".format(dataset_slug)
+    series_frames = {}
+    groups = defaultdict(list)
+    for key, items in series.items():
+        series_frames[key] = [
+            [_series_cycle_label(cycle), _relative_url(path, calibration_dir)] for cycle, path in items
+        ]
+        groups[key.split("_selfcalcycle", 1)[0]].append(key)
+    first_key = next(iter(series))
+    first = series_frames[first_key]
+    options = "".join(
+        '<optgroup label="{}">{}</optgroup>'.format(
+            _escape(soltype),
+            "".join(
+                '<option value="{}"{}>{} ({} cycles)</option>'.format(
+                    _escape(key), " selected" if key == first_key else "",
+                    _escape(_series_label(key)), len(series[key]),
+                )
+                for key in keys
+            ),
+        )
+        for soltype, keys in groups.items()
+    )
+    tool = (
+        '<div class="blink-tool" data-blink-tool data-blink-images="[]" data-blink-series="{series}">'
+        '<div class="blink-controls">'
+        '<label class="blink-series">Solutions<select data-blink-series-select>{options}</select></label>'
+        '<label class="blink-rate">Blink interval'
+        '<span><input type="range" min="100" max="2000" step="100" value="700" '
+        'data-blink-interval aria-label="Blink interval in milliseconds">'
+        '<output data-blink-interval-output>700 ms</output></span></label>'
+        '<button type="button" data-blink-toggle aria-pressed="false">Start blinking</button>'
+        '<div class="blink-frame"><span>Cycle (drag, or use the arrow keys)</span><span>'
+        '<button type="button" class="blink-step" data-blink-step="-1" aria-label="Previous cycle">&lsaquo;</button>'
+        '<input type="range" min="0" max="{nmax}" step="1" value="0" data-blink-frame aria-label="Cycle">'
+        '<button type="button" class="blink-step" data-blink-step="1" aria-label="Next cycle">&rsaquo;</button>'
+        '<output data-blink-frame-output>1 / {n}</output></span></div>'
+        '</div>'
+        '<figure class="blink-preview"><div class="blink-viewport">'
+        '<a href="{src}" title="Open full-size image" data-blink-link><img data-blink-image src="{src}" alt=""></a></div>'
+        '<figcaption><code data-blink-caption></code></figcaption></figure>'
+        '</div>'
+    ).format(
+        series=_escape(json.dumps(series_frames, separators=(",", ":"))),
+        options=options,
+        nmax=len(first) - 1,
+        n=len(first),
+        src=_escape(first[0][1]),
+    )
+    body = (
+        '<p class="page-intro"><a href="../calibration.html">&larr; Back to Calibration solutions</a> / {} / '
+        'Blink over cycles. {} solution plots appear in at least two selfcal cycles with the same solution '
+        'type, plot type and direction; choose one and blink it to see how the solutions change from cycle '
+        'to cycle (the plot axes are set per plot, so check the colour or y scale). A plot can be preselected '
+        'with the &ldquo;blink cycles&rdquo; link under it in the cycle galleries.</p>'.format(
+            _escape(dataset_name), len(series)
+        )
+        + tool
+    )
+    _write_page(
+        page_path,
+        title,
+        "calibration.html",
+        body,
+        nested=True,
+        subtitle="Calibration solutions / {} / Blink over cycles".format(dataset_name),
+        optional_pages=optional_pages,
+    )
+    return page_path
+
+
+def _series_cycle_label(cycle):
+    """Frame label of a cycle in the series blink tool."""
+    return "Cycle {}".format(int(cycle)) if str(cycle).isdigit() else str(cycle)
+
+
 def _plot_page(
     site_dir,
     run_root,
@@ -6614,13 +8920,16 @@ def _plot_page(
     entries,
     optional_pages=(),
     default_sort="soltype",
+    blink_page=None,
+    blink_keys=frozenset(),
 ):
     """Write a page with solution plots that can be filtered and reordered.
 
     ``entries`` is a list of ``(path, cycle)`` pairs. The plots can be ordered
     by self-calibration cycle, by direction (for --DDE solves) or by solution
     type; the order and a filter can be preselected with a URL fragment such as
-    ``#sort=cycle&filter=dir-03``.
+    ``#sort=cycle&filter=dir-03``. Plots in ``blink_keys`` (see _solution_series_key) get a
+    link to the series on the blink page ``blink_page``.
     """
     calibration_dir = site_dir / "calibration"
     page_path = calibration_dir / "{}.html".format(dataset_slug)
@@ -6681,6 +8990,15 @@ def _plot_page(
             extra_search="{} {} {}".format(dataset_name, cycle_title, " ".join(tags)),
             item_class="plot-item",
         )
+        series_key = _solution_series_key(name)
+        if blink_page is not None and series_key in blink_keys:
+            figure = figure.replace(
+                "</figcaption>",
+                '<a class="blink-link" href="{}#series={}">blink cycles</a></figcaption>'.format(
+                    _escape(blink_page), _escape(quote(series_key, safe=""))
+                ),
+                1,
+            )
         figure = figure.replace(
             'data-filter-values="{}"'.format(
                 _escape("{} {} {}".format(dataset_name, cycle_title, " ".join(tags)))
@@ -6736,7 +9054,7 @@ def _plot_page(
     )
 
     body = (
-        '<p class="page-intro"><a href="../calibration.html">&larr; Back to Calibration index</a> / {} / {}. '
+        '<p class="page-intro"><a href="../calibration.html">&larr; Back to Calibration solutions</a> / {} / {}. '
         'This page contains {} plots and loads thumbnails lazily.</p>'.format(
             _escape(dataset_name), _escape(heading), len(entries)
         )
@@ -6863,13 +9181,18 @@ def _calibration_page(site_dir, run_root, config, artifacts):
             directory.name.removeprefix("solution_plots_"), ms_inputs
         )
         cells = []
-        all_entries = []
+        all_entries = [(path, cycle) for cycle in all_cycles for path in cycles.get(cycle, [])]
+        series = _solution_series(all_entries)
+        blink_page = None
+        if series:
+            blink_page = _series_blink_page(
+                site_dir, title, dataset_name, dataset_slug, series, optional_pages=optional_pages
+            ).name
         for cycle in all_cycles:
             paths = cycles.get(cycle, [])
             if not paths:
                 cells.append('<td class="muted">-</td>')
                 continue
-            all_entries.extend((path, cycle) for path in paths)
             cycle_slug = "cycle-{}".format(cycle)
             page_slug = "{}-{}.html".format(dataset_slug, cycle_slug)
             _plot_page(
@@ -6881,6 +9204,8 @@ def _calibration_page(site_dir, run_root, config, artifacts):
                 "Cycle {}".format(cycle) if cycle != "other" else "Other plots",
                 [(path, cycle) for path in paths],
                 optional_pages=optional_pages,
+                blink_page=blink_page,
+                blink_keys=frozenset(series),
             )
             cells.append(
                 '<td><a href="calibration/{}">{} plots</a></td>'.format(
@@ -6898,12 +9223,18 @@ def _calibration_page(site_dir, run_root, config, artifacts):
             all_entries,
             optional_pages=optional_pages,
             default_sort="cycle",
+            blink_page=blink_page,
+            blink_keys=frozenset(series),
+        )
+        blink_cell = (
+            '<td><a href="calibration/{}">{} series</a></td>'.format(_escape(blink_page), len(series))
+            if blink_page else '<td class="muted">-</td>'
         )
         rows.append(
             '<tr class="dataset-row" data-search="{}"><th scope="row"><code>{}</code></th>{}'
-            '<td><a href="calibration/{}.html">{} plots</a></td></tr>'.format(
+            '<td><a href="calibration/{}.html">{} plots</a></td>{}</tr>'.format(
                 _escape(dataset_name), _escape(dataset_name), "".join(cells),
-                _escape(all_slug), len(all_entries),
+                _escape(all_slug), len(all_entries), blink_cell,
             )
         )
         counts = defaultdict(lambda: [0, set()])
@@ -6919,10 +9250,12 @@ def _calibration_page(site_dir, run_root, config, artifacts):
         _section(
             "Solutions by cycle",
             _filter_input(".dataset-row", "Filter measurement sets")
-            + '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Measurement set</th>{}<th scope="col">All cycles</th></tr></thead><tbody>{}</tbody></table></div>'.format(
+            + '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Measurement set</th>{}<th scope="col">All cycles</th><th scope="col">Blink over cycles</th></tr></thead><tbody>{}</tbody></table></div>'.format(
                 cycle_headers, "".join(rows)
             ),
-            "Open a cycle page, or all cycles of a measurement set on one page, to view, filter and reorder the solutions.",
+            "Open a cycle page, or all cycles of a measurement set on one page, to view, filter and reorder the "
+            "solutions. Blink over cycles shows one solution plot (solution type, plot type, direction) from "
+            "cycle to cycle, to see how the solutions change during the self-calibration.",
         )
     ]
     if closure_section:
@@ -6959,7 +9292,7 @@ def _calibration_page(site_dir, run_root, config, artifacts):
         ))
 
     body = (
-        '<p class="page-intro">Calibration plots are split into local pages per measurement set. Plots can be filtered by type or direction and ordered by cycle, direction or solution type.</p>\n'
+        '<p class="page-intro">Calibration plots are split into local pages per measurement set. Plots can be filtered by type or direction and ordered by cycle, direction or solution type, and the same plot can be blinked over the selfcal cycles.</p>\n'
         + "\n".join(sections)
     )
     _write_page(
@@ -9763,7 +12096,7 @@ def _latest_pre_extraction_image(config, artifacts):
         name = path.name.casefold()
         if image_prefix and not name.startswith(image_prefix):
             continue
-        if re.search(r"-\d{4}-image\.fits(?:\.gz)?$", name):
+        if re.search(r"-\d{4}-image\.fits(?:\.gz|\.fz)?$", name):
             continue
         if name.endswith(
             (
@@ -11208,7 +13541,7 @@ def _directions_page(site_dir, run_root, config, artifacts):
     body = (
         '<p class="page-intro">Direction-dependent calibration: the directions solved for, '
         "how they were selected and the facet layout. Solution plots per direction "
-        'are on the <a href="calibration.html">Calibration</a> pages.</p>\n'
+        'are on the <a href="calibration.html">Calibration solutions</a> pages.</p>\n'
         + "\n".join(sections)
     )
     _write_page(
@@ -11227,15 +13560,20 @@ def _run_details_page(site_dir, run_root, config, artifacts, logs, command_recor
     relatives = ["full_config.txt", "logs/selfcal.log", "logs/resource_usage.csv", "logs/resource_phases.csv"]
     if command_record and command_record["source"] == "file":
         relatives.insert(1, "facetselfcal.txt")
+    relatives.append(AUTO_NITER_STATE)
+    log_dir = run_root / AUTO_NITER_LOG_DIR
+    if log_dir.is_dir():  # WSClean output of the selfcal images (submods/auto_niter.py)
+        relatives.extend(str(p.relative_to(run_root)) for p in sorted(log_dir.glob("*.log")))
     for relative in relatives:
         path = run_root / relative
         if path.is_file():
             file_links.append(
                 '<li>{}<span class="file-size">{}</span></li>'.format(
-                    _link(path, site_dir), _escape(_artifact_size(path))
+                    _link(path, site_dir, relative if relative.startswith("misc/") else None),
+                    _escape(_artifact_size(path))
                 )
             )
-    links_html = '<ul class="file-list">{}</ul>'.format("".join(file_links)) if file_links else '<p class="empty">No configuration or log files were found.</p>'
+    links_html = '<ul class="file-list file-list-scroll">{}</ul>'.format("".join(file_links)) if file_links else '<p class="empty">No configuration or log files were found.</p>'
 
     tail_sections = []
     for log in logs["files"]:
@@ -11245,12 +13583,13 @@ def _run_details_page(site_dir, run_root, config, artifacts, logs, command_recor
                 _escape(log["path"].name), min(80, log["lines"]), log["lines"], _escape(tail)
             )
         )
-    log_tails = _log_tail_live_frame(site_dir) or (
+    live_log_frame = _log_tail_live_frame(site_dir)
+    log_tails = live_log_frame or (
         "".join(tail_sections) if tail_sections else '<p class="empty">No logs were found.</p>'
     )
 
     config_filter = _filter_input(".config-row", "Filter configuration options")
-    config_table = _config_table(config, filterable=True)
+    config_table = _config_grid(config, _option_defaults())
     command_section = '<p class="empty">No command line was recorded for this run.</p>'
     source_note = None
     if command_record:
@@ -11278,8 +13617,12 @@ def _run_details_page(site_dir, run_root, config, artifacts, logs, command_recor
         )
     )
     status_text, status_class = _status(status)
-    status_block = '<div class="statusline"><span class="status status-{}">{}</span></div>'.format(
-        status_class, _escape(status_text)
+    status_live = _status_live_frame(site_dir) if status == "running" else ""
+    status_block = '<div class="statusline"><span class="status status-{}">{}{}</span>{}</div>'.format(
+        status_class,
+        '<span class="status-pulse" aria-hidden="true"></span>' if status_live else "",
+        _escape(status_text),
+        status_live,
     )
     if error:
         status_block += _error_notice(status, error)
@@ -11334,6 +13677,7 @@ def _run_details_page(site_dir, run_root, config, artifacts, logs, command_recor
             "Resource Utilization (CPU & RAM)",
             resource_content,
             resource_note,
+            live=bool(live_chart_frame),
         )
 
     body = (
@@ -11347,7 +13691,7 @@ def _run_details_page(site_dir, run_root, config, artifacts, logs, command_recor
         + _section("Artifact inventory", inventory) + "\n"
         + _section("Warning log records", _render_log_events(logs["warnings"], logs["warning_count"])) + "\n"
         + _section("Error log records", _render_log_events(logs["errors"], logs["error_count"], is_error=True)) + "\n"
-        + _section("Recent log excerpts", log_tails, "At most the last 80 lines of each log are included here; while monitoring is active they refresh about every 15 seconds. The full logs are linked above.")
+        + _section("Recent log excerpts", log_tails, "At most the last 80 lines of each log are included here; while monitoring is active they refresh about every 15 seconds. The full logs are linked above.", live=bool(live_log_frame))
     )
     _write_page(
         site_dir / "run-details.html",
@@ -11395,7 +13739,7 @@ def generate_html_overview(run_directory=".", status="unknown", error=None, outp
         atomic_write_text(asset_dir / "report.css", _report_css())
         atomic_write_text(
             asset_dir / "report.js",
-            resource_chart_browser_js() + "\n" + _JS + "\n" + _CHART_OVERLAY_JS,
+            resource_chart_browser_js() + "\n" + _JS + "\n" + _CHART_OVERLAY_JS + "\n" + _LIVE_RUN_JS,
         )
         generation = datetime.now().isoformat()
         for path, content in sorted(
@@ -11443,6 +13787,7 @@ def _build_html_pages(run_root, site_dir, config, status, error):
         stack_groups=stack_groups,
     )
     logs["resources"] = _scan_resource_log(run_root, run_started_at, start_cycle)
+    logs["wrnnls"] = _read_wrnnls_report(run_root, run_started_at, start_cycle)
     command_record = _current_command(logs, run_root)
     logs["command_record"] = command_record
     current_image_names = {path.name.casefold() for path in artifacts["fits_files"]}
@@ -11469,6 +13814,16 @@ def _build_html_pages(run_root, site_dir, config, status, error):
     )
     logs["image_metrics"] = _add_image_dynamic_range(logs["image_metrics"])
 
+    token = _page_run_state.set({"status": status, "started_epoch": logs.get("run_started_epoch")})
+    try:
+        _write_html_pages(site_dir, run_root, config, artifacts, logs, command_record,
+                          run_started_at, status, error)
+    finally:
+        _page_run_state.reset(token)
+
+
+def _write_html_pages(site_dir, run_root, config, artifacts, logs, command_record,
+                      run_started_at, status, error):
     _overview_page(site_dir, run_root, config, artifacts, logs, status, error)
     _imaging_page(site_dir, run_root, config, artifacts, logs)
     if _extraction_enabled(config):
@@ -11504,7 +13859,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--status",
-        choices=("unknown", "completed", "failed", "interrupted", "stopped", "diverged"),
+        choices=("unknown", "completed", "failed", "interrupted", "stopped", "diverged", "stopped_on_request"),
         default="unknown",
         help="optional known status for an existing run",
     )

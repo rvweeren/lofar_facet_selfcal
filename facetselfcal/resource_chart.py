@@ -3,10 +3,12 @@
 import html
 import json
 import math
+import os
 import re
 
 
 RESOURCE_PHASE_STYLES = {
+    "prepare": ("Preparation", "#B45309"),
     "phaseup": ("Phaseup", "#E7B2B2"),
     "average": ("Average", "#DA6AC1"),
     "phaseshift": ("Phaseshift", "#7C3AED"),
@@ -16,6 +18,9 @@ RESOURCE_PHASE_STYLES = {
     "predict": ("Predict", "#A0AEF0"),
     "solve": ("Solve", "#0F766E"),
     "applycal": ("Applycal", "#9DDCCC"),
+    "solutions": ("Solutions", "#65A30D"),
+    "analysis": ("Analysis", "#0891B2"),
+    "report": ("Report", "#94A3B8"),
 }
 
 RESOURCE_RAM_COLOR = RESOURCE_PHASE_STYLES["imaging"][1]
@@ -40,9 +45,25 @@ _DP3_PHASE_BY_TYPE = {
     "aoflagger": "aoflagger",
 }
 # phases set by ResourceMonitor.set_phase: at most one of them is open at a time in a run
-_SEQUENTIAL_PHASES = ("imaging", "predict", "solve", "applycal")
+_SEQUENTIAL_PHASES = (
+    "prepare", "imaging", "predict", "solve", "applycal", "solutions", "analysis", "report",
+)
 _PHASE_ROW_SPACING = 20
 _MIN_PHASE_BAR_WIDTH = 2.0
+# A stretch without resource samples (a stopped run and its restart) longer than both of these
+# is drawn as a break of GAP_WIDTH_PX pixels in the time axis
+GAP_MIN_SECONDS = 600.0
+GAP_MIN_FRACTION = 0.02
+GAP_WIDTH_PX = 24.0
+# the break is drawn in amber, the colour of a stopped run in the report: a hatched band with
+# solid edges, break marks on the time axis and the duration below it
+GAP_STYLE = {
+    "fill": "#fef3c7",
+    "hatch": "#f59e0b",
+    "edge": "#d97706",
+    "text": "#b45309",
+}
+GAP_HATCH_SPACING_PX = 6.0
 # DP3, or the Python treeMF solver that takes DP3's arguments (soltype treemf)
 _DP3_COMMAND = r"^\s*(?:DP3|python\s+\S*DP3_Python_treeMF\.py)(?:\s|$)"
 _WSCLEAN_COMMAND = r"^\s*wsclean(?:\s|$)"
@@ -122,6 +143,64 @@ def wsclean_workflow_step_kind(command):
     return "imaging"
 
 
+_DESCRIBE_MAX_LENGTH = 60
+# distinct sub-steps listed in the hover label of a phase bar
+_MAX_INTERVAL_DETAILS = 4
+
+
+def describe_command(command):
+    """Return a short human-readable label for an external command, for the live step text.
+
+    For example ``DP3 applybeam``, ``DP3 copy column``, ``WSClean predict``,
+    ``LoSoTo losotobeam``, ``TaQL`` or ``python BLsmooth``.
+    """
+    text = str(command).strip()
+    if not text:
+        return ""
+    if re.match(_DP3_COMMAND, text, re.IGNORECASE):
+        steps_match = re.search(r"(?:^|\s)steps=\[([^\]]*)\]", text, re.IGNORECASE)
+        step_types = {
+            name.casefold(): step_type
+            for name, step_type in re.findall(
+                r"(?:^|\s)([A-Za-z0-9_]+)\.type=([^\s]+)", text, re.IGNORECASE
+            )
+        }
+        names = [] if steps_match is None else [
+            name.strip() for name in steps_match.group(1).split(",") if name.strip()
+        ]
+        if steps_match is not None and not names:
+            label = "DP3 copy column"
+        else:
+            kinds = list(dict.fromkeys(
+                step_types.get(name.casefold(), name) for name in names
+            ))
+            label = "DP3 " + " + ".join(kinds) if kinds else "DP3"
+        if text.lower().startswith("python"):
+            label = label.replace("DP3", "treeMF", 1)
+        return label[:_DESCRIBE_MAX_LENGTH]
+    kind = wsclean_workflow_step_kind(text)
+    if kind is not None:
+        return "WSClean " + kind
+    tokens = text.split()
+    program = os.path.basename(tokens[0])
+    if program.lower() == "losoto":
+        parsets = [token for token in tokens[1:] if token.endswith(".parset")]
+        name = os.path.splitext(os.path.basename(parsets[-1]))[0] if parsets else ""
+        return ("LoSoTo " + name).strip()[:_DESCRIBE_MAX_LENGTH]
+    if program.lower() == "taql":
+        return "TaQL"
+    if re.fullmatch(r"python[0-9.]*", program, re.IGNORECASE) and len(tokens) > 1:
+        for index, token in enumerate(tokens[1:], start=1):
+            if token == "-c":
+                return "python (inline code)"
+            if token == "-m" and index + 1 < len(tokens):
+                return ("python -m " + tokens[index + 1])[:_DESCRIBE_MAX_LENGTH]
+            if not token.startswith("-"):
+                return ("python " + os.path.splitext(os.path.basename(token))[0])[:_DESCRIBE_MAX_LENGTH]
+        return "python"
+    return program[:_DESCRIBE_MAX_LENGTH]
+
+
 def phase_intervals_from_events(events, end_epoch=None):
     """Pair phase start/end events into intervals for chart rendering.
 
@@ -138,12 +217,19 @@ def phase_intervals_from_events(events, end_epoch=None):
 
     def close_interval(active_interval, end_epoch_value):
         end_epoch_value = max(active_interval["start_epoch"], end_epoch_value)
-        intervals.append({
+        record = {
             "phase": active_interval["phase"],
             "cycle": active_interval.get("cycle"),
             "start_epoch": active_interval["start_epoch"],
             "end_epoch": end_epoch_value,
-        })
+        }
+        details = active_interval.get("details") or []
+        if details:
+            shown = details[:_MAX_INTERVAL_DETAILS]
+            record["detail"] = ", ".join(shown) + (
+                ", +{} more".format(len(details) - len(shown)) if len(details) > len(shown) else ""
+            )
+        intervals.append(record)
 
     for event in sorted(events, key=lambda item: float(item["epoch"])):
         try:
@@ -161,11 +247,19 @@ def phase_intervals_from_events(events, end_epoch=None):
                     close_interval(active_interval, last_epoch)
         last_epoch = event_epoch
         if event_type == "start":
+            detail = event.get("detail") or ""
             active.setdefault(key, []).append({
                 "phase": phase,
                 "cycle": cycle,
                 "start_epoch": event_epoch,
+                "details": [detail] if detail else [],
             })
+        elif event_type == "step" and active.get(key):
+            # a named sub-step of the open phase (ResourceMonitor.push_step)
+            detail = event.get("detail") or ""
+            details = active[key][-1]["details"]
+            if detail and detail not in details:
+                details.append(detail)
         elif event_type == "end" and active.get(key):
             active_interval = active[key].pop(0)
             close_interval(active_interval, event_epoch)
@@ -223,6 +317,62 @@ def clip_phase_intervals_to_window(phase_intervals, start_epoch, end_epoch):
     return clipped
 
 
+def phase_coverage(samples, phase_intervals, max_gap=120.0, min_stretch=60.0, longest=3):
+    """Share of the sampled run time that has a phase bar, and the longest stretches without one.
+
+    Run time is the time between consecutive resource samples at most ``max_gap`` seconds
+    apart, so the idle time between a stopped run and its restart does not count.
+
+    Returns
+    -------
+    dict or None
+        ``{"run_seconds", "labelled_seconds", "stretches": [(start, end), ...]}`` with the
+        ``longest`` unlabelled stretches of at least ``min_stretch`` seconds, longest first;
+        None without at least two samples.
+    """
+    epochs = sorted(float(sample["epoch"]) for sample in samples or [])
+    if len(epochs) < 2:
+        return None
+    segments = []
+    for start, end in zip(epochs, epochs[1:]):
+        if end - start > max_gap:
+            continue
+        if segments and start <= segments[-1][1]:
+            segments[-1][1] = end
+        else:
+            segments.append([start, end])
+    covered = []
+    for _phase, start, end, _interval in sorted(
+        _normalized_phase_intervals(phase_intervals), key=lambda item: item[1]
+    ):
+        if covered and start <= covered[-1][1]:
+            covered[-1][1] = max(covered[-1][1], end)
+        else:
+            covered.append([start, end])
+    run_seconds = sum(end - start for start, end in segments)
+    gaps = []
+    for seg_start, seg_end in segments:
+        cursor = seg_start
+        for cov_start, cov_end in covered:
+            if cov_end <= cursor or cov_start >= seg_end:
+                continue
+            if cov_start > cursor:
+                gaps.append((cursor, cov_start))
+            cursor = max(cursor, cov_end)
+        if cursor < seg_end:
+            gaps.append((cursor, seg_end))
+    unlabelled = sum(end - start for start, end in gaps)
+    stretches = sorted(
+        (gap for gap in gaps if gap[1] - gap[0] >= min_stretch),
+        key=lambda gap: gap[0] - gap[1],
+    )[:longest]
+    return {
+        "run_seconds": run_seconds,
+        "labelled_seconds": run_seconds - unlabelled,
+        "stretches": stretches,
+    }
+
+
 def phase_names_from_intervals(phase_intervals):
     """Return recognized phases with intervals, in display order."""
     present_phases = {
@@ -231,6 +381,125 @@ def phase_names_from_intervals(phase_intervals):
         _normalized_phase_intervals(phase_intervals)
     }
     return [phase for phase in RESOURCE_PHASE_STYLES if phase in present_phases]
+
+
+def find_resource_gaps(samples, min_seconds=GAP_MIN_SECONDS, min_fraction=GAP_MIN_FRACTION):
+    """Stretches without resource samples (a stopped run and its restart) for a broken time axis.
+
+    A gap is the time between two consecutive samples that are more than ``min_seconds`` and more
+    than ``min_fraction`` of the sampled time span apart. Detect gaps on the samples before
+    downsampling: downsampling leaves larger steps between the samples it keeps.
+
+    Returns
+    -------
+    list of tuple
+        ``(start_epoch, end_epoch)`` of each gap, in time order.
+    """
+    epochs = sorted(float(sample["epoch"]) for sample in samples or [])
+    if len(epochs) < 2:
+        return []
+    threshold = max(float(min_seconds), float(min_fraction) * (epochs[-1] - epochs[0]))
+    return [(start, end) for start, end in zip(epochs, epochs[1:]) if end - start > threshold]
+
+
+def format_gap_duration(seconds):
+    """Short duration label of a time-axis gap: minutes, hours up to two days, then days."""
+    if seconds < 3600:
+        return "{:.0f}m".format(seconds / 60.0)
+    if seconds < 48 * 3600:
+        return "{:.1f}h".format(seconds / 3600.0)
+    return "{:.1f}d".format(seconds / 86400.0)
+
+
+class _BrokenTimeAxis:
+    """Time-to-pixel map of a chart in which each gap takes a fixed width of GAP_WIDTH_PX."""
+
+    def __init__(self, t_min, t_max, gaps, x0, width):
+        self.t_min = t_min
+        self.t_max = t_max
+        self.x0 = x0
+        self.width = width
+        gaps = sorted(
+            (max(t_min, float(start)), min(t_max, float(end))) for start, end in gaps or []
+        )
+        self.gaps = []
+        for start, end in gaps:
+            if end <= start:
+                continue
+            if self.gaps and start <= self.gaps[-1][1]:
+                self.gaps[-1] = (self.gaps[-1][0], max(self.gaps[-1][1], end))
+            else:
+                self.gaps.append((start, end))
+        active = (t_max - t_min) - sum(end - start for start, end in self.gaps)
+        # keep at least half of the width for the data; otherwise draw a continuous axis
+        if not self.gaps or active <= 0 or len(self.gaps) * GAP_WIDTH_PX > 0.5 * width:
+            self.gaps = []
+            active = t_max - t_min
+        self.gap_px = GAP_WIDTH_PX if self.gaps else 0.0
+        self.scale = (width - len(self.gaps) * self.gap_px) / active
+
+    def x(self, epoch):
+        """Pixel position of a time; a time inside a gap is placed linearly across the gap."""
+        epoch = min(self.t_max, max(self.t_min, float(epoch)))
+        x = self.x0
+        previous = self.t_min
+        for start, end in self.gaps:
+            if epoch <= start:
+                break
+            x += (start - previous) * self.scale
+            if epoch < end:
+                return x + (epoch - start) / (end - start) * self.gap_px
+            x += self.gap_px
+            previous = end
+        return x + (epoch - previous) * self.scale
+
+    def epoch(self, x):
+        """Time at a pixel position, or None inside a gap."""
+        position = self.x0
+        previous = self.t_min
+        for start, end in self.gaps:
+            gap_x = position + (start - previous) * self.scale
+            if x <= gap_x:
+                break
+            if x < gap_x + self.gap_px:
+                return None
+            position = gap_x + self.gap_px
+            previous = end
+        return previous + (x - position) / self.scale
+
+    def segments(self):
+        """The time ranges between the gaps."""
+        bounds = [self.t_min] + [edge for gap in self.gaps for edge in gap] + [self.t_max]
+        return list(zip(bounds[0::2], bounds[1::2]))
+
+
+def gap_hatch_segments(x0, y0, x1, y1, spacing=GAP_HATCH_SPACING_PX):
+    """
+    Diagonal hatch lines (x + y = constant) clipped to the rectangle (x0, y0)-(x1, y1), as
+    (xa, ya, xb, yb). Drawn as lines rather than an SVG pattern, which would need a document-wide id.
+    """
+    segments = []
+    c = x0 + y0 + spacing
+    while c < x1 + y1:
+        xa, xb = max(x0, c - y1), min(x1, c - y0)
+        if xb > xa:
+            segments.append((xa, c - xa, xb, c - xb))
+        c += spacing
+    return segments
+
+
+def _split_at_gaps(samples, gaps):
+    """Split time-ordered samples into the runs between gaps."""
+    runs = [[]]
+    gap_index = 0
+    for sample in samples:
+        epoch = float(sample["epoch"])
+        while gap_index < len(gaps) and epoch >= gaps[gap_index][1]:
+            gap_index += 1
+            if runs[-1]:
+                runs.append([])
+        runs[-1].append(sample)
+    return [run for run in runs if run]
 
 
 def downsample_resource_samples(samples, point_limit=300):
@@ -244,16 +513,27 @@ def downsample_resource_samples(samples, point_limit=300):
         for field in ("tree_cpu_pct", "tree_rss_gib"):
             indices.add(min(bucket, key=lambda index: samples[index][field]))
             indices.add(max(bucket, key=lambda index: samples[index][field]))
+    gap_edges = {edge for gap in find_resource_gaps(samples) for edge in gap}
     for index in range(1, len(samples)):
-        if samples[index].get("cycle") != samples[index - 1].get("cycle"):
+        if samples[index].get("cycle") != samples[index - 1].get("cycle") or (
+            float(samples[index]["epoch"]) in gap_edges
+            and float(samples[index - 1]["epoch"]) in gap_edges
+        ):
             indices.update((index - 1, index))
     return [samples[index] for index in sorted(indices)]
 
 
-def generate_resource_svg(samples, phase_intervals=None):
-    """Render an inline SVG graph of process CPU and RAM usage over time."""
+def generate_resource_svg(samples, phase_intervals=None, gaps=None):
+    """Render an inline SVG graph of process CPU and RAM usage over time.
+
+    ``gaps`` are the stretches without samples, drawn as breaks in the time axis (see
+    :func:`find_resource_gaps`); None detects them in ``samples``. Pass the gaps of the full
+    sample list when ``samples`` is downsampled.
+    """
     if not samples:
         return ""
+    if gaps is None:
+        gaps = find_resource_gaps(samples)
     width = 960
     phase_intervals = _normalized_phase_intervals(phase_intervals)
     present_phases = {
@@ -290,8 +570,8 @@ def generate_resource_svg(samples, phase_intervals=None):
     ram_y_max = max(1.0, max_ram * 1.15)
     ram_y_max = math.ceil(ram_y_max * 2.0) / 2.0 if ram_y_max <= 10.0 else math.ceil(ram_y_max / 5.0) * 5.0
 
-    def mx(epoch):
-        return pad_l + ((epoch - t_min) / (t_max - t_min)) * plot_w
+    axis = _BrokenTimeAxis(t_min, t_max, gaps, pad_l, plot_w)
+    mx = axis.x
 
     def my_cpu(val):
         return pad_t + plot_h - (max(0.0, val) / cpu_y_max) * plot_h
@@ -330,11 +610,42 @@ def generate_resource_svg(samples, phase_intervals=None):
         f'<text transform="rotate(90)" x="{pad_t + plot_h / 2:.1f}" y="-{width - 16}" text-anchor="middle" fill="{RESOURCE_RAM_COLOR}" font-weight="600" font-size="11" font-family="system-ui, sans-serif">RAM (GiB)</text>'
     )
 
+    plot_bottom = pad_t + plot_h
+    gap_centres = []
+    for start, end in axis.gaps:
+        gap_x = mx(start)
+        centre = gap_x + axis.gap_px / 2.0
+        gap_centres.append(centre)
+        tooltip = "No resource samples for {} (run stopped)".format(format_gap_duration(end - start))
+        hatch = "".join(
+            f'<line x1="{xa:.1f}" y1="{ya:.1f}" x2="{xb:.1f}" y2="{yb:.1f}" />'
+            for xa, ya, xb, yb in gap_hatch_segments(gap_x, pad_t, gap_x + axis.gap_px, plot_bottom)
+        )
+        svg_parts.append(
+            f'<g><title>{_escape(tooltip)}</title>'
+            f'<rect x="{gap_x:.1f}" y="{pad_t}" width="{axis.gap_px:.1f}" height="{plot_h}" fill="{GAP_STYLE["fill"]}" />'
+            f'<g stroke="{GAP_STYLE["hatch"]}" stroke-opacity="0.55" stroke-width="1">{hatch}</g></g>'
+        )
+        for edge in (gap_x, gap_x + axis.gap_px):
+            svg_parts.append(
+                f'<line x1="{edge:.1f}" y1="{pad_t}" x2="{edge:.1f}" y2="{plot_bottom}" stroke="{GAP_STYLE["edge"]}" stroke-width="1.25" />'
+            )
+            svg_parts.append(
+                f'<line x1="{edge - 4:.1f}" y1="{plot_bottom + 6}" x2="{edge + 4:.1f}" y2="{plot_bottom - 6}" stroke="{GAP_STYLE["text"]}" stroke-width="2.25" stroke-linecap="round" />'
+            )
+        svg_parts.append(
+            f'<text x="{centre:.1f}" y="{plot_bottom + 19}" text-anchor="middle" fill="{GAP_STYLE["text"]}" font-size="11" '
+            f'font-weight="600" font-family="system-ui, sans-serif">{_escape(format_gap_duration(end - start))}</text>'
+        )
+
     num_x_ticks = 5 if (t_max - t_min) >= 10 else 2
     for j in range(num_x_ticks):
         ratio = j / (num_x_ticks - 1)
-        t_val = t_min + ratio * (t_max - t_min)
         x = pad_l + ratio * plot_w
+        t_val = axis.epoch(x)
+        # no tick inside a gap or on its duration label
+        if t_val is None or any(abs(x - centre) < 30 for centre in gap_centres):
+            continue
         dt_sec = t_val - t_min
         if dt_sec < 3600:
             time_lbl = f"+{dt_sec / 60.0:.0f}m"
@@ -364,12 +675,15 @@ def generate_resource_svg(samples, phase_intervals=None):
 
             label, color = RESOURCE_PHASE_STYLES[phase]
             row_y = phase_row_y[phase]
-            bar_x = mx(max(t_min, start_epoch))
-            bar_right = mx(min(t_max, end_epoch))
-            natural_width = bar_right - bar_x
-            if natural_width < _MIN_PHASE_BAR_WIDTH:
+            # the parts of the bar between the gaps of the time axis
+            pieces = []
+            for segment_start, segment_end in axis.segments():
+                bar_x = mx(max(segment_start, start_epoch))
+                bar_right = mx(min(segment_end, end_epoch))
+                if bar_right - bar_x >= _MIN_PHASE_BAR_WIDTH:
+                    pieces.append((bar_x, min(plot_w - (bar_x - pad_l), bar_right - bar_x)))
+            if not pieces:
                 continue
-            bar_width = min(plot_w - (bar_x - pad_l), natural_width)
             duration = max(0.0, end_epoch - start_epoch)
             if duration < 60:
                 duration_label = f"{duration:.0f}s"
@@ -379,10 +693,13 @@ def generate_resource_svg(samples, phase_intervals=None):
                 duration_label = f"{duration / 3600.0:.1f}h"
             cycle = interval.get("cycle")
             cycle_label = f"Cycle {cycle} - " if cycle not in (None, "") else ""
-            tooltip = f"{cycle_label}{label} ({duration_label})"
-            svg_parts.append(
-                f'<rect x="{bar_x:.1f}" y="{row_y}" width="{bar_width:.1f}" height="7" rx="2" fill="{color}"><title>{_escape(tooltip)}</title></rect>'
-            )
+            detail = interval.get("detail")
+            detail_label = f": {detail}" if detail else ""
+            tooltip = f"{cycle_label}{label}{detail_label} ({duration_label})"
+            for bar_x, bar_width in pieces:
+                svg_parts.append(
+                    f'<rect x="{bar_x:.1f}" y="{row_y}" width="{bar_width:.1f}" height="7" rx="2" fill="{color}"><title>{_escape(tooltip)}</title></rect>'
+                )
 
     prev_cycle = None
     for sample in samples:
@@ -398,16 +715,16 @@ def generate_resource_svg(samples, phase_intervals=None):
             )
         prev_cycle = cycle
 
-    cpu_coords = [(mx(s["epoch"]), my_cpu(s["tree_cpu_pct"])) for s in samples]
-    if cpu_coords:
-        area_pts = [f"{cpu_coords[0][0]:.1f},{pad_t + plot_h}"] + [f"{x:.1f},{y:.1f}" for x, y in cpu_coords] + [f"{cpu_coords[-1][0]:.1f},{pad_t + plot_h}"]
+    # the curves stop at each gap of the time axis
+    for run in _split_at_gaps(samples, axis.gaps):
+        cpu_coords = [(mx(s["epoch"]), my_cpu(s["tree_cpu_pct"])) for s in run]
+        area_pts = [f"{cpu_coords[0][0]:.1f},{plot_bottom}"] + [f"{x:.1f},{y:.1f}" for x, y in cpu_coords] + [f"{cpu_coords[-1][0]:.1f},{plot_bottom}"]
         svg_parts.append(f'<polygon points="{" ".join(area_pts)}" fill="#0d9488" fill-opacity="0.12" />')
         line_pts = [f"{x:.1f},{y:.1f}" for x, y in cpu_coords]
         svg_parts.append(f'<polyline points="{" ".join(line_pts)}" fill="none" stroke="#0d9488" stroke-width="2" stroke-linejoin="round" />')
 
-    ram_coords = [(mx(s["epoch"]), my_ram(s["tree_rss_gib"])) for s in samples]
-    if ram_coords:
-        line_pts = [f"{x:.1f},{y:.1f}" for x, y in ram_coords]
+    for run in _split_at_gaps(samples, axis.gaps):
+        line_pts = [f"{mx(s['epoch']):.1f},{my_ram(s['tree_rss_gib']):.1f}" for s in run]
         svg_parts.append(f'<polyline points="{" ".join(line_pts)}" fill="none" stroke="{RESOURCE_RAM_COLOR}" stroke-width="2.5" stroke-linejoin="round" />')
 
     svg_parts.append("</svg>")
@@ -420,9 +737,119 @@ _RESOURCE_CHART_BROWSER_JS = r"""
 
     var SVG_NS = "http://www.w3.org/2000/svg";
     var PHASE_STYLES = __RESOURCE_PHASE_STYLES__;
+    // a live page not rewritten for this long belongs to a run that stopped without cleaning up
+    var LIVE_STALE_SECONDS = 300;
     var RAM_COLOR = PHASE_STYLES.imaging.color;
     var PHASE_ROW_SPACING = 20;
     var MIN_PHASE_BAR_WIDTH = 2;
+    var GAP_MIN_SECONDS = __GAP_MIN_SECONDS__;
+    var GAP_MIN_FRACTION = __GAP_MIN_FRACTION__;
+    var GAP_WIDTH_PX = __GAP_WIDTH_PX__;
+    var GAP_STYLE = __GAP_STYLE__;
+    var GAP_HATCH_SPACING_PX = __GAP_HATCH_SPACING_PX__;
+
+    // stretches without samples (a stopped run and its restart), as in find_resource_gaps
+    function findGaps(samples) {
+        var epochs = samples.map(function (sample) { return Number(sample.epoch); })
+            .filter(Number.isFinite).sort(function (a, b) { return a - b; });
+        if (epochs.length < 2) return [];
+        var threshold = Math.max(GAP_MIN_SECONDS, GAP_MIN_FRACTION * (epochs[epochs.length - 1] - epochs[0]));
+        var gaps = [];
+        for (var index = 1; index < epochs.length; index++) {
+            if (epochs[index] - epochs[index - 1] > threshold) gaps.push([epochs[index - 1], epochs[index]]);
+        }
+        return gaps;
+    }
+
+    function formatGapDuration(seconds) {
+        if (seconds < 3600) return Math.round(seconds / 60) + "m";
+        if (seconds < 48 * 3600) return (seconds / 3600).toFixed(1) + "h";
+        return (seconds / 86400).toFixed(1) + "d";
+    }
+
+    // time-to-pixel map in which each gap takes GAP_WIDTH_PX, as _BrokenTimeAxis
+    function brokenTimeAxis(timeMin, timeMax, inputGaps, x0, width) {
+        var gaps = [];
+        inputGaps.map(function (gap) {
+            return [Math.max(timeMin, Number(gap[0])), Math.min(timeMax, Number(gap[1]))];
+        }).sort(function (a, b) { return a[0] - b[0]; }).forEach(function (gap) {
+            if (!(gap[1] > gap[0])) return;
+            var last = gaps[gaps.length - 1];
+            if (last && gap[0] <= last[1]) last[1] = Math.max(last[1], gap[1]);
+            else gaps.push(gap);
+        });
+        var active = timeMax - timeMin - gaps.reduce(function (sum, gap) { return sum + gap[1] - gap[0]; }, 0);
+        if (!gaps.length || active <= 0 || gaps.length * GAP_WIDTH_PX > 0.5 * width) {
+            gaps = [];
+            active = timeMax - timeMin;
+        }
+        var gapPx = gaps.length ? GAP_WIDTH_PX : 0;
+        var scale = (width - gaps.length * gapPx) / active;
+        return {
+            gaps: gaps,
+            gapPx: gapPx,
+            x: function (epoch) {
+                epoch = Math.min(timeMax, Math.max(timeMin, epoch));
+                var x = x0;
+                var previous = timeMin;
+                for (var index = 0; index < gaps.length; index++) {
+                    if (epoch <= gaps[index][0]) break;
+                    x += (gaps[index][0] - previous) * scale;
+                    if (epoch < gaps[index][1]) {
+                        return x + (epoch - gaps[index][0]) / (gaps[index][1] - gaps[index][0]) * gapPx;
+                    }
+                    x += gapPx;
+                    previous = gaps[index][1];
+                }
+                return x + (epoch - previous) * scale;
+            },
+            epoch: function (x) {
+                var position = x0;
+                var previous = timeMin;
+                for (var index = 0; index < gaps.length; index++) {
+                    var gapX = position + (gaps[index][0] - previous) * scale;
+                    if (x <= gapX) break;
+                    if (x < gapX + gapPx) return null;
+                    position = gapX + gapPx;
+                    previous = gaps[index][1];
+                }
+                return previous + (x - position) / scale;
+            },
+            segments: function () {
+                var bounds = [timeMin];
+                gaps.forEach(function (gap) { bounds.push(gap[0], gap[1]); });
+                bounds.push(timeMax);
+                var segments = [];
+                for (var index = 0; index < bounds.length; index += 2) segments.push([bounds[index], bounds[index + 1]]);
+                return segments;
+            }
+        };
+    }
+
+    // diagonal hatch lines clipped to a rectangle, as gap_hatch_segments
+    function gapHatchSegments(x0, y0, x1, y1) {
+        var segments = [];
+        for (var c = x0 + y0 + GAP_HATCH_SPACING_PX; c < x1 + y1; c += GAP_HATCH_SPACING_PX) {
+            var xa = Math.max(x0, c - y1);
+            var xb = Math.min(x1, c - y0);
+            if (xb > xa) segments.push([xa, c - xa, xb, c - xb]);
+        }
+        return segments;
+    }
+
+    function splitAtGaps(samples, gaps) {
+        var runs = [[]];
+        var gapIndex = 0;
+        samples.forEach(function (sample) {
+            var epoch = Number(sample.epoch);
+            while (gapIndex < gaps.length && epoch >= gaps[gapIndex][1]) {
+                gapIndex += 1;
+                if (runs[runs.length - 1].length) runs.push([]);
+            }
+            runs[runs.length - 1].push(sample);
+        });
+        return runs.filter(function (run) { return run.length; });
+    }
 
     function addElement(parent, name, attributes, text) {
         var element = document.createElementNS(SVG_NS, name);
@@ -454,6 +881,7 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                 normalized.push({
                     phase: phase,
                     cycle: interval.cycle,
+                    detail: interval.detail ? String(interval.detail) : "",
                     start_epoch: start,
                     end_epoch: end
                 });
@@ -463,7 +891,7 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         );
     }
 
-    function renderSvg(target, inputSamples, inputIntervals) {
+    function renderSvg(target, inputSamples, inputIntervals, inputGaps) {
         var samples = (Array.isArray(inputSamples) ? inputSamples : []).filter(
             function (sample) {
                 return (
@@ -529,9 +957,10 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         ramMax = ramMax <= 10
             ? Math.ceil(ramMax * 2) / 2
             : Math.ceil(ramMax / 5) * 5;
-        var mapX = function (epoch) {
-            return padLeft + ((epoch - timeMin) / (timeMax - timeMin)) * plotWidth;
-        };
+        var axis = brokenTimeAxis(
+            timeMin, timeMax, Array.isArray(inputGaps) ? inputGaps : findGaps(samples), padLeft, plotWidth
+        );
+        var mapX = axis.x;
         var mapCpuY = function (value) {
             return padTop + plotHeight - (Math.max(0, value) / cpuMax) * plotHeight;
         };
@@ -624,10 +1053,55 @@ _RESOURCE_CHART_BROWSER_JS = r"""
             "RAM (GiB)"
         );
 
+        var plotBottom = padTop + plotHeight;
+        var gapCentres = [];
+        axis.gaps.forEach(function (gap) {
+            var gapX = mapX(gap[0]);
+            var centre = gapX + axis.gapPx / 2;
+            gapCentres.push(centre);
+            var band = addElement(svg, "g", {});
+            addElement(band, "title", {},
+                "No resource samples for " + formatGapDuration(gap[1] - gap[0]) + " (run stopped)");
+            addElement(band, "rect", {
+                x: gapX.toFixed(1), y: padTop, width: axis.gapPx.toFixed(1), height: plotHeight,
+                fill: GAP_STYLE.fill
+            });
+            var hatch = addElement(band, "g", {
+                stroke: GAP_STYLE.hatch, "stroke-opacity": 0.55, "stroke-width": 1
+            });
+            gapHatchSegments(gapX, padTop, gapX + axis.gapPx, plotBottom).forEach(function (segment) {
+                addElement(hatch, "line", {
+                    x1: segment[0].toFixed(1), y1: segment[1].toFixed(1),
+                    x2: segment[2].toFixed(1), y2: segment[3].toFixed(1)
+                });
+            });
+            [gapX, gapX + axis.gapPx].forEach(function (edge) {
+                addElement(svg, "line", {
+                    x1: edge.toFixed(1), y1: padTop, x2: edge.toFixed(1), y2: plotBottom,
+                    stroke: GAP_STYLE.edge, "stroke-width": 1.25
+                });
+                addElement(svg, "line", {
+                    x1: (edge - 4).toFixed(1), y1: plotBottom + 6, x2: (edge + 4).toFixed(1), y2: plotBottom - 6,
+                    stroke: GAP_STYLE.text, "stroke-width": 2.25, "stroke-linecap": "round"
+                });
+            });
+            addElement(svg, "text", {
+                x: centre.toFixed(1), y: plotBottom + 19, "text-anchor": "middle", fill: GAP_STYLE.text,
+                "font-size": 11, "font-weight": 600, "font-family": "system-ui, sans-serif"
+            }, formatGapDuration(gap[1] - gap[0]));
+        });
+
         var tickCount = timeMax - timeMin >= 10 ? 5 : 2;
         for (var tick = 0; tick < tickCount; tick += 1) {
             var tickRatio = tick / (tickCount - 1);
-            var tickEpoch = timeMin + tickRatio * (timeMax - timeMin);
+            var tickX = padLeft + tickRatio * plotWidth;
+            var tickEpoch = axis.epoch(tickX);
+            // no tick inside a gap or on its duration label
+            if (tickEpoch === null || gapCentres.some(function (centre) {
+                return Math.abs(tickX - centre) < 30;
+            })) {
+                continue;
+            }
             var deltaSeconds = tickEpoch - timeMin;
             var timeLabel = deltaSeconds < 3600
                 ? "+" + Math.round(deltaSeconds / 60) + "m"
@@ -636,7 +1110,7 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                 svg,
                 "text",
                 {
-                    x: (padLeft + tickRatio * plotWidth).toFixed(1),
+                    x: tickX.toFixed(1),
                     y: padTop + plotHeight + 18,
                     "text-anchor": "middle",
                     fill: "var(--muted)",
@@ -676,14 +1150,16 @@ _RESOURCE_CHART_BROWSER_JS = r"""
             ) {
                 return;
             }
-            var barX = mapX(Math.max(timeMin, interval.start_epoch));
-            var barRight = mapX(Math.min(timeMax, interval.end_epoch));
-            var naturalWidth = barRight - barX;
-            if (naturalWidth < MIN_PHASE_BAR_WIDTH) return;
-            var barWidth = Math.min(
-                plotWidth - (barX - padLeft),
-                naturalWidth
-            );
+            // the parts of the bar between the gaps of the time axis
+            var pieces = [];
+            axis.segments().forEach(function (segment) {
+                var barX = mapX(Math.max(segment[0], interval.start_epoch));
+                var barRight = mapX(Math.min(segment[1], interval.end_epoch));
+                if (barRight - barX >= MIN_PHASE_BAR_WIDTH) {
+                    pieces.push([barX, Math.min(plotWidth - (barX - padLeft), barRight - barX)]);
+                }
+            });
+            if (!pieces.length) return;
             var duration = Math.max(0, interval.end_epoch - interval.start_epoch);
             var durationLabel = duration < 60
                 ? duration.toFixed(0) + "s"
@@ -696,28 +1172,27 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                 interval.cycle === ""
                     ? ""
                     : "Cycle " + interval.cycle + " - ";
-            var bar = addElement(
-                svg,
-                "rect",
-                {
-                    x: barX.toFixed(1),
-                    y: phaseRowY[interval.phase],
-                    width: barWidth.toFixed(1),
-                    height: 7,
-                    rx: 2,
-                    fill: PHASE_STYLES[interval.phase].color
-                }
-            );
-            addElement(
-                bar,
-                "title",
-                {},
-                cycleLabel +
-                    PHASE_STYLES[interval.phase].label +
-                    " (" +
-                    durationLabel +
-                    ")"
-            );
+            var tooltip = cycleLabel +
+                PHASE_STYLES[interval.phase].label +
+                (interval.detail ? ": " + interval.detail : "") +
+                " (" +
+                durationLabel +
+                ")";
+            pieces.forEach(function (piece) {
+                var bar = addElement(
+                    svg,
+                    "rect",
+                    {
+                        x: piece[0].toFixed(1),
+                        y: phaseRowY[interval.phase],
+                        width: piece[1].toFixed(1),
+                        height: 7,
+                        rx: 2,
+                        fill: PHASE_STYLES[interval.phase].color
+                    }
+                );
+                addElement(bar, "title", {}, tooltip);
+            });
         });
 
         var hasPreviousCycle = false;
@@ -756,49 +1231,76 @@ _RESOURCE_CHART_BROWSER_JS = r"""
             hasPreviousCycle = true;
         });
 
-        var cpuCoordinates = samples.map(function (sample) {
-            return [
-                mapX(Number(sample.epoch)),
-                mapCpuY(Number(sample.tree_cpu_pct))
-            ];
+        // the curves stop at each gap of the time axis
+        var runs = splitAtGaps(samples, axis.gaps);
+        var lastCpu;
+        runs.forEach(function (run) {
+            var cpuCoordinates = run.map(function (sample) {
+                return [
+                    mapX(Number(sample.epoch)),
+                    mapCpuY(Number(sample.tree_cpu_pct))
+                ];
+            });
+            var firstCpu = cpuCoordinates[0];
+            lastCpu = cpuCoordinates[cpuCoordinates.length - 1];
+            var areaPoints = [
+                firstCpu[0].toFixed(1) + "," + plotBottom
+            ].concat(
+                cpuCoordinates.map(function (point) {
+                    return point[0].toFixed(1) + "," + point[1].toFixed(1);
+                }),
+                [lastCpu[0].toFixed(1) + "," + plotBottom]
+            );
+            addElement(svg, "polygon", {
+                points: areaPoints.join(" "),
+                fill: "#0d9488",
+                "fill-opacity": 0.12
+            });
+            addElement(svg, "polyline", {
+                points: cpuCoordinates.map(function (point) {
+                    return point[0].toFixed(1) + "," + point[1].toFixed(1);
+                }).join(" "),
+                fill: "none",
+                stroke: "#0d9488",
+                "stroke-width": 2,
+                "stroke-linejoin": "round"
+            });
         });
-        var firstCpu = cpuCoordinates[0];
-        var lastCpu = cpuCoordinates[cpuCoordinates.length - 1];
-        var areaPoints = [
-            firstCpu[0].toFixed(1) + "," + (padTop + plotHeight)
-        ].concat(
-            cpuCoordinates.map(function (point) {
-                return point[0].toFixed(1) + "," + point[1].toFixed(1);
-            }),
-            [lastCpu[0].toFixed(1) + "," + (padTop + plotHeight)]
-        );
-        addElement(svg, "polygon", {
-            points: areaPoints.join(" "),
-            fill: "#0d9488",
-            "fill-opacity": 0.12
+        runs.forEach(function (run) {
+            addElement(svg, "polyline", {
+                points: run.map(function (sample) {
+                    return (
+                        mapX(Number(sample.epoch)).toFixed(1) +
+                        "," +
+                        mapRamY(Number(sample.tree_rss_gib)).toFixed(1)
+                    );
+                }).join(" "),
+                fill: "none",
+                stroke: RAM_COLOR,
+                "stroke-width": 2.5,
+                "stroke-linejoin": "round"
+            });
         });
-        addElement(svg, "polyline", {
-            points: cpuCoordinates.map(function (point) {
-                return point[0].toFixed(1) + "," + point[1].toFixed(1);
-            }).join(" "),
-            fill: "none",
-            stroke: "#0d9488",
-            "stroke-width": 2,
-            "stroke-linejoin": "round"
-        });
-        addElement(svg, "polyline", {
-            points: samples.map(function (sample) {
-                return (
-                    mapX(Number(sample.epoch)).toFixed(1) +
-                    "," +
-                    mapRamY(Number(sample.tree_rss_gib)).toFixed(1)
-                );
-            }).join(" "),
-            fill: "none",
-            stroke: RAM_COLOR,
-            "stroke-width": 2.5,
-            "stroke-linejoin": "round"
-        });
+        // live chart of a running facetselfcal: pulsing markers at the latest values
+        var liveContainer = target.closest ? target.closest("[data-live-updated]") : null;
+        var liveUpdated = liveContainer ? Number(liveContainer.getAttribute("data-live-updated")) : NaN;
+        if (Number.isFinite(liveUpdated) && Date.now() / 1000 - liveUpdated < LIVE_STALE_SECONDS) {
+            var lastSample = samples[samples.length - 1];
+            [
+                [lastCpu[0], lastCpu[1], "#0d9488"],
+                [mapX(Number(lastSample.epoch)), mapRamY(Number(lastSample.tree_rss_gib)), RAM_COLOR]
+            ].forEach(function (point) {
+                addElement(svg, "circle", {
+                    "class": "live-now-halo",
+                    cx: point[0].toFixed(1), cy: point[1].toFixed(1), r: 6,
+                    fill: point[2], "fill-opacity": 0.35
+                });
+                addElement(svg, "circle", {
+                    cx: point[0].toFixed(1), cy: point[1].toFixed(1), r: 3.5,
+                    fill: point[2], stroke: "#fff", "stroke-width": 1.5
+                });
+            });
+        }
         target.appendChild(svg);
     }
 
@@ -851,8 +1353,12 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                 indices.add(maximum);
             });
         }
+        var gapEdges = new Set();
+        findGaps(samples).forEach(function (gap) { gapEdges.add(gap[0]); gapEdges.add(gap[1]); });
         for (var index = 1; index < samples.length; index++) {
-            if (samples[index].cycle !== samples[index - 1].cycle) {
+            if (samples[index].cycle !== samples[index - 1].cycle || (
+                gapEdges.has(Number(samples[index].epoch)) && gapEdges.has(Number(samples[index - 1].epoch))
+            )) {
                 indices.add(index - 1);
                 indices.add(index);
             }
@@ -885,11 +1391,13 @@ _RESOURCE_CHART_BROWSER_JS = r"""
             return {
                 phase: interval.phase,
                 cycle: interval.cycle,
+                detail: interval.detail,
                 start_epoch: Math.max(firstEpoch, interval.start_epoch),
                 end_epoch: Math.min(lastEpoch, interval.end_epoch)
             };
         });
-        renderSvg(target, downsample(recentSamples), recentIntervals);
+        // gaps from the samples before downsampling, which leaves larger steps between samples
+        renderSvg(target, downsample(recentSamples), recentIntervals, findGaps(recentSamples));
         return effectiveCount;
     }
 
@@ -975,7 +1483,14 @@ def resource_chart_browser_js():
         "__RESOURCE_PHASE_STYLES__",
         json.dumps(phase_styles, separators=(",", ":")),
     )
-    return browser_js.replace(
-        "__DEFAULT_RESOURCE_SAMPLE_COUNT__",
-        str(DEFAULT_RESOURCE_SAMPLE_COUNT),
-    )
+    replacements = {
+        "__DEFAULT_RESOURCE_SAMPLE_COUNT__": str(DEFAULT_RESOURCE_SAMPLE_COUNT),
+        "__GAP_MIN_SECONDS__": repr(float(GAP_MIN_SECONDS)),
+        "__GAP_MIN_FRACTION__": repr(float(GAP_MIN_FRACTION)),
+        "__GAP_WIDTH_PX__": repr(float(GAP_WIDTH_PX)),
+        "__GAP_STYLE__": json.dumps(GAP_STYLE, separators=(",", ":")),
+        "__GAP_HATCH_SPACING_PX__": repr(float(GAP_HATCH_SPACING_PX)),
+    }
+    for placeholder, value in replacements.items():
+        browser_js = browser_js.replace(placeholder, value)
+    return browser_js

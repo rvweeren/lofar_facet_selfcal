@@ -4,6 +4,7 @@ import ast
 import glob
 import os
 import pickle
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -563,8 +564,18 @@ def add_bright_source_to_catalog(catalogfile, fluxcatalogfile, freq):
     Notes
     -----
     - The function reads both catalogs and checks for the presence of very bright sources in the flux catalog.
-    - All sources found that meet this criterion are added to the input catalog.
+    - All sources found that meet this criterion are added to the input catalog, with AFLUX/TFLUX set
+      to their image peak/total flux so that the later sorting and flux filtering rank them correctly.
+    - Bright sources sitting on top of diffuse emission can be missed by the error map (the open map
+      stays positive there), so this guarantees they become directions.
+    - If `catalogfile` does not exist (no artefact sources found), it is created from the bright
+      sources alone.
     - The updated catalog is written back to the original file, overwriting it.
+
+    Returns
+    -------
+    int
+        Number of bright sources added.
     """
     # determine threshold based on frequency
     if freq > 1e9:
@@ -585,16 +596,24 @@ def add_bright_source_to_catalog(catalogfile, fluxcatalogfile, freq):
     catalog_flux = catalog_flux[idx]
     hdu_list_flux.close()
 
-    # open catalog to which we will add sources
-    hdu_list = fits.open(catalogfile)
-    catalog = Table(hdu_list[1].data)
-    hdu_list.close()
-    new_catalog = catalog.copy()
-    for fluxsource_id, fluxsource in enumerate(catalog_flux):
-        if fluxsource['Peak_flux'] > threshold:
-            terminal_print('Adding bright source with ID', fluxsource['Source_id'], 'to error catalog, Peak_flux:', fluxsource['Peak_flux'])
-            new_catalog.add_row(fluxsource)
-    return
+    bright = catalog_flux[catalog_flux['Peak_flux'] > threshold]
+    terminal_print('Bright source threshold', threshold, 'Jy/beam:', len(bright), 'source(s) above it')
+    if len(bright) == 0:
+        return 0
+    bright['AFLUX'] = bright['Peak_flux']
+    bright['TFLUX'] = bright['Total_flux']
+    for fluxsource in bright:
+        terminal_print('Adding bright source with ID', fluxsource['Source_id'], 'to error catalog, Peak_flux:', fluxsource['Peak_flux'])
+
+    # open catalog to which we will add sources (or start a new one from the bright sources)
+    if os.path.isfile(catalogfile):
+        with fits.open(catalogfile) as hdu_list:
+            catalog = Table(hdu_list[1].data)
+        new_catalog = vstack([catalog, bright[catalog.colnames]])
+    else:
+        new_catalog = bright
+    new_catalog.write(catalogfile, format='fits', overwrite=True)
+    return len(bright)
 
 
 def add_source_to_catalog(catalogfile, fluxcatalogfile, distance=20.):
@@ -823,6 +842,50 @@ def split_facetdirections(facetregionfile):
     return
 
 
+# direction products a run writes (facet_regions/, directions/, plots/direction_cutouts/); a run
+# with --start=0 removes those of an earlier run in the same directory first
+_DIRECTION_PRODUCT_PATTERNS = {
+    'facet_regions': re.compile(r'^(facetdirections\.p|facets\.reg|facets_\d{3}\.reg|directions_\d{3}\.reg|'
+                                r'facet_centers\.reg|facet\d+\.reg)$'),
+    'directions': re.compile(r'^directions_\d{3}\.txt$'),
+}
+_DIRECTION_CUTOUT_DIR = os.path.join('plots', 'direction_cutouts')
+
+
+def remove_previous_run_directions(keep=()):
+    """
+    Remove the direction products of an earlier run in this directory (for a run with --start=0).
+
+    Otherwise the first cycle can use them before this run makes its own: the direction cutouts
+    of the first image read facet_regions/facetdirections.p, which (with automatic directions) is
+    only written after that image. Only the files facetselfcal writes are removed: the direction
+    pickle, the facet and direction region files, directions/directions_NNN.txt and
+    plots/direction_cutouts/. Files given as input (keep) are never removed.
+
+    Parameters
+    ----------
+    keep : iterable of str
+        Paths that must not be removed (user input such as --facetdirections).
+    """
+    keep = {os.path.realpath(k) for k in keep if isinstance(k, str) and k}
+    removed = 0
+    for directory, pattern in _DIRECTION_PRODUCT_PATTERNS.items():
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if pattern.match(name) and os.path.isfile(path) and os.path.realpath(path) not in keep:
+                Path(path).unlink(missing_ok=True)
+                removed += 1
+    if os.path.isdir(_DIRECTION_CUTOUT_DIR) and not any(
+            os.path.realpath(k).startswith(os.path.realpath(_DIRECTION_CUTOUT_DIR) + os.sep) for k in keep):
+        shutil.rmtree(_DIRECTION_CUTOUT_DIR, ignore_errors=True)
+        removed += 1
+    if removed:
+        terminal_print('--start=0: removed the direction products of an earlier run (facet_regions/, '
+                       'directions/, plots/direction_cutouts/)')
+
+
 def create_facet_directions(imagename, selfcalcycle, targetFlux=1.0, ms=None, imsize=None,
                             pixelscale=None, numClusters=0, weightBySize=False,
                             facetdirections=None, imsizemargin=100, restart=False,
@@ -1044,6 +1107,71 @@ def write_ds9_regions(ra_array, dec_array, filename="directions.reg", radius=120
             f.write(f"circle({ra},{dec},{radius:.3f}\") # color={color} text={{Dir{i:02d}}}\n")
 
 
+def _read_facetdirections_table(facetdirections):
+    """Read a facet directions file into an astropy table.
+
+    The first line is the commented header; other full-line comments and
+    inline comments are removed before parsing.
+    """
+    clean_lines = []
+    with open(facetdirections, 'r') as f:
+        for i, line in enumerate(f):
+            stripped = line.strip()
+            if i == 0:
+                # Always keep the first line (commented header)
+                clean_lines.append(stripped)
+                continue
+            if stripped.startswith('#'):
+                continue  # skip other full-line comments
+            if '#' in stripped:
+                stripped = stripped.split('#')[0].strip()  # remove inline comments
+            if stripped:
+                clean_lines.append(stripped)
+    return ascii.read('\n'.join(clean_lines), format='commented_header', comment="\\s*#")
+
+
+def write_cycle_directions(facetdirections, selfcalcycle):
+    """
+    Record the directions used in a cycle from a user-supplied directions file.
+
+    Writes directions/directions_NNN.txt (in the format of ``write_facet_directions``)
+    and facet_regions/directions_NNN.reg with the directions of ``facetdirections``
+    whose ``start`` is at most ``selfcalcycle``, named Dir00, Dir01, ... in solve order.
+    Automatic direction finding writes these files itself; this keeps the same
+    per-cycle record when the directions come from --facetdirections, also if that
+    file is edited between restarts.
+
+    Parameters
+    ----------
+    facetdirections : str or list of str
+        Directions file (or one per MS; the first is used, the positions are shared).
+    selfcalcycle : int
+        Self-calibration cycle number.
+    """
+    if isinstance(facetdirections, (list, tuple)):
+        facetdirections = facetdirections[0] if facetdirections else None
+    if not isinstance(facetdirections, str) or not os.path.isfile(facetdirections):
+        return
+    data = _read_facetdirections_table(facetdirections)
+    columns = ['RA', 'DEC'] + [name for name in ('start', 'solints', 'smoothness', 'soltypelist_includedir')
+                               if name in data.colnames]
+    start = np.array(data['start']) if 'start' in data.colnames else np.zeros(len(data))
+    selected = np.where(start <= selfcalcycle)[0]
+    cycle = str(selfcalcycle).zfill(3)
+    outfile = 'directions/directions_' + cycle + '.txt'
+    if os.path.realpath(outfile) == os.path.realpath(facetdirections):
+        return  # never overwrite the input (e.g. a restart from directions/directions_NNN.txt)
+    os.makedirs('directions', exist_ok=True)
+    with open(outfile, 'w') as f:
+        f.write('#' + ' '.join(columns) + '\n')
+        for dir_id, row_id in enumerate(selected):
+            values = [str(data[name][row_id]).replace(' ', '') for name in columns]
+            f.write(' '.join(values) + ' # direction Dir' + str(dir_id).zfill(2) + '\n')
+    os.makedirs('facet_regions', exist_ok=True)
+    write_ds9_regions(np.array(data['RA'])[selected], np.array(data['DEC'])[selected],
+                      filename='facet_regions/directions_' + cycle + '.reg')
+
+
 def parse_facetdirections(facetdirections, selfcalcycle, writeregioncircles=True, return_only_selfcalcycle_sel=False,
                           args=None):
     """
@@ -1095,26 +1223,7 @@ def parse_facetdirections(facetdirections, selfcalcycle, writeregioncircles=True
     - Coordinates are converted from degrees to radians in the output array.
     """
 
-    # Preprocess the file to strip inline comments
-    clean_lines = []
-    with open(facetdirections, 'r') as f:
-        for i, line in enumerate(f):
-            stripped = line.strip()
-            if i == 0:
-                # Always keep the first line (commented header)
-                clean_lines.append(stripped)
-                continue
-            if stripped.startswith('#'):
-                continue  # skip other full-line comments
-            if '#' in stripped:
-                stripped = stripped.split('#')[0].strip()  # remove inline comments
-            if stripped:
-                clean_lines.append(stripped)
-
-    # Read the cleaned data using astropy
-    cleaned_data = '\n'.join(clean_lines)
-    
-    data = ascii.read(cleaned_data, format='commented_header', comment="\\s*#")
+    data = _read_facetdirections_table(facetdirections)
     ra, dec = data['RA'], data['DEC']
 
 

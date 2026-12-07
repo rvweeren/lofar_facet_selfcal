@@ -75,6 +75,91 @@ jobs:
           flocs.sif \
           python /repo/facetselfcal.py --help
 
+      - name: Test HTML report viewer
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_report_server.py
+
+      - name: Test HTML report mirror
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_report_mirror.py
+
+      - name: Test column removal without leftover data manager files
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_table_columns.py
+
+      - name: Test selfcal cycle difference images
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_cycle_differences.py
+
+      - name: Test WR-NNLS summary, region plot and report section
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_wrnnls_report.py
+
+      - name: Test WR-NNLS fit operators, stopping rule and restore
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_wrnnls_fit.py
+
+      - name: Test WR-NNLS model subtraction over several Measurement Sets
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_wrnnls_driver.py
+
+      - name: Test stop requests and restart values
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_run_control.py
+
+      - name: Test resource-monitor phases and step labels
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_resource_phases.py
+
+      - name: Test WSClean log parser and niter check
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_auto_niter.py
+
+      - name: Test WSClean -in-memory decision
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_wsclean_memory.py
+
+      - name: Test choice of WSClean or manual primary beam correction
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_everybeam_telescopes.py
+
+      - name: Test treeMF with several directions
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_directions.py
+
+      - name: Test treeMF polalign fit
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_polalign.py
+
+      - name: Test treeMF joint TEC and Faraday rotation fit
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_fr.py
+
+      - name: Test treeMF phase-difference weights (pdiffamp snr)
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_pdiff_snr.py
+
+      - name: Test merging of rotationmeasure solutions and full-Jones facet solutions
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_h5_merger_rotation.py
+
       - name: Run --help on h5_merger
         run: |
           singularity exec --bind "$(pwd)":/repo flocs.sif \
@@ -89,6 +174,11 @@ jobs:
         run: |
           singularity exec --bind "$(pwd)":/repo flocs.sif \
           python /repo/submods/dysco_ms.py --help
+
+      - name: Run --help on fits_compression
+        run: |
+          singularity exec --bind "$(pwd)":/repo flocs.sif \
+          python /repo/submods/fits_compression.py --help
 
       - name: Test h5_merger merges and their output
         run: |

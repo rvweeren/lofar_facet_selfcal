@@ -8,6 +8,8 @@ data with the same relative weights as the image.
 import numpy as np
 from casacore.tables import table, makecoldesc, maketabdesc
 
+from submods.table_columns import removecols
+
 IMAGING_SOLVE_WEIGHT_COLUMN = 'WEIGHT_SPECTRUM_IMAGING'
 SIGNATURE_KEYWORD = 'FACETSELFCAL_IMAGING_WEIGHTS'
 
@@ -109,5 +111,5 @@ def write_imaging_solve_weights(ms, signature, colname=IMAGING_SOLVE_WEIGHT_COLU
                 factor[..., 2] = fcross
             t.putcol(colname, (t.getcol(base, r0, nr) * factor).astype(np.float32), r0, nr)
         t.putcolkeyword(colname, SIGNATURE_KEYWORD, signature)
-        t.removecols('IMAGING_WEIGHT_SPECTRUM')
+        removecols(t, 'IMAGING_WEIGHT_SPECTRUM')
     return nonzero / count

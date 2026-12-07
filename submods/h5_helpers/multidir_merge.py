@@ -134,3 +134,72 @@ def copy_over_solutions_from_skipped_directions(modeldatacolumnsin, id_kept):
         hempty.flush()
         hempty.close()
     return
+
+
+def fill_skipped_directions(h5, sourcedir, dir_id_kept):
+    """
+    Expand an h5parm solved for some directions to all directions, in place.
+
+    Every direction that was not solved for gets the solutions (and weights) of the closest solved
+    direction, the same choice ``updatemodelcols_includedir`` makes when it adds that direction's
+    model to a solved one. Each soltab keeps its own type and axes, so a rotationmeasure000 soltab
+    stays a rotation measure (the merge route through ``merge_h5`` would turn it into a fulljones
+    table, and per-direction fulljones tables cannot be merged back into one).
+
+    Parameters
+    ----------
+    h5 : str
+        H5parm with the solved directions, in the order of ``dir_id_kept``.
+    sourcedir : numpy.ndarray or str
+        Coordinates (RA, Dec in radian) of all directions, shape (ndir, 2), or the pickle file
+        that holds them (facet_regions/facetdirections.p).
+    dir_id_kept : list of int
+        Index in ``sourcedir`` of each solved direction.
+    """
+    if isinstance(sourcedir, str):
+        with open(sourcedir, 'rb') as f:
+            sourcedir = pickle.load(f)
+    sourcedir = np.asarray(sourcedir, dtype=float)
+    kept = [int(k) for k in dir_id_kept]
+    ck = SkyCoord(sourcedir[kept, 0] * units.radian, sourcedir[kept, 1] * units.radian, frame='icrs')
+    idxmap = []
+    for d in range(len(sourcedir)):
+        if d in kept:
+            idxmap.append(kept.index(d))
+        else:
+            c = SkyCoord(sourcedir[d, 0] * units.radian, sourcedir[d, 1] * units.radian, frame='icrs')
+            j = int(np.argmin(c.separation(ck).deg))
+            terminal_print('Direction', d, 'gets the solutions of solved direction', kept[j])
+            idxmap.append(j)
+    names = np.array([('Dir' + str(d).zfill(2)).encode() for d in range(len(sourcedir))])
+
+    with tables.open_file(h5, mode='a') as H:
+        ss = H.root.sol000
+        for st in list(ss._v_groups.keys()):
+            g = ss._f_get_child(st)
+            if 'val' not in g._v_children:
+                continue
+            axes = g.val.attrs['AXES']
+            ax = (axes.decode() if isinstance(axes, bytes) else axes).split(',')
+            if 'dir' not in ax:
+                continue
+            if len(g.dir[:]) != len(kept):
+                raise ValueError(f'{h5} {st}: {len(g.dir[:])} directions, expected {len(kept)}')
+            for arr in ('val', 'weight'):
+                if arr not in g._v_children:
+                    continue
+                node = g._f_get_child(arr)
+                attrs = {k: node.attrs[k] for k in node.attrs._v_attrnamesuser}
+                data = np.take(node[:], idxmap, axis=ax.index('dir'))
+                H.remove_node(g, arr)
+                new = H.create_array(g, arr, data)
+                for k, v in attrs.items():
+                    new.attrs[k] = v
+            H.remove_node(g, 'dir')
+            H.create_array(g, 'dir', names)
+        src = ss.source[:]
+        newsrc = np.zeros(len(sourcedir), dtype=src.dtype)
+        newsrc['name'] = names
+        newsrc['dir'] = sourcedir
+        H.remove_node(ss, 'source')
+        H.create_table(ss, 'source', newsrc, title='Source names and directions')

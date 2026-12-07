@@ -18,12 +18,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 
 import numpy as np
 import tables
 from casacore.tables import table  # type: ignore
 
+from facetselfcal.report_mirror import clear_mirror_subdirectory
 from submods.applycal import applycal_dp3_steps
 from submods.calibrator_models import setjy_dp3
 from submods.flagging import aoflagger_column
@@ -31,10 +33,10 @@ from submods.h5_helpers.h5_info import set_refant
 from submods.h5_helpers.solution_qa import (fix_leakage_gauge, flag_hard_failures, freq_ranges, merge_bandpasses,
                                             qa_crosshand, qa_gains, qa_leakage, qa_real)
 from submods.meerkat_cal import diode, plots, polcheck, weightgain
-from submods.meerkat_cal.discover import (UNPOLARISED_CALIBRATORS, discover, field_locations, input_mslist,
-                                          scan_location, split_input)
+from submods.meerkat_cal.discover import (UNPOLARISED_CALIBRATORS, check_receptor_angle, discover, field_locations,
+                                          input_mslist, scan_location, split_input)
 from submods.meerkat_cal.ionosphere import make_rm_h5
-from submods.meerkat_cal.prepare import (DYSCO_ARGS, DYSCO_ARGS_TARGET, flag_fraction, flag_residual, freq_factor, nchan_divisible, preflag_parset,
+from submods.meerkat_cal.prepare import (dysco_args, dysco_args_target, flag_fraction, flag_residual, freq_factor, nchan_divisible, preflag_parset,
                                          prepare_calibrator_scan, set_receptor_angle_zero, snapshot_flags,
                                          split_scan, swap_parset, time_factor)
 from submods.meerkat_cal.solve import (apply, combine_xf, concat_h5_time, fold_transfer_terms,
@@ -486,7 +488,7 @@ def _average_copy(ms, out, band, bandnchan):
     nread = nchan_divisible(nchan, factor)
     cmd = (f'DP3 numthreads={nthreads()} msin={ms} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM '
            f'msout={out} ' + (f'msin.nchan={nread} ' if nread != nchan else '')
-           + f'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False {DYSCO_ARGS}'
+           + f'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False {dysco_args()}'
            + (f'steps=[avg] avg.type=averager avg.freqstep={factor}' if factor > 1 else 'steps=[]'))
     terminal_print('Average for the phase calibrator model:', cmd)
     run(cmd, log=True)
@@ -494,7 +496,7 @@ def _average_copy(ms, out, band, bandnchan):
     return nread // factor
 
 
-def _phasecal_model_selfcal(info, msin, workdir='phasecal_selfcal', bandnchan=0):
+def _phasecal_model_selfcal(info, msin, workdir='phasecal_selfcal', bandnchan=0, html_mirror=None):
     """
     Build the model of each phase calibrator with a short facetselfcal DI run on its scans, in its own
     directory <workdir>/<field> (an observation can have several phase calibrators, e.g. alternating
@@ -523,6 +525,8 @@ def _phasecal_model_selfcal(info, msin, workdir='phasecal_selfcal', bandnchan=0)
         if os.path.isdir(fielddir):  # an interrupted earlier run
             shutil.rmtree(fielddir)
         os.makedirs(fielddir)
+        # a new run directory has a new run ID: remove the mirror of the earlier run of this field
+        clear_mirror_subdirectory(html_mirror, fielddir)
         avg = []
         for ms in sorted(mslist, key=_first_time):
             out = os.path.join(fielddir, os.path.basename(ms).replace('.BG.ms', '.BGavg.ms'))
@@ -538,7 +542,11 @@ def _phasecal_model_selfcal(info, msin, workdir='phasecal_selfcal', bandnchan=0)
                f'--pixelscale={pixelscale} --channelsout=6 --fitspectralpol=3 --niter=20000 --stop=3 '
                "--soltype-list=\"['scalarphase','scalarcomplexgain']\" --solint-list=\"['1min','10min']\" "
                "--soltypecycles-list=\"[0,1]\" --smoothnessconstraint-list=\"[20.,50.]\" "
-               f'--refant={refant} --noarchive --skip-Ateam-plotting ' + os.path.abspath(concat))
+               f'--refant={refant} --noarchive --skip-Ateam-plotting '
+               # --html-mirror: the nested report goes to the same place in the mirror, so the links
+               # of the main report to it work there too
+               + (f'--html-mirror={shlex.quote(os.path.join(html_mirror, fielddir))} ' if html_mirror else '')
+               + os.path.abspath(concat))
         terminal_print(f'facetselfcal run on the phase calibrator {field}:', cmd)
         run(cmd, log=True)
         # facetselfcal moves its images, gzipped, to fits_images/
@@ -653,7 +661,8 @@ def stage_phasecal(info, args, extra_h5=()):
                     json.dump(state, fp)
         if selfcal:
             state['model'] = _phasecal_model_selfcal(info, state['msG'], workdir,
-                                                     bandnchan=args['meerkatcal_phasecal_nchan'])
+                                                     bandnchan=args['meerkatcal_phasecal_nchan'],
+                                                     html_mirror=args.get('html_mirror'))
         with open(checkpoint, 'w') as fp:
             json.dump(state, fp)
     for ms in msB:
@@ -1081,7 +1090,7 @@ def stage_targets(info, args, h5chain):
             steps = swapsteps + pfsteps + ['ac%d' % i for i in range(nac)] + ['pa', 'avg']
             if os.path.isdir(out):
                 shutil.rmtree(out)
-            dysco = DYSCO_ARGS if args['meerkatcal_target_exactweights'] else DYSCO_ARGS_TARGET
+            dysco = dysco_args() if args['meerkatcal_target_exactweights'] else dysco_args_target()
             cmd = (f'DP3 numthreads={nthreads()} msin={view} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM '
                    + (f'msin.nchan={nread} ' if nread != nchan else '')
                    + f'msout={out} ' + dysco + 'msout.uvwcompression=False msout.antennacompression=False '
@@ -1210,6 +1219,10 @@ def run_meerkatcal(mslist, args):
 
     if _done('discover'):
         info = json.load(open('misc/meerkatcal_discovery.json'))
+        # discover checks this for a new run; a resumed run (or one from before that check) splits more
+        # scans from the same input, and every split scan gets the feed swap only with a raw FEED table
+        for ms in input_mslist(info):
+            check_receptor_angle(ms)
     else:
         info = discover(mslist, args)
         _finish('discover', info)

@@ -26,7 +26,8 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
     ----------
     slots : list
         One entry per time slot of the interval (None for a missing slot), each a dict with
-        a1, a2 (antenna indices), d, m (sqrt(w)-scaled data and model, (nbl, nchan)).
+        a1, a2 (antenna indices), d, m (sqrt(w)-scaled data and model, (nbl, nchan), or
+        (2, nbl, nchan) for the RR and LL of a joint Faraday rotation fit).
     nant : int
         Number of antennas.
     solint : int
@@ -44,8 +45,9 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
     -------
     dict
         nodes: list of dicts (ant: antenna for the prior, members: flat (slot, antenna) indices,
-        pidx: flat partner indices, Y, M2: per-row terms summed over channel blocks, sens,
-        nblk: number of channel blocks with data);
+        pidx: flat partner indices, Y, M2: per-row terms summed over channel blocks (Y of shape
+        (nterm, nblk), or (nterm, 2, nblk) with the RR and LL axis), sens, nblk: number of
+        channel blocks with data);
         node_of: (solint, nant) node index of each (slot, antenna); nflat = solint * nant.
     """
     keys, node_of = {}, np.zeros((solint, nant), int)
@@ -60,12 +62,18 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
     for a in range(nant - 1, -1, -1):  # the first antenna of a group carries the prior
         ant_of[node_of[:, a]] = a
     parts = [[] for _ in range(nn)]
+    pol = False
     for t, sl in enumerate(slots):
         if sl is None:
             continue
         a1, a2, d, m = sl["a1"], sl["a2"], sl["d"], sl["m"]
-        y = np.add.reduceat(d * np.conj(m), blocks, axis=1)
-        m2 = np.add.reduceat(np.abs(m) ** 2, blocks, axis=1)
+        if d.ndim == 3:  # (2, nbl, nchan): the terms get a polarisation axis, (nbl, 2, nblk)
+            pol = True
+            y = np.moveaxis(np.add.reduceat(d * np.conj(m), blocks, axis=2), 0, 1)
+            m2 = np.add.reduceat(np.sum(np.abs(m) ** 2, axis=0), blocks, axis=1)
+        else:
+            y = np.add.reduceat(d * np.conj(m), blocks, axis=1)
+            m2 = np.add.reduceat(np.abs(m) ** 2, blocks, axis=1)
         n1, n2 = node_of[t, a1], node_of[t, a2]
         keep = n1 != n2  # baselines within a node carry no information on its phase
         for side, (own, oth, yy) in enumerate(((a1, a2, y), (a2, a1, np.conj(y)))):
@@ -80,7 +88,8 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
             Y = np.concatenate([p[1] for p in parts[k]])
             M2 = np.concatenate([p[2] for p in parts[k]])
         else:
-            pidx, Y, M2 = np.zeros(0, int), np.zeros((0, nblk), complex), np.zeros((0, nblk))
+            pidx, M2 = np.zeros(0, int), np.zeros((0, nblk))
+            Y = np.zeros((0, 2, nblk) if pol else (0, nblk), complex)
         members = np.flatnonzero(node_of.ravel() == k)
         nodes.append(dict(ant=ant_of[k], members=members, pidx=pidx, Y=Y, sens=float(M2.sum()),
                           nblk=int(np.sum(M2.sum(axis=0) > 0))))
@@ -111,14 +120,15 @@ def phasediff_amplitude(slots):
 
 def noise_var(slots):
     """sigma^2 per real/imag component from the data alone: |d|^2 = |m|^2 + 2 sigma^2 on
-    average for unit gains."""
+    average for unit gains (with the RR and LL axis: the mean over both)."""
     pd = pm = n = 0.0
     for sl in slots:
         if sl is None:
             continue
         ok = sl["w"] > 0
-        pd += np.sum(np.abs(sl["d"][ok]) ** 2)
-        pm += np.sum(np.abs(sl["m"][ok]) ** 2)
+        npol = sl["d"].shape[0] if sl["d"].ndim == 3 else 1
+        pd += np.sum(np.abs(sl["d"][..., ok]) ** 2) / npol
+        pm += np.sum(np.abs(sl["m"][..., ok]) ** 2) / npol
         n += ok.sum()
     if n == 0:
         return 1.0
@@ -128,6 +138,15 @@ def noise_var(slots):
 
 def _z(node, hflat):
     return np.sum(node["Y"] * hflat[node["pidx"]], axis=0)
+
+
+def _gains(fitter, params, nodes):
+    """Block gains of each node's parameters: (nnode,) + fitter.gshape."""
+    return fitter.gains(params, [nd["ant"] for nd in nodes])
+
+
+def _empty_gains(fitter, n):
+    return np.zeros((n,) + fitter.gshape, complex)
 
 
 def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxsweeps=30, tol=1e-4):
@@ -156,16 +175,17 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
     Returns
     -------
     numpy.ndarray, int
-        Parameters (a, b, c) per node relative to the reference, and the number of sweeps.
+        Parameters (a, b, c) per node relative to the reference (rows of fitter.npar values),
+        and the number of sweeps.
     """
     nodes, nflat = prob["nodes"], prob["nflat"]
-    nn, x = len(nodes), fitter.x
+    nn = len(nodes)
     sens = np.array([nd["sens"] for nd in nodes])
     ref_set = set(ref_nodes)
     order = [k for k in np.argsort(-sens) if k not in ref_set and sens[k] > 0]
     nhot = max(1, (2 * nsweep) // 3)
-    h = np.zeros((nn, len(x)), complex)
-    hflat = np.zeros((nflat, len(x)), complex)
+    h = _empty_gains(fitter, nn)
+    hflat = _empty_gains(fitter, nflat)
     for k in ref_nodes:
         h[k] = 1.0
         hflat[nodes[k]["members"]] = 1.0
@@ -177,7 +197,7 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
                 continue
             h[k] = meanfield_update(z, fitter, sig2, T, nodes[k]["ant"], prior)
             hflat[nodes[k]["members"]] = h[k]
-    params = np.zeros((nn, 3))
+    params = np.zeros((nn, fitter.npar))
     for k in order:
         f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior)
         if f is not None and np.all(np.isfinite(f)):
@@ -187,25 +207,25 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
 
 def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4):
     """Gauss-Seidel sweeps of hard coherent fits (step 1) until the phases stop changing."""
-    nodes, x = prob["nodes"], fitter.x
+    nodes = prob["nodes"]
     params = params.copy()
     for k in ref_set:
         params[k] = 0.0
-    g = fitter.gains(params)
-    hflat = np.zeros((prob["nflat"], len(x)), complex)
+    g = _gains(fitter, params, nodes)
+    hflat = _empty_gains(fitter, prob["nflat"])
     for k, nd in enumerate(nodes):
         hflat[nd["members"]] = g[k]
     order = [k for k in np.argsort([-nd["sens"] for nd in nodes]) if k not in ref_set]
     g_old = g.copy()
     for it in range(maxsweeps):
         for k in order:
-            f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior)
+            f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior, p0=params[k])
             if f is None or not np.all(np.isfinite(f)):
                 continue
             dlt = f - params[k]
             dlt[1] = wrap(dlt[1])
             params[k] = params[k] + dlt
-            g[k] = fitter.gains(params[k])[0]
+            g[k] = fitter.gains(params[k], [nodes[k]["ant"]])[0]
             hflat[nodes[k]["members"]] = g[k]
         change = np.mean(np.abs(wrap(np.angle(g) - np.angle(g_old))))
         g_old = g.copy()
@@ -226,8 +246,8 @@ def node_snr(prob, params, fitter, ref_nodes=()):
     and the sum looks significant.
     """
     nodes = prob["nodes"]
-    g = fitter.gains(params)
-    hflat = np.zeros((prob["nflat"], len(fitter.x)), complex)
+    g = _gains(fitter, params, nodes)
+    hflat = _empty_gains(fitter, prob["nflat"])
     for k, nd in enumerate(nodes):
         hflat[nd["members"]] = g[k]
     refflat = np.concatenate([nodes[k]["members"] for k in ref_nodes]) if len(ref_nodes) else \
@@ -245,3 +265,33 @@ def node_snr(prob, params, fitter, ref_nodes=()):
             z = np.sum(Y * hflat[nd["pidx"][sel]], axis=0)
             snr[k] = np.abs(np.sum(z * np.conj(g[k]))) / noise
     return snr
+
+
+def array_objective(prob, params, fitter, prior=None, ref_nodes=()):
+    """
+    Whole-array fit quality of a solution: sum over the baselines between solved nodes (and the
+    reference nodes) of Re(Y conj(g_1) g_2), which is -chi^2 / 2 up to a constant for
+    unit-modulus gains, minus the prior penalty of the solved nodes (as in FftFitter.fit). Over
+    the noise variance per real/imaginary component it is the log posterior up to a constant.
+    """
+    nodes = prob["nodes"]
+    ref_set = set(ref_nodes)
+    active = [k for k, nd in enumerate(nodes) if nd["sens"] > 0 or k in ref_set]
+    g = _gains(fitter, params, nodes)
+    hflat = _empty_gains(fitter, prob["nflat"])
+    on = np.zeros(prob["nflat"], bool)
+    for k in active:
+        hflat[nodes[k]["members"]] = g[k]
+        on[nodes[k]["members"]] = True
+    tot = 0.0
+    for k in active:
+        nd = nodes[k]
+        sel = on[nd["pidx"]]
+        if not np.any(sel):
+            continue
+        z = np.sum(nd["Y"][sel] * hflat[nd["pidx"][sel]], axis=0)
+        tot += 0.5 * float(np.real(np.sum(z * np.conj(g[k]))))  # each baseline is seen twice
+        if prior is not None and k not in ref_set:
+            mean, prec = prior.penalty(nd["ant"])
+            tot -= 0.5 * float(np.sum(prec * (params[k] - mean) ** 2))
+    return tot
