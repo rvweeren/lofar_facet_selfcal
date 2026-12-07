@@ -26,6 +26,8 @@ DIR2 = DATA / "dirtest2.h5"  # same grid as DIR1, different direction
 FJ1 = DATA / "fulljones1.h5"  # full-Jones (circular), 33 times x 3 freqs, 76 stations
 FJ2 = DATA / "fulljones2.h5"  # full-Jones (circular), 7 times x 25 freqs, same direction as FJ1
 
+TEC_TO_PHASE = -8.44797245e9  # phase = TEC_TO_PHASE * TEC / freq
+
 
 # ---------------------------------------------------------------- helpers
 
@@ -571,7 +573,20 @@ def test_tec_converted_to_phase(workdir, special_inputs, dir_inputs):
     with tables.open_file(str(out)) as H:
         assert "tec000" not in H.root.sol000._v_groups
     freqs = p1["freq"][None, :, None, None]
-    tec_phase = -8.44797245e9 * special_inputs["tec_val"] / freqs
+    tec_phase = TEC_TO_PHASE * special_inputs["tec_val"] / freqs
+    assert same_phase(read_soltab(out, "phase000")["val"], p1["val"] + tec_phase[..., None])
+
+
+def test_tec_without_freq_axis(workdir, dir_inputs):
+    """A TEC table without frequency axis is evaluated on the output frequencies (crashed before the refactor)."""
+    p1 = dir_inputs[0]
+    tec = np.random.default_rng(3).uniform(-0.05, 0.05, (48, 29, 1))
+    tec_h5 = add_soltab(DIR1, Path(workdir) / "tec_nofreq_input.h5", "tec000", "tec",
+                        ["time", "ant", "dir"], tec, drop=("phase000", "amplitude000"))
+    out = run_merger(workdir, "tec_nofreq.h5", [tec_h5, DIR1])
+    assert_valid_h5parm(out)
+    freqs = p1["freq"][None, :, None, None]
+    tec_phase = TEC_TO_PHASE * tec[:, None, :, :] / freqs
     assert same_phase(read_soltab(out, "phase000")["val"], p1["val"] + tec_phase[..., None])
 
 
@@ -713,6 +728,16 @@ def test_python_api_matches_cli(workdir, monkeypatch):
     assert_valid_h5parm(api_out)
     for soltab in ("phase000", "amplitude000"):
         np.testing.assert_allclose(read_soltab(api_out, soltab)["val"], read_soltab(cli_out, soltab)["val"], atol=1e-9)
+
+
+def test_threads_and_memory_budget_do_not_change_output(workdir):
+    """Threads (--ncpu) and the memory budget (--max_memory, a tiny one disables reading ahead) only change speed."""
+    outputs = [run_merger(workdir, f"resources_{n}.h5", [DIR1, DIR2], "--add_directions", "[0,0]", *options)
+               for n, options in enumerate([("--ncpu", "1"), ("--ncpu", "4", "--max_memory", "0.000001")])]
+    for soltab in ("phase000", "amplitude000"):
+        a, b = (read_soltab(out, soltab) for out in outputs)
+        np.testing.assert_array_equal(a["val"], b["val"])
+        np.testing.assert_array_equal(a["weight"], b["weight"])
 
 
 def run_merger_expect_failure(workdir, inputs, out_name, *options):

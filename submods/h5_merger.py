@@ -1,20 +1,28 @@
+"""
+Merge h5parm solution files (phase, amplitude, tec, delay, rotation, rotation measure, error)
+into one h5parm that DP3 can apply.
+
+Solutions are put on a common time/frequency grid (nearest-neighbour interpolation or
+concatenation), directions with the same (or close, --min_distance) coordinates are combined,
+scalar/diagonal/full-Jones gains are multiplied together, and the output can be converted
+between linear and circular polarisation.
+
+Command line:   python h5_merger.py -in sol1.h5 sol2.h5 -out merged.h5 [options]
+Python:         from submods.h5_merger import merge_h5
+"""
+
+import ast
 import os
+import shutil
 import sys
-import warnings
-from glob import glob
+import threading
 from argparse import ArgumentParser
 from collections import OrderedDict
-import ast
+from concurrent.futures import ThreadPoolExecutor
+from glob import glob
 
-from numpy import (
-    zeros, ones, round, unique, array_equal, append, isfinite, complex128,
-    expand_dims, pi, array, all, exp, angle, sort, sum, take,
-    diff, transpose, abs, cos, sin, float32, arange)
-from scipy.interpolate import interp1d
+import numpy as np
 import tables
-from astropy.coordinates import SkyCoord
-from astropy import units as u
-from casacore import tables as ct
 from losoto.h5parm import h5parm
 from losoto.lib_operations import reorderAxes
 
@@ -25,19 +33,25 @@ try:
     from .h5_helpers.slicing import get_slices, get_double_slice
     from .h5_helpers.general_utils import remove_numbers, make_utf8, find_closest_indices, repack, running_mean, _degree_to_radian
     from .h5_helpers.make_template_h5 import Template
-    from .h5_helpers.multidir_h5 import same_weights_multidir, is_multidir
+    from .h5_helpers.resources import available_cpus, available_memory
     from .fair_log.config import add_config_to_h5, add_version_to_h5, get_config_from_h5, get_facetselfcal_version_from_h5
 except ImportError:
     from h5_helpers.polchange import PolChange, overwrite_table
     from h5_helpers.slicing import get_slices, get_double_slice
     from h5_helpers.general_utils import remove_numbers, make_utf8, find_closest_indices, repack, running_mean, _degree_to_radian
     from h5_helpers.make_template_h5 import Template
-    from h5_helpers.multidir_h5 import same_weights_multidir, is_multidir
+    from h5_helpers.resources import available_cpus, available_memory
     from fair_log.config import add_config_to_h5, add_version_to_h5, get_config_from_h5, get_facetselfcal_version_from_h5
 
 __all__ = ['merge_h5', 'output_check', 'move_source_in_sourcetable', 'h5_check']
 
 __author__ = "Jurjen de Jong (jurjendejong@strw.leidenuniv.nl)"
+
+SPEED_OF_LIGHT = 299792458.0  # m/s
+TEC_TO_PHASE = -8.44797245e9  # phase = TEC_TO_PHASE * TEC / freq (Eq. 1 of Sweijen et al. 2022)
+FULLJONES_POLS = [b'XX', b'XY', b'YX', b'YY']
+
+debug_message = 'Please contact jurjendejong@strw.leidenuniv.nl.'
 
 diagdiag_math = r"""
 Diagonal times Diagonal
@@ -83,85 +97,442 @@ doublefulljones_math = r"""
 -------------------------------------------------
 """
 
-debug_message = 'Please contact jurjendejong@strw.leidenuniv.nl.'
+
+# --------------------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------------------
+
+def _axes(node):
+    """Axis names of a val/weight array (from its AXES attribute)."""
+    return make_utf8(node.attrs['AXES']).split(',')
 
 
-def copy_antennas_from_MS_to_h5(MS, h5, solset):
-    """
-    Copy the antennas from an MS to an h5 file
+def _float_atom(dtype):
+    """PyTables atom with the same float precision as dtype."""
+    dtype = str(dtype)
+    if '16' in dtype:
+        return tables.Float16Atom()
+    if '32' in dtype:
+        return tables.Float32Atom()
+    return tables.Float64Atom()
 
-    :param MS: measurement set
-    :param h5: h5 file
-    :param solset: solution set name
-    """
 
-    # Read MS antennas
-    with ct.table(MS + "::ANTENNA", ack=False) as t:
-        new_antlist = t.getcol('NAME')
-        new_antpos = t.getcol('POSITION')
-        antennas_ms = list(zip(new_antlist, new_antpos))
+def _replace_array(H, st, name, values, axes_attr):
+    """Replace array st/name by values, keeping its dtype, and set its AXES attribute."""
+    dtype = str(st._f_get_child(name).dtype)
+    st._f_get_child(name)._f_remove()
+    H.create_array(st, name, values.astype(dtype), atom=_float_atom(dtype))
+    st._f_get_child(name).attrs['AXES'] = axes_attr
 
-    # Open H5 antenna table
-    with tables.open_file(h5, 'r+') as T:
-        ss = T.root._f_get_child(solset)
-        ants_h5 = [a.decode('utf8') if type(a) != str else a for a in
-                   T.root._f_get_child(solset)._f_get_child(list(ss._v_groups.keys())[0]).ant[:]]
-        # Write antenna table
-        if ants_h5 == new_antlist:
-            overwrite_table(T, solset, 'antenna', antennas_ms, title=None)
-        else:
-            new_antennas = list(zip(ants_h5, [[0., 0., 0.]] * len(ants_h5)))
-            for n, ant in enumerate(antennas_ms):
-                ant_ms = make_utf8(ant[0])
-                # add antenna from ms if not in H5
-                if ant_ms in list(ants_h5):
-                    new_antennas[ants_h5.index(ant_ms)] = ant
-            ss.antenna._f_remove()
-            T.create_table(ss, 'antenna', array(new_antennas, dtype=[('name', 'S16'), ('position', '<f4', (3,))]),
-                           title='Antenna names and positions')
 
-    return
+def _soltabs(H):
+    """Yield (solset name, solset, soltab name, soltab) for all soltabs of an open h5 file."""
+    for solset_name, ss in H.root._v_groups.items():
+        for soltab_name, st in ss._v_groups.items():
+            yield solset_name, ss, soltab_name, st
+
+
+def _combined_time_freq(h5_tables):
+    """Sorted unique time and frequency values of all soltabs in h5_tables."""
+    ax_time, ax_freq = np.array([]), np.array([])
+    for h5_name in h5_tables:
+        with tables.open_file(h5_name) as H:
+            for solset, _, soltab, st in _soltabs(H):
+                axes = _axes(st.val)
+                if 'time' in axes:
+                    ax_time = np.sort(np.unique(np.append(ax_time, st.time[:])))
+                else:
+                    print('No time axes in ' + h5_name + '/' + solset + '/' + soltab)
+                if 'freq' in axes:
+                    ax_freq = np.sort(np.unique(np.append(ax_freq, st.freq[:])))
+                else:
+                    print('No freq axes in ' + h5_name + '/' + solset + '/' + soltab)
+    return ax_time, ax_freq
+
+
+def _casacore_tables():
+    """casacore.tables, imported only when a measurement set is used."""
+    from casacore import tables as ct
+    return ct
+
+
+def _ms_freqs(ms_files):
+    """Channel frequencies of all measurement sets (unsorted, concatenated)."""
+    ct = _casacore_tables()
+    freqs = np.array([])
+    for ms in ms_files:
+        with ct.taql('SELECT CHAN_FREQ FROM ' + os.path.abspath(ms) + '::SPECTRAL_WINDOW') as t:
+            freqs = np.append(freqs, t.getcol('CHAN_FREQ')[0])
+    return freqs
+
+
+def _pol_template(dim_pol, shape, sol_type):
+    """Unity gains with a leading polarisation axis of length dim_pol (off-diagonals 0 for full-Jones)."""
+    if sol_type == 'amplitude':
+        values = _full((dim_pol,) + tuple(shape))
+        if dim_pol == 4:
+            values[1, ...] = 0
+            values[2, ...] = 0
+        return values
+    if sol_type in ['phase', 'error', 'tec', 'delay']:
+        return np.zeros((dim_pol,) + tuple(shape))
+    sys.exit('ERROR: Only type in [amplitude, phase] allowed [%s requested].' % str(sol_type))
 
 
 def has_rotation(h5_table):
-    """
-    Verify if h5parm has a rotation table
-    """
-
+    """Verify if h5parm has a rotation (or rotation measure) table."""
     with tables.open_file(h5_table, mode='r') as H:
-        for solset in H.root._v_groups.values():
-            for soltab in solset._v_groups.keys():
-                if 'rotation' in soltab:
-                    return True
-        return False
+        return any('rotation' in soltab for _, _, soltab, _ in _soltabs(H))
 
 
 def coordinate_distance(c1, c2):
     """
-    Find distance between sources
+    Angular distance in degrees between two coordinates (radians, or degrees if out of radian range).
 
     :param c1: first coordinate
     :param c2: second coordinate
     """
-    if sys.version_info.major == 2:
-        print("WARNING: --min_distance function does not work in Python 2")
-        return 9999
+    return coordinate_distances(c1, [c2])[0]
 
-    if abs(c1[0]) < 2 * pi and abs(c1[1]) < pi / 2 and abs(c2[0]) < 2 * pi and abs(c2[1]) < pi / 2:
-        c1 = SkyCoord(c1[0], c1[1], unit='radian', frame='icrs')  # your coords
-        c2 = SkyCoord(c2[0], c2[1], unit='radian', frame='icrs')
+
+def _wrap_longitude(lon, a360):
+    """Wrap longitudes to [0, 360 deg), exactly as astropy's Longitude does."""
+    lon = np.array(lon, dtype=float, copy=True)
+    out_of_range = (lon < 0) | (lon >= a360)
+    if out_of_range.any():
+        lon -= ((lon - 0.) // a360) * a360
+        lon[lon >= a360] -= a360
+        lon[lon < 0] += a360
+    return lon
+
+
+def coordinate_distances(c1, others):
+    """
+    Angular distances in degrees from coordinate c1 to each coordinate in others (vectorised
+    coordinate_distance: per pair radians, or degrees if a coordinate is out of radian range).
+
+    Bit-identical to astropy's SkyCoord(...).separation(...) (Vincenty formula on wrapped longitudes),
+    without importing astropy.
+    """
+    deg2rad, rad2deg = np.pi / 180, 180 / np.pi
+    others = np.asarray(others, dtype=float).reshape(-1, 2)
+    distances = np.empty(len(others))
+    c1_in_radians = np.abs(c1[0]) < 2 * np.pi and np.abs(c1[1]) < np.pi / 2
+    in_radians = c1_in_radians & (np.abs(others[:, 0]) < 2 * np.pi) & (np.abs(others[:, 1]) < np.pi / 2)
+    for scale, a360, mask in ((None, 360.0 * deg2rad, in_radians), (deg2rad, 360.0, ~in_radians)):
+        if not mask.any():
+            continue
+        dlon = _wrap_longitude(others[mask, 0], a360) - _wrap_longitude(c1[0], a360)
+        lat1, lat2 = float(c1[1]), others[mask, 1]
+        if scale is not None:  # degrees: astropy converts to radians inside sin/cos
+            dlon, lat1, lat2 = dlon * scale, lat1 * scale, lat2 * scale
+        sdlon, cdlon = np.sin(dlon), np.cos(dlon)
+        slat1, slat2, clat1, clat2 = np.sin(lat1), np.sin(lat2), np.cos(lat1), np.cos(lat2)
+        num1 = clat2 * sdlon
+        num2 = clat1 * slat2 - slat1 * clat2 * cdlon
+        denominator = slat1 * slat2 + clat1 * clat2 * cdlon
+        distances[mask] = np.arctan2(np.hypot(num1, num2), denominator) * rad2deg
+    return distances
+
+
+# --------------------------------------------------------------------------------------------------
+# parallel array helpers (numpy releases the GIL in copy/take/where, so threads scale)
+# --------------------------------------------------------------------------------------------------
+
+# number of threads; set by merge_h5 from the CPUs available to the job (see h5_helpers/resources.py)
+_settings = {'nthreads': 1, 'memory': 4 * 1024 ** 3}
+
+
+def _nthreads():
+    return max(1, int(_settings['nthreads']))
+
+
+def _slices(n, nblocks):
+    """Split range(n) into at most nblocks contiguous slices."""
+    edges = np.linspace(0, n, max(1, min(n, nblocks)) + 1).astype(int)
+    return [slice(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+
+_pool = {'executor': None, 'size': 0}
+_in_worker = threading.local()
+
+
+def _executor():
+    """The shared thread pool (created once, resized when the number of threads changes)."""
+    if _pool['executor'] is None or _pool['size'] != _nthreads():
+        if _pool['executor'] is not None:
+            _pool['executor'].shutdown(wait=True)
+        _pool['executor'] = ThreadPoolExecutor(_nthreads(), initializer=lambda: setattr(_in_worker, 'active', True))
+        _pool['size'] = _nthreads()
+    return _pool['executor']
+
+
+def _run_parallel(func, blocks):
+    """Call func on every block, with threads if more than one thread is available."""
+    if min(_nthreads(), len(blocks)) <= 1 or getattr(_in_worker, 'active', False):  # nested calls run inline
+        for block in blocks:
+            func(block)
     else:
-        c1 = SkyCoord(c1[0], c1[1], unit='degree', frame='icrs')  # your coords
-        c2 = SkyCoord(c2[0], c2[1], unit='degree', frame='icrs')
-    return c1.separation(c2).to(u.degree).value
+        list(_executor().map(func, blocks))
 
+
+def _block_axis(shape, skip=None):
+    """Largest axis (other than skip) to split work over."""
+    candidates = [i for i in range(len(shape)) if i != skip]
+    return max(candidates, key=lambda i: shape[i]) if candidates else None
+
+
+def _tiles(shape, itemsize, first_chunk=64, target_bytes=2 * 1024 ** 2):
+    """
+    Index tuples that tile an array of this shape: chunks along axis 0, and if a chunk is still larger
+    than target_bytes, also chunks along the largest other axis (cache-friendly for transposed copies).
+    """
+    if len(shape) == 0 or 0 in shape:
+        return [()]
+    rows = _slices(shape[0], -(-shape[0] // first_chunk))
+    other = _block_axis(shape, skip=0) if len(shape) > 1 else None
+    row_bytes = itemsize * int(np.prod(shape[1:]))
+    if other is None or min(first_chunk, shape[0]) * row_bytes <= target_bytes:
+        return [(s,) for s in rows]
+    per_other = row_bytes // shape[other] * min(first_chunk, shape[0])
+    nother = max(1, min(shape[other], -(-per_other * shape[other] // target_bytes)))
+    tiles = []
+    for r in rows:
+        for o in _slices(shape[other], nother):
+            index = [slice(None)] * len(shape)
+            index[0], index[other] = r, o
+            tiles.append(tuple(index))
+    return tiles
+
+
+def _contiguous(values, dtype=None):
+    """
+    C-contiguous copy of values (e.g. a transposed view), made in cache-friendly tiles and in parallel.
+    Returns values itself if it is already contiguous with this dtype.
+    """
+    dtype = np.dtype(dtype or values.dtype)
+    if values.flags.c_contiguous and values.dtype == dtype:
+        return values
+    out = np.empty(values.shape, dtype=dtype)
+    if values.ndim == 0 or values.size == 0:
+        out[...] = values
+        return out
+    _run_parallel(lambda index: np.copyto(out[index], values[index]), _tiles(values.shape, out.itemsize))
+    return out
+
+
+def _copy_into(out, values):
+    """out[...] = values (values broadcastable to out), in parallel cache-friendly tiles."""
+    values = np.asarray(values)
+    if out.size < 1_000_000 or _nthreads() == 1 or values.ndim > out.ndim:
+        out[...] = values
+        return
+    values = values.reshape((1,) * (out.ndim - values.ndim) + values.shape)
+
+    def copy_tile(index):
+        source = tuple(i if values.shape[k] == out.shape[k] else slice(None) for k, i in enumerate(index))
+        out[index] = values[source]
+
+    _run_parallel(copy_tile, _tiles(out.shape, out.itemsize))
+
+
+def _full(shape, fill_value=1.):
+    """np.full(shape, fill_value) as float64, filled in parallel blocks (first touch of the memory in parallel)."""
+    out = np.empty(shape)
+    split = _block_axis(out.shape)
+    if split is None or out.size < 1_000_000 or _nthreads() == 1:
+        out.fill(fill_value)
+        return out
+
+    def fill_block(s):
+        index = [slice(None)] * out.ndim
+        index[split] = s
+        out[tuple(index)] = fill_value
+
+    _run_parallel(fill_block, _slices(out.shape[split], 2 * _nthreads()))
+    return out
+
+
+def _prefetch(load, items, max_ahead=None):
+    """
+    Yield load(item) for each item in order, loading the next items in a background thread meanwhile
+    (overlaps HDF5 reads with computation). The caller must not use HDF5 itself while iterating, as
+    HDF5 is not thread-safe. The look-ahead is bounded by the memory budget: max_ahead(result) gives
+    how many results may be loaded ahead (0 = load sequentially).
+    """
+    items = list(items)
+    if _nthreads() == 1 or len(items) < 2:
+        for item in items:
+            yield load(item)
+        return
+    with ThreadPoolExecutor(1) as executor:
+        pending = [executor.submit(load, items[0])]
+        position = 1
+        while pending:
+            result = pending.pop(0).result()
+            ahead = 1 if max_ahead is None else max_ahead(result)
+            while position < len(items) and len(pending) < ahead:
+                pending.append(executor.submit(load, items[position]))
+                position += 1
+            yield result
+            if not pending and position < len(items):  # no room to load ahead: load after use
+                pending.append(executor.submit(load, items[position]))
+                position += 1
+
+
+def _ahead_for(nbytes):
+    """Number of loads to keep in flight for results of nbytes: within a quarter of the memory budget, at most 2."""
+    return int(min(2, (_settings['memory'] // 4) // max(nbytes, 1)))
+
+
+class _SoltabSnapshot:
+    """The parts of a losoto soltab that the merge uses, read in once (so it can be read in a background thread)."""
+
+    def __init__(self, st):
+        self._type = st.getType()
+        self._axes = st.getAxesNames()
+        self._axis_values = {axis: st.getAxisValues(axis) for axis in self._axes}
+        self._axis_len = {axis: st.getAxisLen(axis) for axis in self._axes}
+        self._values = st.getValues()
+        self.nbytes = self._values[0].nbytes
+
+    def getType(self):
+        return self._type
+
+    def getAxesNames(self):
+        return list(self._axes)
+
+    def getAxisValues(self, axis):
+        return self._axis_values[axis]
+
+    def getAxisLen(self, axis):
+        return self._axis_len[axis]
+
+    def getValues(self):
+        return self._values
+
+
+def _take(values, indices, axis):
+    """np.take(values, indices, axis) computed in parallel blocks along another axis."""
+    split = _block_axis(values.shape, skip=axis)
+    if _nthreads() == 1 or split is None or values.size < 1_000_000:
+        return np.take(values, indices, axis=axis)
+    shape = list(values.shape)
+    shape[axis] = len(indices)
+    out = np.empty(shape, dtype=values.dtype)
+
+    def take_block(s):
+        index = [slice(None)] * values.ndim
+        index[split] = s
+        np.take(values[tuple(index)], indices, axis=axis, out=out[tuple(index)], mode='clip')
+
+    _run_parallel(take_block, _slices(values.shape[split], 2 * _nthreads()))
+    return out
+
+
+def _set_where(values, condition, fill):
+    """values[condition(values)] = fill, in place and in parallel blocks."""
+    split = _block_axis(values.shape)
+    if split is None or values.size < 1_000_000:
+        np.copyto(values, fill, where=condition(values))
+        return
+
+    def set_block(s):
+        index = [slice(None)] * values.ndim
+        index[split] = s
+        block = values[tuple(index)]
+        np.copyto(block, fill, where=condition(block))
+
+    _run_parallel(set_block, _slices(values.shape[split], 2 * _nthreads()))
+
+
+def _inplace(ufunc, out, values):
+    """ufunc(out, values, out=out) in parallel blocks (values may broadcast to out; elementwise, so identical)."""
+    values = np.asarray(values)
+    split = _block_axis(out.shape)
+    try:
+        broadcastable = values.ndim <= out.ndim and np.broadcast_shapes(out.shape, values.shape) == out.shape
+    except ValueError:
+        broadcastable = False
+    if not broadcastable or split is None or out.size < 1_000_000 or _nthreads() == 1:
+        ufunc(out, values, out=out)
+        return
+    values = values.reshape((1,) * (out.ndim - values.ndim) + values.shape)
+    split_values = values.shape[split] == out.shape[split]
+
+    def block(s):
+        index = [slice(None)] * out.ndim
+        index[split] = s
+        ufunc(out[tuple(index)], values[tuple(index)] if split_values else values, out=out[tuple(index)])
+
+    _run_parallel(block, _slices(out.shape[split], 2 * _nthreads()))
+
+
+def _prod(values, axis):
+    """np.prod(values, axis, keepdims=True), in parallel blocks along another axis."""
+    split = _block_axis(values.shape, skip=axis)
+    if split is None or values.size < 1_000_000 or _nthreads() == 1:
+        return np.prod(values, axis=axis, keepdims=True)
+    shape = list(values.shape)
+    shape[axis] = 1
+    out = np.empty(shape, dtype=values.dtype)
+
+    def block(s):
+        index = [slice(None)] * values.ndim
+        index[split] = s
+        np.prod(values[tuple(index)], axis=axis, keepdims=True, out=out[tuple(index)])
+
+    _run_parallel(block, _slices(values.shape[split], 2 * _nthreads()))
+    return out
+
+
+def _nearest_indices(x, x_new):
+    """
+    Indices into x of the nearest neighbours of x_new, exactly as scipy's
+    interp1d(kind='nearest', fill_value='extrapolate') chooses them.
+    """
+    x = np.asarray(x)
+    order = np.argsort(x, kind='mergesort')
+    x_sorted = x[order]
+    bounds = x_sorted / 2.0
+    bounds = bounds[1:] + bounds[:-1]
+    idx = np.searchsorted(bounds, np.asarray(x_new, dtype=float), side='left').clip(0, len(x_sorted) - 1).astype(np.intp)
+    return order[idx]
+
+
+def _write_soltab(solset, soltype, axes_names, axes_vals, vals, weights):
+    """
+    Write a new soltab, as losoto's Solset.makeSoltab does (same nodes, attributes and dtypes),
+    without its two extra copies of vals (astype and PyTables' non-contiguous conversion).
+    """
+    assert [len(v) for v in axes_vals] == list(vals.shape) == list(weights.shape)
+    soltab = solset._fisrtAvailSoltabName(soltype)
+    h5 = solset.obj._v_file
+    where = '/' + solset.name + '/' + soltab
+    group = h5.create_group('/' + solset.name, soltab, title=soltype)
+    group._v_attrs['parmdb_type'] = ''
+    for axis_name, axis_vals in zip(axes_names, axes_vals):
+        h5.create_array(where, axis_name, obj=np.array(axis_vals))
+    val = h5.create_array(where, 'val', obj=_contiguous(vals, np.float64), atom=tables.Float64Atom())
+    weight = h5.create_array(where, 'weight', obj=_contiguous(weights, np.float64), atom=tables.FloatAtom())
+    axes_attr = ','.join(axes_names).encode()
+    val.attrs['AXES'] = axes_attr
+    weight.attrs['AXES'] = axes_attr
+
+
+# --------------------------------------------------------------------------------------------------
+# merging class
+# --------------------------------------------------------------------------------------------------
 
 class MergeH5:
     """Merge multiple h5 tables"""
 
+    # possible solution axes in the order used internally for merging
+    solaxnames = ['pol', 'dir', 'ant', 'freq', 'time']
+
     def __init__(self, h5_out, h5_tables=None, ms_files=None, h5_time_freq=None, freq_res=None, time_res=None,
-                 convert_tec=True, convert_delay=True, merge_all_in_one=False, solset='sol000', filtered_dir=None, no_antenna_crash=None,
-                 freq_concat=None, time_concat=None):
+                 convert_tec=True, convert_delay=True, merge_all_in_one=False, solset='sol000', filtered_dir=None,
+                 no_antenna_crash=None, freq_concat=None, time_concat=None):
         """
         :param h5_out: name of merged output h5 table
         :param h5_tables: h5 tables to merge, can be both list and string
@@ -173,7 +544,7 @@ class MergeH5:
         :param convert_delay: convert delay to phase or not
         :param merge_all_in_one: merge all in one direction
         :param solset: solset name
-        :param filtered_dir: directions to filter (needs to be list with indices)
+        :param filtered_dir: directions to keep (list with indices)
         :param no_antenna_crash: do not crash if antenna tables are not the same between h5s
         :param freq_concat: merging tables with different frequencies
         :param time_concat: merging tables with different time chunks
@@ -188,10 +559,7 @@ class MergeH5:
         self.freq_concat = freq_concat
         self.time_concat = time_concat
         self.filtered_dir = filtered_dir if filtered_dir else None
-        # possible solution axis in order used for our merging script
-        self.solaxnames = ['pol', 'dir', 'ant', 'freq', 'time']
 
-        # Load MS files
         if isinstance(ms_files, list):
             self.ms = ms_files
         elif isinstance(ms_files, str):
@@ -199,7 +567,6 @@ class MergeH5:
         else:
             self.ms = []
 
-        # Load H5 tables
         if isinstance(h5_tables, list):
             self.h5_tables = h5_tables
         elif isinstance(h5_tables, str):
@@ -208,132 +575,16 @@ class MergeH5:
             print('No H5 table given. Using all H5 files in the current folder.')
             self.h5_tables = glob('*.h5')
 
-        # get time and freq axis
-        if type(h5_time_freq) == bool and h5_time_freq == True:
-            if len(self.ms) > 0:
-                print('Ignore MS for time and freq axis, as --h5_time_freq is given.')
-            self.ax_time = array([])
-            self.ax_freq = array([])
-            for h5_name in self.h5_tables:
-                with tables.open_file(h5_name) as h5:
-                    for solset in h5.root._v_groups.keys():
-                        ss = h5.root._f_get_child(solset)
-                        for soltab in ss._v_groups.keys():
-                            st = ss._f_get_child(soltab)
-                            axes = make_utf8(st.val.attrs['AXES']).split(',')
-                            if 'time' in axes:
-                                time = st._f_get_child('time')[:]
-                                self.ax_time = sort(unique(append(self.ax_time, time)))
-                            else:
-                                print('No time axes in ' + h5_name + '/' + solset + '/' + soltab)
-                            if 'freq' in axes:
-                                freq = st._f_get_child('freq')[:]
-                                self.ax_freq = sort(unique(append(self.ax_freq, freq)))
-                            else:
-                                print('No freq axes in ' + h5_name + '/' + solset + '/' + soltab)
-        elif type(h5_time_freq) == str:
-            if len(self.ms) > 0:
-                print('Ignore MS for time and freq axis, as --h5_time_freq is given.')
-            print('Take the time and freq from the following h5 solution file:\n' + h5_time_freq)
-            with tables.open_file(h5_time_freq) as T:
-                self.ax_time = T.root.sol000.phase000.time[:]
-                self.ax_freq = T.root.sol000.phase000.freq[:]
-
-        # use ms files for available information
-        elif len(self.ms) > 0:
-            print('Take the time and freq from the following measurement sets:\n' + '\n'.join(self.ms))
-            self.ax_time = array([])
-            self.ax_freq = array([])
-            for m in self.ms:
-                with ct.taql('SELECT CHAN_FREQ, CHAN_WIDTH FROM ' + os.path.abspath(m) + '::SPECTRAL_WINDOW') as t:
-                    self.ax_freq = append(self.ax_freq, t.getcol('CHAN_FREQ')[0])
-
-                with ct.table(m, ack=False) as t:
-                    self.ax_time = append(self.ax_time, t.getcol('TIME'))
-
-            self.ax_time = array(sorted(unique(self.ax_time)))
-            self.ax_freq = array(sorted(unique(self.ax_freq)))
-
-        # if no ms files, use the longest time and frequency resolution from h5 tables
-        else:
-            print(
-                'No MS or h5 file given for time/freq axis.\nUse frequency and time axis by combining all input h5 tables.')
-            self.ax_time = array([])
-            self.ax_freq = array([])
-            for h5_name in self.h5_tables:
-                with tables.open_file(h5_name) as h5:
-                    for solset in h5.root._v_groups.keys():
-                        ss = h5.root._f_get_child(solset)
-                        for soltab in ss._v_groups.keys():
-                            st = ss._f_get_child(soltab)
-                            axes = make_utf8(st.val.attrs['AXES']).split(',')
-                            if 'time' in axes:
-                                time = st._f_get_child('time')[:]
-                                self.ax_time = sort(unique(append(self.ax_time, time)))
-                            else:
-                                print('No time axes in ' + h5_name + '/' + solset + '/' + soltab)
-                            if 'freq' in axes:
-                                freq = st._f_get_child('freq')[:]
-                                self.ax_freq = sort(unique(append(self.ax_freq, freq)))
-                            else:
-                                print('No freq axes in ' + h5_name + '/' + solset + '/' + soltab)
-
-        if time_res is not None:
-            if self.ax_time.min() == self.ax_time.max():
-                print("WARNING: Only one time value in input --> Cannot use `time_res`.")
-            else:
-                self.ax_time = arange(self.ax_time.min(), self.ax_time.max(), time_res)
-
-        if freq_res is not None:
-            if self.ax_freq.min() == self.ax_freq.max():
-                print("WARNING: Only one frequency value in input --> Cannot use `freq_res`.")
-            else:
-                self.ax_freq = arange(self.ax_freq.min(), self.ax_freq.max(), freq_res*1000)
-
-        # get polarization output axis and check number of error and tec tables in merge list
-        self.polarizations, polarizations = [], []
-        self.doublefulljones = False
-        self.tecnum, self.errornum = 0, 0  # to average in case of multiple tables
-        for n, h5_name in enumerate(self.h5_tables):
-            with tables.open_file(h5_name) as h5:
-                if 'phase000' in h5.root.sol000._v_children.keys() \
-                        and 'pol' in make_utf8(h5.root.sol000.phase000.val.attrs["AXES"]).split(','):
-                    polarizations = h5.root.sol000.phase000.pol[:]
-
-                    # having two fulljones solution files to merge --> we will use a matrix multiplication for this type of merge
-                    if len(polarizations) == len(self.polarizations) == 4:
-                        self.doublefulljones = True
-                        self.fulljones_phases = OrderedDict()
-                        self.fulljones_amplitudes = OrderedDict()
-
-                # amplitude-only table (no phase000) with a polarization axis
-                elif 'amplitude000' in h5.root.sol000._v_children.keys() \
-                        and 'pol' in make_utf8(h5.root.sol000.amplitude000.val.attrs["AXES"]).split(','):
-                    polarizations = h5.root.sol000.amplitude000.pol[:]
-
-                # take largest polarization list/array
-                if len(polarizations) > len(self.polarizations):
-                    if type(self.polarizations) == list:
-                        self.polarizations = polarizations
-                    else:
-                        self.polarizations = polarizations.copy()
-
-                if 'tec000' in h5.root.sol000._v_children.keys():
-                    self.tecnum += 1
-                if 'error000' in h5.root.sol000._v_children.keys():
-                    self.errornum += 1
+        self._set_time_freq_axes(h5_time_freq, time_res, freq_res)
+        self._set_polarizations()
 
         if time_concat:
-            self.tecnum=1
-            self.errornum=1
+            self.tecnum = 1
+            self.errornum = 1
 
-        # check if fulljones
-        if len(self.polarizations) == 4:
-            self.fulljones = True
-        elif len(self.polarizations) > 4 or len(self.polarizations) == 3:
+        if len(self.polarizations) > 4 or len(self.polarizations) == 3:
             sys.exit('Output solutions cannot have ' + str(len(self.polarizations)) + ' solutions')
-        else:
-            self.fulljones = False
+        self.fulljones = len(self.polarizations) == 4
 
         print('Output polarization:\n' + str(self.polarizations))
         self.poldim = len(self.polarizations)
@@ -346,82 +597,123 @@ class MergeH5:
         if not self.have_same_antennas and not no_antenna_crash:
             sys.exit('ERROR: Antenna tables are not the same')
 
-        # directions in an ordered dictionary
+        # output directions (name --> coordinates)
         self.directions = OrderedDict()
-        if len(self.directions) > 1 and self.doublefulljones:
-            sys.exit(
-                "ERROR: Merging not compatitable with multiple directions and double fuljones merge")  # TODO: update
+        self._dir_used = {}  # used length of over-allocated direction axes (see _grow_direction_axis)
+
+    def _set_time_freq_axes(self, h5_time_freq, time_res, freq_res):
+        """Output time and frequency axes: from all h5 tables, one h5 table, or the measurement sets."""
+
+        if isinstance(h5_time_freq, bool) and h5_time_freq:
+            if len(self.ms) > 0:
+                print('Ignore MS for time and freq axis, as --h5_time_freq is given.')
+            self.ax_time, self.ax_freq = _combined_time_freq(self.h5_tables)
+        elif isinstance(h5_time_freq, str):
+            if len(self.ms) > 0:
+                print('Ignore MS for time and freq axis, as --h5_time_freq is given.')
+            print('Take the time and freq from the following h5 solution file:\n' + h5_time_freq)
+            with tables.open_file(h5_time_freq) as T:
+                self.ax_time = T.root.sol000.phase000.time[:]
+                self.ax_freq = T.root.sol000.phase000.freq[:]
+        elif len(self.ms) > 0:
+            print('Take the time and freq from the following measurement sets:\n' + '\n'.join(self.ms))
+            self.ax_time = np.array([])
+            ct = _casacore_tables()
+            for ms in self.ms:
+                with ct.table(ms, ack=False) as t:
+                    self.ax_time = np.append(self.ax_time, t.getcol('TIME'))
+            self.ax_time = np.array(sorted(np.unique(self.ax_time)))
+            self.ax_freq = np.array(sorted(np.unique(_ms_freqs(self.ms))))
+        else:
+            print('No MS or h5 file given for time/freq axis.\n'
+                  'Use frequency and time axis by combining all input h5 tables.')
+            self.ax_time, self.ax_freq = _combined_time_freq(self.h5_tables)
+
+        if time_res is not None:
+            if self.ax_time.min() == self.ax_time.max():
+                print("WARNING: Only one time value in input --> Cannot use `time_res`.")
+            else:
+                self.ax_time = np.arange(self.ax_time.min(), self.ax_time.max(), time_res)
+
+        if freq_res is not None:
+            if self.ax_freq.min() == self.ax_freq.max():
+                print("WARNING: Only one frequency value in input --> Cannot use `freq_res`.")
+            else:
+                self.ax_freq = np.arange(self.ax_freq.min(), self.ax_freq.max(), freq_res * 1000)
+
+    def _set_polarizations(self):
+        """Output polarizations (largest set of the inputs) and the number of tec/error tables to average."""
+
+        self.polarizations, polarizations = [], []
+        self.doublefulljones = False
+        self.tecnum, self.errornum = 0, 0
+        for h5_name in self.h5_tables:
+            with tables.open_file(h5_name) as h5:
+                ss = h5.root.sol000
+                soltabs = ss._v_children.keys()
+                if 'phase000' in soltabs and 'pol' in _axes(ss.phase000.val):
+                    polarizations = ss.phase000.pol[:]
+                    # two fulljones solution files --> merge with a matrix multiplication
+                    if len(polarizations) == len(self.polarizations) == 4:
+                        self.doublefulljones = True
+                        self.fulljones_phases = OrderedDict()
+                        self.fulljones_amplitudes = OrderedDict()
+                elif 'amplitude000' in soltabs and 'pol' in _axes(ss.amplitude000.val):
+                    # amplitude-only table with a polarization axis
+                    polarizations = ss.amplitude000.pol[:]
+
+                if len(polarizations) > len(self.polarizations):
+                    self.polarizations = polarizations.copy()
+
+                if 'tec000' in soltabs:
+                    self.tecnum += 1
+                if 'error000' in soltabs:
+                    self.errornum += 1
 
     @property
     def have_same_antennas(self):
         """
-        Compare antenna tables across all H5 files.
-        All antenna tables should be the same.
+        Compare antenna tables across all H5 files (and with the soltabs in each file).
 
-        :return: Boolean indicating whether antennas are the same (True/False).
+        :return: True if all antenna tables are the same.
         """
 
         for i, h5_name1 in enumerate(self.h5_tables):
             with tables.open_file(h5_name1, mode='r') as H_ref:
-                for solset1 in H_ref.root._v_groups.values():
-                    ss1 = solset1
-                    antennas_ref = ss1.antenna[:]
+                for ss1 in H_ref.root._v_groups.values():
+                    antennas_ref = ss1.antenna[:]['name']
 
-                    # Check antennas within the same file
-                    for soltab1 in ss1._v_groups.values():
-                        antennas1 = soltab1.ant[:]
-                        if len(antennas_ref['name']) != len(antennas1) or not array_equal(antennas_ref['name'],
-                                                                                          antennas1):
-                            self._print_antenna_mismatch(h5_name1, solset1._v_name, antennas_ref['name'],
-                                                         soltab1._v_name, antennas1)
+                    for st1 in ss1._v_groups.values():
+                        antennas1 = st1.ant[:]
+                        if len(antennas_ref) != len(antennas1) or not np.array_equal(antennas_ref, antennas1):
+                            print('\n'.join([f'\nMismatch in antenna tables in {h5_name1}',
+                                             f'Antennas from {ss1._v_name}/antenna: {antennas_ref}',
+                                             f'Antennas from {ss1._v_name}/{st1._v_name}/ant: {antennas1}']))
                             return False
 
-                    # Check antennas across other H5 files
                     for h5_name2 in self.h5_tables[i + 1:]:
                         with tables.open_file(h5_name2, mode='r') as H:
-                            for solset2 in H.root._v_groups.values():
-                                antennas2 = solset2.antenna[:]
-                                if len(antennas_ref['name']) != len(antennas2['name']) or not array_equal(
-                                        antennas_ref['name'], antennas2['name']):
-                                    self._print_antenna_mismatch_between_files(h5_name1, h5_name2, antennas_ref['name'],
-                                                                               antennas2['name'])
+                            for ss2 in H.root._v_groups.values():
+                                antennas2 = ss2.antenna[:]['name']
+                                if len(antennas_ref) != len(antennas2) or not np.array_equal(antennas_ref, antennas2):
+                                    print('\n'.join([f'\nMismatch between antenna tables from {h5_name1} and {h5_name2}',
+                                                     f'Antennas from {h5_name1}: {antennas_ref}',
+                                                     f'Antennas from {h5_name2}: {antennas2}']))
                                     return False
         return True
 
-    @staticmethod
-    def _print_antenna_mismatch(h5_name, solset_name, antennas_ref, soltab_name, antennas):
-        """
-        Print a message for antenna mismatch within the same H5 file.
-        """
-        message = '\n'.join([
-            f'\nMismatch in antenna tables in {h5_name}',
-            f'Antennas from {solset_name}/antenna: {antennas_ref}',
-            f'Antennas from {solset_name}/{soltab_name}/ant: {antennas}'
-        ])
-        print(message)
-
-    @staticmethod
-    def _print_antenna_mismatch_between_files(h5_name1, h5_name2, antennas_ref, antennas):
-        """
-        Print a message for antenna mismatch between two H5 files.
-        """
-        message = '\n'.join([
-            f'\nMismatch between antenna tables from {h5_name1} and {h5_name2}',
-            f'Antennas from {h5_name1}: {antennas_ref}',
-            f'Antennas from {h5_name2}: {antennas}'
-        ])
-        print(message)
+    # ---------------------------------------------------------------- reading input tables
 
     def concat(self, values, soltab, axes, ax_name):
         """
-        Concat instead of interpolation
+        Put values on the output time or freq axis without interpolation (for --time_concat/--freq_concat).
 
         :param values: values (phase or amplitude)
         :param soltab: amplitude or phase soltab
-        :param axes: h5 axes (to be concatted)
-        :param ax_name: over time or freq
+        :param axes: input time or freq values
+        :param ax_name: 'time' or 'freq'
 
-        :return: concattenated
+        :return: values on the output axis
         """
 
         if ax_name == 'freq':
@@ -433,44 +725,40 @@ class MergeH5:
 
         shape = list(values.shape)
         shape[self.axes_current.index(ax_name)] = len(axes_new)
-        values_tmp = zeros(shape)
+        values_tmp = np.zeros(shape)
         if 'pol' in self.axes_current and 'amplitude' in soltab:
             values_tmp[get_slices(values_tmp, -1, self.axes_current.index('pol'))] = 1
             values_tmp[get_slices(values_tmp, 0, self.axes_current.index('pol'))] = 1
 
         idx = find_closest_indices(axes, axes_new)
-
         values_tmp[get_slices(values_tmp, idx, self.axes_current.index(ax_name))] = values[:]
 
         return values_tmp
 
     def _unpack_h5(self, st, solset, soltab):
         """
-        Unpack, check, and reorder the values from the h5 table to merge.
+        Read the values of a soltab, check them, and put them on the internal axes order
+        (self.axes_current) and on the output time/freq grid and polarizations.
 
-        :param st: solution table
+        :param st: solution table (losoto)
         :param solset: solset name
         :param soltab: soltab name
 
-        :return: values, time axis, frequency axis
+        :return: values
         """
 
-        # Check if there is a polarization axes
-        if 'pol' in st.getAxesNames():
+        st_axes = st.getAxesNames()
+        sol_type = remove_numbers(st.getType())
+
+        if 'pol' in st_axes:
             print("polarization is in {solset}/{soltab}".format(solset=solset, soltab=soltab))
         else:
             print("polarization is not in {solset}/{soltab}".format(solset=solset, soltab=soltab))
 
-        # Get time axes
         time_axes = st.getAxisValues('time')
+        freq_axes = st.getAxisValues('freq') if 'freq' in st_axes else self.ax_freq
 
-        # Get freq axes
-        if 'freq' in st.getAxesNames():
-            freq_axes = st.getAxisValues('freq')
-        else:
-            freq_axes = self.ax_freq
-
-        # Do checks
+        # checks
         if (self.ax_time[0] > time_axes[-1] or time_axes[0] > self.ax_time[-1]) and (
                 len(time_axes) > 1 and len(self.ax_time) > 1):
             sys.exit("ERROR: Time axes of h5 and MS are not overlapping.\n"
@@ -482,190 +770,154 @@ class MergeH5:
         if float(soltab[-3:]) > 0:
             sys.exit("ERROR: {soltab} does not end on 000".format(soltab=soltab))
         for av in self.axes_final:
-            if av in st.getAxesNames() and st.getAxisLen(av) == 0:
+            if av in st_axes and st.getAxisLen(av) == 0:
                 print("No {av} in {solset}/{soltab}".format(av=av, solset=solset, soltab=soltab))
 
-        if len(st.getAxesNames()) != len(st.getValues()[0].shape):
+        st_values = st.getValues()[0]
+        if len(st_axes) != len(st_values.shape):
             sys.exit('ERROR: Axes ({axlen}) and Value dimensions ({vallen}) are not equal'.format(
-                axlen=len(st.getAxesNames()), vallen=len(st.getValues()[0].shape)))
+                axlen=len(st_axes), vallen=len(st_values.shape)))
 
-        print('Value shape before --> {values}'.format(values=st.getValues()[0].shape))
+        print('Value shape before --> {values}'.format(values=st_values.shape))
 
-        # Reorder and add dir
-        axes_current = [an for an in self.solaxnames if an in st.getAxesNames()]
-        if 'dir' in st.getAxesNames():
-            values = reorderAxes(st.getValues()[0], st.getAxesNames(), axes_current)
+        # reorder to internal axes order, adding a dir axis if missing
+        self.axes_current = [an for an in self.solaxnames if an in st_axes]
+        if 'dir' in st_axes:
+            values = reorderAxes(st_values, st_axes, self.axes_current)
         else:
             print('Add dir axis.')
-            origin_values = st.getValues()[0]
-            if 'dir' not in axes_current:
-                if 'pol' not in axes_current:
-                    axes_current.insert(0, 'dir')
-                else:
-                    axes_current.insert(1, 'dir')
-            values = reorderAxes(origin_values.reshape(origin_values.shape + (1,)), st.getAxesNames() + ['dir'],
-                                 axes_current)
+            self.axes_current.insert(1 if 'pol' in self.axes_current else 0, 'dir')
+            values = reorderAxes(st_values.reshape(st_values.shape + (1,)), st_axes + ['dir'], self.axes_current)
 
-        # current axes for reordering of axes
-        self.axes_current = [an for an in self.solaxnames if an in st.getAxesNames()]
-
-        if 'dir' not in self.axes_current:
-            if 'pol' in self.axes_current:
-                self.axes_current.insert(1, 'dir')
-            else:
-                self.axes_current.insert(0, 'dir')
-
-        # remove invalid values
         values = self.remove_invalid_values(st.getType(), values, self.axes_current)
 
-        if remove_numbers(st.getType()) in {'tec', 'delay'}:
-
-            # Add frequency axis if missing
-            if 'freq' not in st.getAxesNames():
+        # tec and delay --> phase
+        if sol_type in {'tec', 'delay'}:
+            if 'freq' not in st_axes:
                 freq_axis = self.axes_final.index('freq') - len(self.axes_final)
-
-                values = expand_dims(values, axis=freq_axis)
+                values = np.expand_dims(values, axis=freq_axis)
                 self.axes_current.insert(-1, 'freq')
+                values = np.repeat(values, len(self.ax_freq), axis=-2)
 
-                values = append(
-                    *([values] * len(self.ax_freq)),
-                    axis=-2
-                )
-
-            # Prepare frequency reshape once
             freq_shape = [1] * values.ndim
             freq_shape[self.axes_current.index('freq')] = -1
             freq_values = self.ax_freq.reshape(freq_shape)
 
-            converters = {
-                'tec': (self.convert_tec, self.tecphase_conver),
-                'delay': (self.convert_delay, self.delay_conver),
-            }
-
-            do_convert, converter = converters[remove_numbers(st.getType())]
-
-            if do_convert:
-                values = converter(values, freq_values)
+            if sol_type == 'tec' and self.convert_tec:
+                values = self._tec_to_phase(values, freq_values)
+                soltab = 'phase'
+            elif sol_type == 'delay' and self.convert_delay:
+                values = self._delay_to_phase(values, freq_values)
                 soltab = 'phase'
 
-        # expand pol dimensions
-        if self.fulljones:
-            if 'pol' not in self.axes_current:
-                values = self._expand_poldim(values, 4, remove_numbers(soltab), False)
-                self.axes_current.insert(0, 'pol')
-            elif st.getAxisLen('pol') != 4:
-                values = self._expand_poldim(values, 4, remove_numbers(soltab), True)
-        elif 'pol' in self.axes_current and 'pol' in self.axes_final:
-            if st.getAxisLen('pol') > self.phases.shape[0]:
-                self.phases = self._expand_poldim(self.phases, st.getAxisLen('pol'), remove_numbers(soltab), True)
-            elif len(self.polarizations) > st.getAxisLen('pol'):
-                values = self._expand_poldim(values, len(self.polarizations), remove_numbers(soltab), True)
-        elif 'pol' not in self.axes_current and 'pol' in self.axes_final:
-            values = self._expand_poldim(values, len(self.polarizations), remove_numbers(soltab), False)
-            self.axes_current.insert(0, 'pol')
-        elif 'pol' in self.axes_current and 'pol' not in self.axes_final:
-            self.phases = self._expand_poldim(self.phases, st.getAxisLen('pol'), remove_numbers(soltab), False)
-            self.axes_final.insert(0, 'pol')
-        elif 'pol' not in self.axes_current and 'pol' not in self.axes_final and len(
-                self.polarizations) > 0:
-            if len(self.phases.shape) != 5:
-                self.phases = self._expand_poldim(self.phases, len(self.polarizations), remove_numbers(soltab), False)
-                if 'pol' not in self.axes_final:
-                    self.axes_final.insert(0, 'pol')
-            values = self._expand_poldim(values, len(self.polarizations), remove_numbers(soltab), False)
-            self.axes_final.insert(0, 'pol')
+        values = self._match_polarizations(values, st, remove_numbers(soltab))
+
+        interp_freq = not self.freq_concat and sol_type not in ('tec', 'error', 'delay')
+        if not self.time_concat and interp_freq and \
+                len(self.ax_freq) * len(time_axes) < len(self.ax_time) * len(freq_axes):
+            # both are nearest-neighbour selections, so their order does not matter: do the one that
+            # gives the smaller intermediate array (here frequency) first
+            values = self._interp_along_axis(values, freq_axes, self.ax_freq, self.axes_current.index('freq'))
+            values = self._interp_along_axis(values, time_axes, self.ax_time, self.axes_current.index('time'))
+            return values
 
         # time interpolation
         if self.time_concat:
             values = self.concat(values, st.getType(), time_axes, 'time')
         else:
-            values = self._interp_along_axis(values, time_axes, self.ax_time,
-                                             self.axes_current.index('time'))
+            values = self._interp_along_axis(values, time_axes, self.ax_time, self.axes_current.index('time'))
 
         # freq interpolation
         if self.freq_concat:
             values = self.concat(values, st.getType(), freq_axes, 'freq')
-        elif remove_numbers(st.getType()) != 'tec' and remove_numbers(st.getType()) != 'error' and remove_numbers(st.getType()) != 'delay':
-            values = self._interp_along_axis(values, freq_axes, self.ax_freq,
-                                             self.axes_current.index('freq'))
+        elif sol_type not in ('tec', 'error', 'delay'):
+            values = self._interp_along_axis(values, freq_axes, self.ax_freq, self.axes_current.index('freq'))
+
+        return values
+
+    def _match_polarizations(self, values, st, sol_type):
+        """Expand the polarization axis of values (and of the output template) to the output polarizations."""
+
+        npol = len(self.polarizations)
+        has_pol = 'pol' in self.axes_current
+
+        if self.fulljones:
+            if not has_pol:
+                values = self._expand_poldim(values, 4, sol_type, False)
+                self.axes_current.insert(0, 'pol')
+            elif st.getAxisLen('pol') != 4:
+                values = self._expand_poldim(values, 4, sol_type, True)
+        elif has_pol and 'pol' in self.axes_final:
+            if st.getAxisLen('pol') > self.phases.shape[0]:
+                self.phases = self._expand_poldim(self.phases, st.getAxisLen('pol'), sol_type, True)
+            elif npol > st.getAxisLen('pol'):
+                values = self._expand_poldim(values, npol, sol_type, True)
+        elif not has_pol and 'pol' in self.axes_final:
+            values = self._expand_poldim(values, npol, sol_type, False)
+            self.axes_current.insert(0, 'pol')
+        elif has_pol and 'pol' not in self.axes_final:
+            self.phases = self._expand_poldim(self.phases, st.getAxisLen('pol'), sol_type, False)
+            self.axes_final.insert(0, 'pol')
+        elif not has_pol and 'pol' not in self.axes_final and npol > 0:
+            if len(self.phases.shape) != 5:
+                self.phases = self._expand_poldim(self.phases, npol, sol_type, False)
+                if 'pol' not in self.axes_final:
+                    self.axes_final.insert(0, 'pol')
+            values = self._expand_poldim(values, npol, sol_type, False)
+            self.axes_final.insert(0, 'pol')
 
         return values
 
     def _sort_soltabs(self, soltabs):
         """
-        Sort solution tables.
-        This is important to run the steps and add directions according to our algorithm.
+        Group and sort the solution table names in the order in which they are merged.
+        Tables converted to phase (tec/delay) are grouped with the phases, with phase000 first.
 
-        :param soltabs: solutions tables
+        :param soltabs: solution table names
 
-        :return: sorted phase, tec, amplitude, rotation, error tables
+        :return: list of groups of soltab names
         """
 
-        soltabs = set(soltabs)
+        soltabs = sorted(set(soltabs))
+
+        def pick(*types):
+            return [s for s in soltabs if any(t in s for t in types)]
+
+        def by_number(names):
+            return sorted(names, key=lambda x: float(x[-3:]))
+
+        def phase_first(names):
+            return sorted(names, key=lambda x: (x != 'phase000', float(x[-3:])))
+
+        amplitude, rotation, error = by_number(pick('amplitude')), by_number(pick('rotation')), by_number(pick('error'))
         if self.convert_tec and self.convert_delay:
-            tp_phasetec = [li for li in soltabs if 'tec' in li or 'phase' in li or 'delay' in li]
-            tp_amplitude = [li for li in soltabs if 'amplitude' in li]
-            tp_rotation = [li for li in soltabs if 'rotation' in li]
-            tp_error = [li for li in soltabs if 'error' in li]
-            return [sorted(tp_amplitude, key=lambda x: float(x[-3:])),
-                    sorted(tp_rotation, key=lambda x: float(x[-3:])),
-                    sorted(sorted(tp_phasetec), key=lambda x: (x != 'phase000', float(x[-3:]))),
-                    sorted(tp_error, key=lambda x: float(x[-3:]))]
-        elif self.convert_tec: # Currently not used, but in case we want to convert only tec and not delay, we can use this order
-            tp_phasetec = [li for li in soltabs if 'tec' in li or 'phase' in li]
-            tp_delay = [li for li in soltabs if 'delay' in li]
-            tp_amplitude = [li for li in soltabs if 'amplitude' in li]
-            tp_rotation = [li for li in soltabs if 'rotation' in li]
-            tp_error = [li for li in soltabs if 'error' in li]
-            return [sorted(tp_amplitude, key=lambda x: float(x[-3:])),
-                    sorted(tp_rotation, key=lambda x: float(x[-3:])),
-                    sorted(sorted(tp_phasetec), key=lambda x: (x != 'phase000', float(x[-3:]))),
-                    sorted(tp_delay, key=lambda x: float(x[-3:])),
-                    sorted(tp_error, key=lambda x: float(x[-3:]))]
-        elif self.convert_delay: # Currently not used, but in case we want to convert only tec and not delay, we can use this order
-            tp_phasetec = [li for li in soltabs if 'delay' in li or 'phase' in li]
-            tp_tec = [li for li in soltabs if 'tec' in li]
-            tp_amplitude = [li for li in soltabs if 'amplitude' in li]
-            tp_rotation = [li for li in soltabs if 'rotation' in li]
-            tp_error = [li for li in soltabs if 'error' in li]
-            return [sorted(tp_amplitude, key=lambda x: float(x[-3:])),
-                    sorted(tp_rotation, key=lambda x: float(x[-3:])),
-                    sorted(sorted(tp_phasetec), key=lambda x: (x != 'phase000', float(x[-3:]))),
-                    sorted(tp_tec, key=lambda x: float(x[-3:])),
-                    sorted(tp_error, key=lambda x: float(x[-3:]))]
-        else:
-            tp_phase = [li for li in soltabs if 'phase' in li]
-            tp_tec = [li for li in soltabs if 'tec' in li]
-            tp_delay = [li for li in soltabs if 'delay' in li]
-            tp_amplitude = [li for li in soltabs if 'amplitude' in li]
-            tp_rotation = [li for li in soltabs if 'rotation' in li]
-            tp_error = [li for li in soltabs if 'error' in li]
-            return [sorted(tp_phase, key=lambda x: float(x[-3:])),
-                    sorted(tp_tec, key=lambda x: float(x[-3:])),
-                    sorted(tp_delay, key=lambda x: float(x[-3:])),
-                    sorted(tp_amplitude, key=lambda x: float(x[-3:])),
-                    sorted(tp_rotation, key=lambda x: float(x[-3:])),
-                    sorted(tp_error, key=lambda x: float(x[-3:]))]
+            return [amplitude, rotation, phase_first(pick('tec', 'phase', 'delay')), error]
+        if self.convert_tec:
+            return [amplitude, rotation, phase_first(pick('tec', 'phase')), by_number(pick('delay')), error]
+        if self.convert_delay:
+            return [amplitude, rotation, phase_first(pick('delay', 'phase')), by_number(pick('tec')), error]
+        return [by_number(pick('phase')), by_number(pick('tec')), by_number(pick('delay')), amplitude, rotation, error]
 
     def get_allkeys(self):
         """
-        Get all solution sets, solutions tables, and ax names in lists.
-        This returns an order that is optimized for this code.
+        Collect all solsets, soltabs (grouped in merge order), axes and the antennas of the inputs.
         """
 
         self.all_soltabs, self.all_solsets, self.all_axes, self.ant = [], [], [], []
+        self._source_coords = set()  # distinct input direction coordinates (to reserve output directions)
 
         for h5_name in self.h5_tables:
             h5 = h5parm(h5_name)
             for solset in h5.getSolsetNames():
                 self.all_solsets += [solset]
                 ss = h5.getSolset(solset)
+                self._source_coords.update(tuple(map(float, c)) for c in ss.getSou().values())
                 for n, soltab in enumerate(ss.getSoltabNames()):
                     self.all_soltabs += [soltab]
                     st = ss.getSoltab(soltab)
                     self.all_axes += ['/'.join([solset, soltab, an]) for an in st.getAxesNames()]
                     if n == 0:
-                        self.ant = st.getAxisValues('ant')  # check if same for all h5
+                        self.ant = st.getAxisValues('ant')
                     elif list(self.ant) != list(st.getAxisValues('ant')):
                         sys.exit('ERROR: antennas not the same.')
             h5.close()
@@ -676,242 +928,199 @@ class MergeH5:
 
     def _make_template_values(self, soltab):
         """
-        Make template numpy array to fill up during merging.
+        Make the (unity) output arrays that the input solutions are merged into.
 
         :param soltab: solution table name
-        :param st: solution table itself
         """
 
         num_dir = max(len(self.directions), 1)
+        npol = len(self.polarizations)
+        shape = (num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time))
+        pol_shape = (npol,) + shape if npol > 0 else shape
 
-        if 'amplitude' in soltab and len(self.polarizations) > 0:
-            self.amplitudes = ones(
-                (max(len(self.polarizations), 1), num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-            if len(self.polarizations) == 4:
-                self.amplitudes[1, ...] = 0.
-                self.amplitudes[2, ...] = 0.
+        if 'amplitude' in soltab and npol > 0:
+            self.amplitudes = _pol_template(npol, shape, 'amplitude')
         else:
-            self.amplitudes = ones((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
+            self.amplitudes = _full(shape)
 
-        if 'phase' in soltab and len(self.polarizations) > 0:
-            self.phases = zeros(
-                (max(len(self.polarizations), 1), num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-        elif 'rotation' in soltab:
-            self.phases = zeros((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-        else:
-            self.phases = zeros((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
+        self.phases = np.zeros(pol_shape if 'phase' in soltab else shape)
 
-        if 'tec' in soltab and not self.convert_tec and len(self.polarizations) > 0:
-            self.tec = zeros(
-                (max(len(self.polarizations), 1), num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-        elif 'tec' in soltab and not self.convert_tec:
-            self.tec = zeros((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-
-        if 'delay' in soltab and not self.convert_delay and len(self.polarizations) > 0:
-            self.delay = zeros(
-                (max(len(self.polarizations), 1), num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-        elif 'delay' in soltab and not self.convert_delay:
-            self.delay = zeros((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-
-        if 'error' in soltab and len(self.polarizations) > 0:
-            self.error = zeros(
-                (max(len(self.polarizations), 1), num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-        elif 'error' in soltab:
-            self.error = zeros((num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
-
-        if self.doublefulljones:
-            self.fullgains = ones((4, num_dir, len(self.ant), len(self.ax_freq), len(self.ax_time)))
+        if 'tec' in soltab and not self.convert_tec:
+            self.tec = np.zeros(pol_shape)
+        if 'delay' in soltab and not self.convert_delay:
+            self.delay = np.zeros(pol_shape)
+        if 'error' in soltab:
+            self.error = np.zeros(pol_shape)
 
         self.n = len(self.directions)  # direction number reset
+        self._dir_used = {}
+        self._reserve_directions()
 
         return self
 
-    def tecphase_conver(self, tec, freqs):
-        """
-        convert tec to phase --> See Equation 1 from Sweijen et al. 2022
-
-        :param tec: TEC
-        :param freqs: frequencies
-
-        :return: tec phase converted values
-        """
-
+    def _tec_to_phase(self, tec, freqs):
+        """Convert TEC to phase (Eq. 1 of Sweijen et al. 2022)."""
         self.has_converted_tec = True
+        return TEC_TO_PHASE * tec / freqs
 
-        return -8.44797245e9 * tec / freqs
-
-    def delay_conver(self, delay, freqs):
-        """
-        convert delay to phase
-
-        :param delay: delay
-        :param freqs: frequencies
-
-        :return: phase values
-        """
-
+    def _delay_to_phase(self, delay, freqs):
+        """Convert delay to phase."""
         self.has_converted_delay = True
-
-        return 2 * pi * delay * freqs
+        return 2 * np.pi * delay * freqs
 
     @staticmethod
     def _interp_along_axis(x, interp_from, interp_to, axis, fill_value='extrapolate'):
         """
-        Interpolate along axis.
+        Nearest-neighbour interpolation of x along axis from interp_from to interp_to.
+        An axis of length 1 is repeated.
 
-        :param x: frequency or time axis. Must be equal to the length of interp_from.
-        :param interp_from: interpolate from this axis.
-        :param interp_to: interpolate to this axis
+        :param x: values. Must have length interp_from along axis.
+        :param interp_from: input axis values
+        :param interp_to: output axis values
         :param axis: interpolation axis
 
         :return: the interpolated result
         """
 
-        # axis with length 1
         if len(interp_from) == 1:
-            new_vals = x
-            for _ in range(len(interp_to) - 1):
-                new_vals = append(new_vals, x, axis=axis)
-        else:
-            if x.shape[axis] != interp_from.shape[0]:
-                sys.exit(f"ERROR: {x.shape[axis]}!={interp_from.shape[0]} during interpolation.\n"
-                         f"Issue related to axes shape mismatch between different h5 input.\n"
-                         f"This can be fixed, with submods/h5_helpers/reset_h5parm_structure.py/fix_h5")
-            interp_vals = interp1d(interp_from, x, axis=axis, kind='nearest', fill_value=fill_value, bounds_error=False)
-            new_vals = interp_vals(interp_to)
-        return new_vals
+            return np.repeat(x, max(len(interp_to), 1), axis=axis)
+
+        if x.shape[axis] != interp_from.shape[0]:
+            sys.exit(f"ERROR: {x.shape[axis]}!={interp_from.shape[0]} during interpolation.\n"
+                     f"Issue related to axes shape mismatch between different h5 input.\n"
+                     f"This can be fixed, with submods/h5_helpers/reset_h5parm_structure.py/fix_h5")
+        if not (isinstance(fill_value, str) and fill_value == 'extrapolate'):
+            from scipy.interpolate import interp1d
+            return interp1d(interp_from, x, axis=axis, kind='nearest', fill_value=fill_value, bounds_error=False)(interp_to)
+
+        if not np.issubdtype(x.dtype, np.inexact):
+            x = x.astype(np.float64)
+        indices = _nearest_indices(interp_from, interp_to)
+        if len(indices) == x.shape[axis] and np.array_equal(indices, np.arange(len(indices))):
+            return x  # already on the output grid
+        return _take(x, indices, axis)
 
     def get_model_h5(self, solset, soltab):
         """
-        Get model (clean) h5 table.
+        Make the output template and output axes for a soltab, from the first input table that has it.
 
         :param solset: solution set name (sol000)
         :param soltab: solution table name
         """
 
-        if '000' in soltab:
+        if '000' not in soltab:
+            return self
 
-            # make template
-            for h5_name in self.h5_tables:
+        for h5_name in self.h5_tables:
+            h5 = h5parm(h5_name)
+            if solset not in h5.getSolsetNames():
+                h5.close()
+                sys.exit('ERROR ' + solset + ' does not exist in ' + h5_name)
+            ss = h5.getSolset(solset)
+            if soltab not in ss.getSoltabNames():
+                h5.close()
+                continue  # use other h5 table with soltab
+            st_axes = ss.getSoltab(soltab).getAxesNames()
+            h5.close()
 
-                h5_to_merge = h5parm(h5_name)
+            # tec/delay converted to phase only get their own template if there is no phase000 to merge into
+            merged_into_phase = ('tec' in soltab and self.convert_tec) or ('delay' in soltab and self.convert_delay)
+            if not merged_into_phase or any(soltab in group and 'phase000' not in group for group in self.all_soltabs):
+                self._make_template_values(soltab)
+                self.axes_final = [an for an in self.solaxnames if an in st_axes]
+                if len(self.polarizations) > 1 and 'pol' not in st_axes:
+                    self.axes_final.insert(0, 'pol')
 
-                if solset not in h5_to_merge.getSolsetNames():
-                    h5_to_merge.close()
-                    sys.exit('ERROR ' + solset + ' does not exist in ' + h5_name)
-                else:
-                    ss = h5_to_merge.getSolset(solset)
-                if soltab not in ss.getSoltabNames():
-                    h5_to_merge.close()
-                    continue  # use other h5 table with soltab
-                else:
-                    st = ss.getSoltab(soltab)
-
-
-                if 'tec' in soltab and self.convert_tec:
-                    for st_group in self.all_soltabs:
-                        if soltab in st_group and ('phase000' not in st_group and 'phase{n}'.format(n=soltab[-3:])):
-                            self._make_template_values(soltab)
-                            self.axes_final = [an for an in self.solaxnames if an in st.getAxesNames()]
-                            if len(self.polarizations) > 1 and 'pol' not in st.getAxesNames():
-                                self.axes_final = ['pol'] + self.axes_final
-                elif 'delay' in soltab and self.convert_delay:
-                    for st_group in self.all_soltabs:
-                        if soltab in st_group and ('phase000' not in st_group and 'phase{n}'.format(n=soltab[-3:])):
-                            self._make_template_values(soltab)
-                            self.axes_final = [an for an in self.solaxnames if an in st.getAxesNames()]
-                            if len(self.polarizations) > 1 and 'pol' not in st.getAxesNames():
-                                self.axes_final = ['pol'] + self.axes_final
-                elif not self.convert_tec or (self.convert_tec and 'tec' not in soltab):
-                    self._make_template_values(soltab)
-                    self.axes_final = [an for an in self.solaxnames if an in st.getAxesNames()]
-                    if len(self.polarizations) > 1 and 'pol' not in st.getAxesNames():
-                        self.axes_final.insert(0, 'pol')
-
-                # add dir if missing
-                if 'dir' not in self.axes_final:
-                    if 'pol' in self.axes_final:
-                        self.axes_final.insert(1, 'dir')
-                    else:
-                        self.axes_final.insert(0, 'dir')
-
-                h5_to_merge.close()
-                break
+            if 'dir' not in self.axes_final:
+                self.axes_final.insert(1 if 'pol' in self.axes_final else 0, 'dir')
+            break
 
         return self
 
     @staticmethod
     def get_number_of_directions(st):
-        """
-        Get number of directions in solution table
-
-        :param st: solution table
-
-        :return: number of directions
-        """
-
+        """Number of directions in a (losoto) solution table."""
         if 'dir' in st.getAxesNames():
-            dir_index = st.getAxesNames().index('dir')
-            return st.getValues()[0].shape[dir_index]
-        else:
-            return 1
+            return st.getAxisLen('dir')
+        return 1
 
     def add_direction(self, source):
         """
-        Add direction to dictionary
+        Add direction to the (sorted) output directions
 
-        :param source: source direction
+        :param source: {name: coordinates}
         """
-
         self.directions.update(source)
         self.directions = OrderedDict(sorted(self.directions.items()))
-
         return self
 
     @staticmethod
     def remove_invalid_values(soltab, values, axlist):
         """
-        Correct invalid values in tables (infinite, nan).
+        Replace invalid values (inf, nan): phases by 0 and (diagonal) amplitudes by 1.
+        Zero diagonal amplitudes are also set to 1.
 
-        Only finite values allowed.
-
-        :param soltab: solution table name
+        :param soltab: solution table type/name
         :param values: numpy array values
         :param axlist: list with axes
 
         :return: new values
         """
 
-        if 'phase' in soltab or 'tec' in soltab or 'delay' in soltab or 'error' in soltab:
-            values[~isfinite(values)] = 0.
+        def not_finite(v):
+            return ~np.isfinite(v)
+
+        def not_finite_or_zero(v):
+            return ~np.isfinite(v) | (v == 0.)
+
+        pol_axis = axlist.index('pol') if 'pol' in axlist else None
+        if any(t in soltab for t in ('phase', 'tec', 'delay', 'error')):
+            def fix(block):
+                np.copyto(block, 0., where=not_finite(block))
         elif 'amplitude' in soltab:
-            if 'pol' in axlist:
-                if axlist.index('pol') == 0:
-                    values[(~isfinite(values))] = 0.
-                    values[0, ...][(~isfinite(values[0, ...])) | (values[0, ...] == 0.)] = 1.
-                    values[-1, ...][(~isfinite(values[-1, ...])) | (values[-1, ...] == 0.)] = 1.
-                elif axlist.index('pol') - len(axlist) == -1:
-                    values[(~isfinite(values))] = 0.
-                    values[..., 0][(~isfinite(values[..., 0])) | (values[..., 0] == 0.)] = 1.
-                    values[..., -1][(~isfinite(values[..., -1])) | (values[..., -1] == 0.)] = 1.
-                else:
-                    sys.exit('ERROR: polarization found at unexpected axis ' + str(axlist))
+            if pol_axis is None:
+                def fix(block):
+                    np.copyto(block, 1., where=not_finite_or_zero(block))
+            elif pol_axis in (0, len(axlist) - 1):
+                def fix(block):  # off-diagonals: invalid -> 0; diagonals (first and last pol): invalid or 0 -> 1
+                    np.copyto(block, 0., where=not_finite(block))
+                    for pol in (0, -1):
+                        diagonal = block[pol, ...] if pol_axis == 0 else block[..., pol]
+                        np.copyto(diagonal, 1., where=not_finite_or_zero(diagonal))
             else:
-                values[(~isfinite(values)) | (values == 0.)] = 1.
+                sys.exit('ERROR: polarization found at unexpected axis ' + str(axlist))
+        else:
+            return values
+
+        # one pass over cache-sized blocks (elementwise, so the same result as whole-array passes)
+        split = _block_axis(values.shape, skip=pol_axis)
+        if split is None or values.size < 1_000_000:
+            fix(values)
+        else:
+            nblocks = max(2 * _nthreads(), -(-values.nbytes // (1024 ** 2)))
+
+            def fix_block(s):
+                index = [slice(None)] * values.ndim
+                index[split] = s
+                fix(values[tuple(index)])
+
+            _run_parallel(fix_block, _slices(values.shape[split], nblocks))
 
         return values
 
     @staticmethod
     def _expand_poldim(values, dim_pol, type, haspol):
         """
-        Add extra polarization dimensions
+        Give values a (leading) polarization axis of length dim_pol.
+        Values without polarization are copied to all (diagonal) polarizations; values with 1 or 2
+        polarizations are put on the diagonal (XX, YY).
 
         :param values: values which need to get a polarization
-        :param dim_pol: number of dimensions
+        :param dim_pol: number of polarizations
         :param type: phase or amplitude
-        :param haspol: has polarization in input values
+        :param haspol: values already have a (leading) polarization axis
 
-        :return: input values with extra polarization axis
+        :return: values with polarization axis
         """
 
         if dim_pol == 3 or dim_pol > 4:
@@ -923,363 +1132,324 @@ class MergeH5:
             print("Convert matrix to fulljones for merge")
 
         if values.ndim < 5 and not haspol:
-            if type == 'amplitude':
-                values_new = ones((dim_pol,) + values.shape)
-                if dim_pol == 4:
-                    values_new[1, ...] = 0
-                    values_new[2, ...] = 0
-            elif type in ['phase', 'error', 'tec', 'delay']:
-                values_new = zeros((dim_pol,) + values.shape)
-            else:
-                sys.exit('ERROR: Only type in [amplitude, phase] allowed [%s requested].' % str(type))
-            for i in range(dim_pol):
-                if dim_pol == 4:
-                    if i in [0, 3]:
-                        values_new[i, ...] = values
-                else:
-                    values_new[i, ...] = values
-
+            values_new = _pol_template(dim_pol, values.shape, type)
+            for i in ([0, 3] if dim_pol == 4 else range(dim_pol)):
+                _copy_into(values_new[i, ...], values)
         elif values.shape[0] in [1, 2] and dim_pol in [2, 4] and haspol:
-            if type == 'amplitude':
-                values_new = ones((dim_pol,) + values.shape[1:])
-                if dim_pol == 4:
-                    values_new[1, ...] = 0
-                    values_new[2, ...] = 0
-            elif type in ['phase', 'error', 'tec', 'delay']:
-                values_new = zeros((dim_pol,) + values.shape[1:])
-            else:
-                sys.exit('ERROR: Only type in [amplitude, phase] allowed [%s requested].' % str(type))
-            values_new[0, ...] = values[0, ...]
-            if values.shape[0] == 2:
-                values_new[-1, ...] = values[1, ...]
-            elif values.shape[0] == 1:
-                values_new[-1, ...] = values[0, ...]
+            values_new = _pol_template(dim_pol, values.shape[1:], type)
+            _copy_into(values_new[0, ...], values[0, ...])
+            _copy_into(values_new[-1, ...], values[-1, ...])
         else:
             print('WARNING: No pol ax dimension changed.')
             return values
 
         return values_new
 
+    # ---------------------------------------------------------------- merging
+
+    def _resize_direction_axis(self, name, length, fill_value):
+        """Give output array self.<name> room for length directions (the new ones filled with fill_value)."""
+        values = getattr(self, name)
+        dir_index = values.ndim - 4
+        shape = list(values.shape)
+        old_len = values.shape[dir_index]
+        shape[dir_index] = length
+        grown = np.empty(shape, dtype=np.result_type(values.dtype, np.float64))
+        old_part = [slice(None)] * values.ndim
+        old_part[dir_index] = slice(0, old_len)
+        new_part = list(old_part)
+        new_part[dir_index] = slice(old_len, None)
+        split = 0 if dir_index != 0 else 1
+
+        def copy_block(s):
+            index_old, index_new = list(old_part), list(new_part)
+            index_old[split] = index_new[split] = s
+            grown[tuple(index_old)] = values[tuple(index_old)]
+            grown[tuple(index_new)] = fill_value
+
+        _run_parallel(copy_block, _slices(shape[split], 2 * _nthreads()))
+        setattr(self, name, grown)
+
+    def _grow_direction_axis(self, name, fill_value):
+        """
+        Make room for direction self.n in output array self.<name> (new directions are unity gains).
+        The capacity is reserved up front (_reserve_directions) or grows geometrically;
+        _trim_direction_axes cuts it back to the directions used.
+        """
+        values = getattr(self, name)
+        dir_index = values.ndim - 4
+        if dir_index < 0:
+            sys.exit('ERROR: Missing dir axes.')
+        used = self._dir_used.get(name, values.shape[dir_index])
+        if self.n > used:
+            if self.n > values.shape[dir_index]:
+                self._resize_direction_axis(name, max(self.n, 2 * values.shape[dir_index]), fill_value)
+            # (re)set the directions taken into use, as if they were just appended
+            values = getattr(self, name)
+            index = [slice(None)] * values.ndim
+            index[dir_index] = slice(used, self.n)
+            values[tuple(index)] = fill_value
+            self._dir_used[name] = self.n
+
+    def _reserve_directions(self):
+        """
+        Reserve room in the output arrays for all directions the inputs can add (the number of distinct
+        source coordinates), so that the direction axis does not have to grow while merging.
+        Skipped if that does not fit comfortably in the memory budget.
+        """
+        if self.merge_all_in_one or self.filtered_dir or not getattr(self, '_source_coords', None):
+            return
+        capacity = len(self._source_coords | {tuple(map(float, c)) for c in self.directions.values()})
+        arrays = [(name, fill) for name, fill in (('phases', 0.), ('amplitudes', 1.), ('tec', 0.),
+                                                  ('delay', 0.), ('error', 0.))
+                  if isinstance(getattr(self, name, None), np.ndarray) and getattr(self, name).ndim >= 4]
+        nbytes = sum(getattr(self, name).nbytes // getattr(self, name).shape[getattr(self, name).ndim - 4]
+                     for name, _ in arrays) * capacity
+        if nbytes > _settings['memory'] // 2:
+            return
+        for name, fill in arrays:
+            values = getattr(self, name)
+            used = values.shape[values.ndim - 4]
+            if capacity > used:
+                self._resize_direction_axis(name, capacity, fill)
+                self._dir_used[name] = used
+
+    def _trim_direction_axes(self):
+        """Cut the output arrays back to the directions that are used."""
+        for name, used in self._dir_used.items():
+            values = getattr(self, name)
+            dir_index = values.ndim - 4
+            if values.shape[dir_index] > used:
+                index = [slice(None)] * values.ndim
+                index[dir_index] = slice(0, used)
+                setattr(self, name, values[tuple(index)])
+        self._dir_used = {}
+
+    def _is_phase_like(self, sol_type):
+        """Soltab types that are merged into the output phases."""
+        return sol_type in ('phase', 'rotation') or (sol_type == 'tec' and self.convert_tec) \
+            or (sol_type == 'delay' and self.convert_delay)
+
+    def _direction_index(self, source_coords, sol_type, min_distance):
+        """
+        Output direction index for a direction of an input table. A direction with the same (or, with
+        min_distance, a close) coordinates as an existing output direction is merged into it; otherwise
+        a new output direction is added.
+        """
+
+        if self.merge_all_in_one and self.n == 1:
+            print('Merging direction {:f},{:f} with previous direction'.format(*source_coords))
+            if np.abs(self.directions['Dir00'][0]) > 0 and np.abs(self.directions['Dir00'][1]) > 0:
+                self.add_direction({'Dir00': source_coords})  # 0.0 coordinate bug
+                print('Adding new direction {:f},{:f}'.format(*source_coords))
+            return 0
+
+        existing = list(self.directions.values())
+
+        if any(np.array_equal(source_coords, list(sv)) for sv in existing):
+            print('Direction {:f},{:f} already exists. Adding to this direction.'.format(*source_coords))
+            # matching on 5 decimals
+            rounded = [[np.round(c[0], 5), np.round(c[1], 5)] for c in existing]
+            return rounded.index([np.round(source_coords[0], 5), np.round(source_coords[1], 5)])
+
+        distances = coordinate_distances(source_coords, existing) if existing else np.array([])
+        if np.any(distances <= min_distance):
+            idx = int(np.argmin(distances))
+            print('Direction {:f},{:f}'.format(*source_coords) + ' is closer than minimal distance of '
+                  + str(min_distance) + ' to ' + str(existing[idx])
+                  .replace('[', '').replace(']', '').replace('  ', ','))
+            return idx
+
+        # new direction
+        if np.abs(source_coords[0]) > 0 and np.abs(source_coords[1]) > 0:
+            print('Adding new direction {:f},{:f}'.format(*source_coords))
+        idx = self.n
+        self.add_direction({'Dir{:02d}'.format(self.n): source_coords})
+        if not self.merge_all_in_one:
+            self.n += 1
+        if self.n > 1:
+            if self._is_phase_like(sol_type):
+                self._grow_direction_axis('phases', 0.)
+            elif sol_type == 'amplitude':
+                self._grow_direction_axis('amplitudes', 1.)
+            elif sol_type in ('tec', 'delay', 'error'):
+                self._grow_direction_axis(sol_type, 0.)
+            else:
+                sys.exit(f'ERROR: Unknown solution type combinations --- {sol_type} --- '
+                         f'convert_tec: {self.convert_tec} --- convert_delay: {self.convert_delay}')
+        return idx
+
+    def _combine(self, name, combine, values, idx, st, h5_name, fulljones_done):
+        """
+        Combine values of one input direction into output array self.<name> (phases: add, amplitudes: multiply).
+
+        :return: updated fulljones_done flag (tracks the merge order for diagonal x full-Jones products)
+        """
+
+        out = getattr(self, name)
+
+        if self.doublefulljones:  # store for the matrix multiplication later
+            stored = self.fulljones_phases if name == 'phases' else self.fulljones_amplitudes
+            stored.update({h5_name: values})
+
+        elif self.fulljones:
+            if 'pol' in st.getAxesNames() and not fulljones_done:
+                if st.getAxisLen('pol') == 4:
+                    out[1, idx, ...] = combine(out[0, idx, ...], values[1, ...])  # Axx * Bxy
+                    out[2, idx, ...] = combine(out[-1, idx, ...], values[2, ...])  # Ayy * Byx
+                    fulljones_done = True
+                    print(diagfull_math)
+            elif fulljones_done:
+                out[1, idx, ...] = combine(out[1, idx, ...], values[-1, ...])  # Axy * Byy
+                out[2, idx, ...] = combine(out[2, idx, ...], values[0, ...])  # Ayx * Bxx
+                print(fulldiag_math)
+
+            out[0, idx, ...] = combine(out[0, idx, ...], values[0, ...])  # Axx * Bxx
+            out[-1, idx, ...] = combine(out[-1, idx, ...], values[-1, ...])  # Ayy * Byy
+
+        else:
+            _inplace(combine, out[:, idx, ...] if 'pol' in self.axes_current else out[idx, ...], values)
+            print(diagdiag_math)
+
+        return fulljones_done
+
     def merge_tables(self, solset=None, soltab=None, min_distance=0.):
         """
-        Merge solution files
+        Merge one soltab of all input files into the output arrays.
 
         :param solset: solution set name
         :param soltab: solution table name
+        :param min_distance: directions closer than this (degrees) are merged
         """
 
-        # flag necessary to track merge order (important because of matrix commutations)
-        fulljones_done = False
+        fulljones_done = False  # merge order matters for matrix products
 
-        # loop over all tables
-        for h5num, h5_name in enumerate(self.h5_tables):
-
+        def load(h5_name):
+            """All HDF5 reads for one input table (done in a background thread while the previous one merges)."""
             h5 = h5parm(h5_name)
-            if solset not in h5.getSolsetNames():
+            try:
+                if solset not in h5.getSolsetNames() or soltab not in h5.getSolset(solset).getSoltabNames():
+                    return h5_name, None, None
+                ss = h5.getSolset(solset)
+                return h5_name, _SoltabSnapshot(ss.getSoltab(soltab)), ss.getSou()
+            finally:
                 h5.close()
+
+        loaded = _prefetch(load, self.h5_tables, lambda r: _ahead_for(r[1].nbytes) if r[1] is not None else 1)
+        for h5_name, st, dirs in loaded:
+            if st is None:
                 continue
 
-            ss = h5.getSolset(solset)
-
-            if soltab not in ss.getSoltabNames():
-                h5.close()
-                continue
-
-            st = ss.getSoltab(soltab)
+            sol_type = st.getType()
 
             print('Solution table from {table}'.format(table=h5_name.split('/')[-1]))
-            num_dirs = self.get_number_of_directions(st)  # number of directions
+            num_dirs = self.get_number_of_directions(st)
             print('This table has {dircount} direction(s)'.format(dircount=num_dirs))
 
-            # get values from h5 file
             table_values = self._unpack_h5(st, solset, soltab)
 
-            for dir_idx in range(num_dirs):  # loop over all directions in h5
+            if 'dir' in list(dirs.keys())[0].lower() and list(dirs.keys())[0][-1].isnumeric():
+                dirs = OrderedDict(sorted(dirs.items()))
 
-                if self.filtered_dir != None:
-                    if len(self.filtered_dir) > 0 and dir_idx not in self.filtered_dir:
-                        continue
+            for dir_idx in range(num_dirs):
 
-                # different axes if pol in output
-                if 'pol' in self.axes_final:
-                    values = table_values[:, dir_idx, ...]
-                else:
-                    values = table_values[dir_idx, ...]
+                if self.filtered_dir is not None and len(self.filtered_dir) > 0 and dir_idx not in self.filtered_dir:
+                    continue
 
-                # get source coordinates
-                dirs = ss.getSou()
-                if 'dir' in list(dirs.keys())[0].lower() and list(dirs.keys())[0][-1].isnumeric():
-                    dirs = OrderedDict(sorted(dirs.items()))
-                elif len(dirs) > 1 and (
-                        sys.version_info.major == 2 or (sys.version_info.major == 3 and sys.version_info.minor < 6)):
-                    print(
-                        'WARNING: Order of source directions from h5 table might not be ordered. This is an old Python issue.'
-                        '\nSuggest to switch to Python 3.6 or higher')
-
-                # coordinate list
+                values = table_values[:, dir_idx, ...] if 'pol' in self.axes_final else table_values[dir_idx, ...]
                 source_coords = dirs[list(dirs.keys())[dir_idx]]
+                idx = self._direction_index(source_coords, sol_type, min_distance)
 
-                if self.merge_all_in_one and self.n == 1:
-                    idx = 0
-                    print('Merging direction {:f},{:f} with previous direction'.format(*source_coords))
-                    if abs(self.directions['Dir00'][0]) > 0 and abs(self.directions['Dir00'][1]) > 0:
-                        self.add_direction({'Dir00': source_coords})  # 0.0 coordinate bug
-                        print('Adding new direction {:f},{:f}'.format(*source_coords))
-                elif any([array_equal(source_coords, list(sv)) for sv in self.directions.values()]):
-                    # Direction already exists, add to the existing solutions.
-                    print('Direction {:f},{:f} already exists. Adding to this direction.'.format(*source_coords))
-                    # Matching on 5 decimals rounding
-                    idx = list([[round(l[0], 5), round(l[1], 5)] for l in self.directions.values()]). \
-                        index([round(source_coords[0], 5), round(source_coords[1], 5)])
-                elif any([coordinate_distance(source_coords, list(sv)) <= min_distance for sv in
-                          self.directions.values()]):
-                    # Direction closer than minimal allowed distance.
-                    md = 999
-                    for i, d in enumerate(self.directions.values()):
-                        if coordinate_distance(source_coords, list(d)) < md:
-                            md = coordinate_distance(source_coords, list(d))
-                            idx = i
-                    print('Direction {:f},{:f}'.format(*source_coords) + ' is closer than minimal distance of '
-                          + str(min_distance) + ' to ' + str(list(self.directions.values())[idx])
-                          .replace('[', '').replace(']', '').replace('  ', ','))
-
-                else:  # new direction
-                    if abs(source_coords[0]) > 0 and abs(source_coords[1]) > 0:
-                        print('Adding new direction {:f},{:f}'.format(*source_coords))
-                    idx = self.n
-                    self.add_direction({'Dir{:02d}'.format(self.n): source_coords})
-                    if not self.merge_all_in_one:
-                        self.n += 1
-                    if self.n > 1:  # for self.n==1 --> dont have to do anything
-                        if (st.getType() in ['tec', 'phase', 'rotation'] and self.convert_tec) \
-                                or (st.getType() in ['phase', 'rotation'] and not self.convert_tec and not self.convert_delay) \
-                                or (st.getType() == 'delay' and self.convert_delay):
-                            shape = list(self.phases.shape)
-                            dir_index = self.phases.ndim - 4
-                            if dir_index < 0:
-                                sys.exit('ERROR: Missing dir axes.')
-                            if self.n > shape[dir_index]:
-                                shape[dir_index] = 1
-                                self.phases = append(self.phases, zeros(shape),
-                                                     axis=dir_index)  # add clean phase to merge with
-                        elif st.getType() == 'amplitude':
-                            shape = list(self.amplitudes.shape)
-                            dir_index = self.amplitudes.ndim - 4
-                            if dir_index < 0:
-                                sys.exit('ERROR: Missing dir axes.')
-                            if self.n > shape[dir_index]:
-                                shape[dir_index] = 1
-                                self.amplitudes = append(self.amplitudes, ones(shape),
-                                                         axis=dir_index)  # add clean gain to merge with
-                        elif st.getType() == 'tec' and not self.convert_tec:
-                            shape = list(self.tec.shape)
-                            dir_index = self.tec.ndim - 4
-                            if dir_index < 0:
-                                sys.exit('ERROR: Missing dir axes.')
-                            if self.n > shape[dir_index]:
-                                shape[dir_index] = 1
-                                self.tec = append(self.tec, zeros(shape),
-                                                  axis=dir_index)  # add clean phase to merge with
-                        elif st.getType() == 'delay' and not self.convert_delay:
-                            shape = list(self.delay.shape)
-                            dir_index = self.delay.ndim - 4
-                            if dir_index < 0:
-                                sys.exit('ERROR: Missing dir axes.')
-                            if self.n > shape[dir_index]:
-                                shape[dir_index] = 1
-                                self.delay = append(self.delay, zeros(shape),
-                                                     axis=dir_index)  # add clean delay to merge with
-                        elif st.getType() == 'error':
-                            dir_index = self.error.ndim - 4
-                            if dir_index < 0:
-                                sys.exit('ERROR: Missing dir axes.')
-                            if self.n > shape[dir_index]:
-                                shape[dir_index] = 1
-                                self.error = append(self.error, zeros(shape),
-                                                    axis=dir_index)  # add clean phase to merge with
-                        else:
-                            sys.exit(f'ERROR: Unknown solution type combinations --- {st.getType()} --- convert_tec: {self.convert_tec} --- convert_delay: {self.convert_delay}')
-
-                # Add the solution table axis --> tec, phase, rotation, amplitude, or error
-                if (st.getType() == 'tec' and self.convert_tec) or (st.getType() == 'delay' and self.convert_delay) or st.getType() == 'phase' or st.getType() == 'rotation':
-
-                    # add values
-                    if self.fulljones and not self.doublefulljones:
-
-                        if 'pol' in st.getAxesNames() and not fulljones_done:
-                            if st.getAxisLen('pol') == 4:
-                                self.phases[1, idx, ...] = self.phases[0, idx, ...] + values[
-                                    1, ...]  # Axx * Bxy
-                                self.phases[2, idx, ...] = self.phases[-1, idx, ...] + values[
-                                    2, ...]  # Ayy * Byx
-                                fulljones_done = True
-                                print(diagfull_math)
-
-                        elif fulljones_done:
-                            self.phases[1, idx, ...] += values[-1, ...]  # Axy * Byy
-                            self.phases[2, idx, ...] += values[0, ...]  # Ayx * Bxx
-                            print(fulldiag_math)
-
-                        self.phases[0, idx, ...] += values[0, ...]  # Axx * Bxx
-                        self.phases[-1, idx, ...] += values[-1, ...]  # Ayy * Byy
-
-                    elif not self.doublefulljones:
-                        if 'pol' in self.axes_current:
-                            self.phases[:, idx, ...] += values[:, ...]
-                        else:
-                            self.phases[idx, ...] += values[...]
-                        print(diagdiag_math)
-
-                    elif self.doublefulljones:  # save table for in later double fulljones merge
-                        self.fulljones_phases.update({h5_name: values})
-
-                    else:
-                        sys.exit("ERROR: Broken code. Should not be here.")
-
-                elif st.getType() == 'tec' and not self.convert_tec:
-
-                    # add values
+                if self._is_phase_like(sol_type):
+                    fulljones_done = self._combine('phases', np.add, values, idx, st, h5_name, fulljones_done)
+                elif sol_type == 'amplitude':
+                    fulljones_done = self._combine('amplitudes', np.multiply, values, idx, st, h5_name, fulljones_done)
+                elif sol_type in ('tec', 'delay', 'error'):
+                    # tec and error are averaged over the input tables, delay is summed
+                    norm = {'tec': max(self.tecnum, 1), 'error': max(self.errornum, 1), 'delay': 1}[sol_type]
+                    out = getattr(self, sol_type)
                     if len(self.polarizations) > 0:
-                        # average tec
-                        self.tec[:, idx, ...] += values[:, ...] / max(self.tecnum, 1)
+                        out[:, idx, ...] += values[:, ...] / norm
                     else:
-                        # average tec
-                        self.tec[idx, ...] += values[...] / max(self.tecnum, 1)
+                        out[idx, ...] += values[...] / norm
 
-                elif st.getType() == 'delay' and not self.convert_delay:
-
-                    # add values
-                    if len(self.polarizations) > 0:
-                        # average delay
-                        self.delay[:, idx, ...] += values[:, ...]
-                    else:
-                        # average delay
-                        self.delay[idx, ...] += values[...]
-
-                elif st.getType() == 'error':
-
-                    # add values
-                    if len(self.polarizations) > 0:
-                        # average error
-                        self.error[:, idx, ...] += values[:, ...] / max(self.errornum, 1)
-                    else:
-                        # average error
-                        self.error[idx, ...] += values[...] / max(self.errornum, 1)
-
-
-                elif st.getType() == 'amplitude':
-
-                    # add values
-                    if self.fulljones and not self.doublefulljones:
-
-                        if 'pol' in st.getAxesNames() and not fulljones_done:
-                            if st.getAxisLen('pol') == 4:
-                                self.amplitudes[1, idx, ...] = self.amplitudes[0, idx, ...] * values[
-                                    1, ...]  # Axx * Bxy
-                                self.amplitudes[2, idx, ...] = self.amplitudes[-1, idx, ...] * values[
-                                    2, ...]  # Ayy * Byx
-                                fulljones_done = True
-                                print(diagfull_math)
-
-                        elif fulljones_done:
-                            self.amplitudes[1, idx, ...] *= values[-1, ...]  # Axy * Byy
-                            self.amplitudes[2, idx, ...] *= values[0, ...]  # Ayx * Bxx
-                            print(fulldiag_math)
-
-                        self.amplitudes[0, idx, ...] *= values[0, ...]  # Axx * Bxx
-                        self.amplitudes[-1, idx, ...] *= values[-1, ...]  # Ayy * Byy
-
-                    elif not self.doublefulljones:
-                        if 'pol' in self.axes_current:
-                            self.amplitudes[:, idx, ...] *= values[:, ...]
-                        else:
-                            self.amplitudes[idx, ...] *= values[...]
-                        print(diagdiag_math)
-
-                    elif self.doublefulljones:  # save table for doublefulljones merge
-                        self.fulljones_amplitudes.update({h5_name: values})
-
-                    else:
-                        sys.exit("ERROR: Broken code. Should not be here.")
-
-            h5.close()
-
+        self._trim_direction_axes()
         return self
 
     def matrix_multiplication(self):
         """
-        Matrix multiplication for double fulljones matrices
+        Matrix multiplication for double fulljones merges
         """
 
         def reshape_dir(arr):
-            """
-            Reshape with dir in it
-            """
+            """Add a dir axis after the pol axis."""
             shape = list(arr.shape)
             shape.insert(1, 1)
             return arr.reshape(shape)
 
         print(doublefulljones_math)
 
-        tables = []
-        for h5, t in self.fulljones_phases.items():
-            if h5 in self.fulljones_amplitudes.keys():
-                tables.append(self.fulljones_amplitudes[h5].astype(complex128) * exp(t * 1j))
-            else:
-                out = exp(t * 1j)
-                out[1] = 0.
-                out[2] = 0.
-                tables.append(out)
-
         pol_ax = self.axes_final.index('pol')
-        output_table = self.amplitudes.astype(complex128) * exp(self.phases * 1j)
+        if pol_ax != 0:
+            sys.exit('ERROR: double fulljones merge error --> polarization axis is not 0')
         print("Calculating...")
 
-        # Set template matrix
-        Axx = take(output_table, indices=[0], axis=pol_ax)
-        Axy = zeros(Axx.shape).astype(complex128)
-        Ayx = zeros(Axx.shape).astype(complex128)
-        Ayy = take(output_table, indices=[3], axis=pol_ax)
+        inputs = [(phase, self.fulljones_amplitudes.get(h5)) for h5, phase in self.fulljones_phases.items()]
+        out_shape = np.broadcast_shapes(self.phases.shape, self.amplitudes.shape)
+        phases_out, amplitudes_out = np.empty(out_shape), np.empty(out_shape)
 
-        # Looping over tables to construct output
-        for n, input_table in enumerate(tables):
-            Bxx = reshape_dir(take(input_table, indices=[0], axis=pol_ax))
-            Bxy = reshape_dir(take(input_table, indices=[1], axis=pol_ax))
-            Byx = reshape_dir(take(input_table, indices=[2], axis=pol_ax))
-            Byy = reshape_dir(take(input_table, indices=[3], axis=pol_ax))
+        def multiply(s):
+            """Jones products for the time slice s (every operation is elementwise, so slicing is exact)."""
+            jones_tables = []
+            for phase, amplitude in inputs:
+                if amplitude is not None:
+                    jones_tables.append(amplitude[..., s].astype(np.complex128) * np.exp(phase[..., s] * 1j))
+                else:
+                    out = np.exp(phase[..., s] * 1j)
+                    out[1] = 0.
+                    out[2] = 0.
+                    jones_tables.append(out)
+            output_table = self.amplitudes[..., s].astype(np.complex128) * np.exp(self.phases[..., s] * 1j)
 
-            # Necessary to make sure Axx, .. Ayy are not overwritten during calculations
-            nAxx = Axx * Bxx + Axy * Byx
-            nAxy = Axy * Byy + Axx * Bxy
-            nAyx = Ayx * Bxx + Ayy * Byx
-            nAyy = Ayy * Byy + Ayx * Bxy
+            Axx = np.take(output_table, indices=[0], axis=pol_ax)
+            Axy = np.zeros(Axx.shape).astype(np.complex128)
+            Ayx = np.zeros(Axx.shape).astype(np.complex128)
+            Ayy = np.take(output_table, indices=[3], axis=pol_ax)
 
-            # Set final new values
-            Axx = nAxx.copy()
-            Axy = nAxy.copy()
-            Ayx = nAyx.copy()
-            Ayy = nAyy.copy()
+            for input_table in jones_tables:
+                Bxx, Bxy, Byx, Byy = (reshape_dir(np.take(input_table, indices=[i], axis=pol_ax)) for i in range(4))
+                Axx, Axy, Ayx, Ayy = (Axx * Bxx + Axy * Byx,
+                                      Axy * Byy + Axx * Bxy,
+                                      Ayx * Bxx + Ayy * Byx,
+                                      Ayy * Byy + Ayx * Bxy)
 
-        print('Done\n')
-
-        # Construct final output matrix
-        if pol_ax == 0:
             output_table[0, ...] = Axx
             output_table[1, ...] = Axy
             output_table[2, ...] = Ayx
             output_table[3, ...] = Ayy
-        else:
-            sys.exit('ERROR: double fulljones merge error --> polarization axis is not 0')
 
-        # Convert output matrix to phases and amplitudes
-        self.phases = angle(output_table)
-        self.amplitudes = abs(output_table)
+            phases_out[..., s] = np.angle(output_table)
+            amplitudes_out[..., s] = np.abs(output_table)
+
+        ntime = self.phases.shape[-1]
+        if all(arr.shape[-1] == ntime for phase, amplitude in inputs for arr in (phase, amplitude) if arr is not None) \
+                and self.amplitudes.shape[-1] == ntime:
+            _run_parallel(multiply, _slices(ntime, 4 * _nthreads()))
+        else:
+            multiply(slice(None))
+
+        print('Done\n')
+
+        self.phases = phases_out
+        self.amplitudes = amplitudes_out
 
         return self
 
+    # ---------------------------------------------------------------- writing the output
+
     def _DP3_order(self, soltab):
         """
-        Reorder the axes in the same way as DP3 output because that is needed for other LOFAR software
+        Reorder the output arrays to the DP3 axes order (needed by other LOFAR software)
 
         :param soltab: Solution table
 
@@ -1296,68 +1466,34 @@ class MergeH5:
             DP3_axes = []
 
         if 'phase' in soltab or ('tec' in soltab and self.convert_tec) or ('delay' in soltab and self.convert_delay):
-            self.phases = reorderAxes(self.phases, self.axes_final, DP3_axes)
+            name = 'phases'
         elif 'amplitude' in soltab:
-            self.amplitudes = reorderAxes(self.amplitudes, self.axes_final, DP3_axes)
-        elif 'tec' in soltab and not self.convert_tec:
-            self.tec = reorderAxes(self.tec, self.axes_final, DP3_axes)
-        elif 'delay' in soltab and not self.convert_delay:
-            self.delay = reorderAxes(self.delay, self.axes_final, DP3_axes)
-        elif 'error' in soltab:
-            self.error = reorderAxes(self.error, self.axes_final, DP3_axes)
+            name = 'amplitudes'
+        elif 'tec' in soltab or 'delay' in soltab or 'error' in soltab:
+            name = next(t for t in ('tec', 'delay', 'error') if t in soltab)
+        else:
+            return DP3_axes
+        setattr(self, name, reorderAxes(getattr(self, name), self.axes_final, DP3_axes))
 
         return DP3_axes
 
-    def reorder_directions(self):
-        """
-        This method will be called when the user is using Python 2, as there was a bug in the direction that can be resolved
-        with this extra step.
-        """
-
-        H = tables.open_file(self.h5name_out, 'r+')
-        for solset in H.root._v_groups.keys():
-            ss = H.root._f_get_child(solset)
-            # Not needed if only 1 source
-            if len(ss.source[:]) == 1:
-                H.close()
-                return self
-            # Problem when source table is empty
-            elif len(ss.source[:]) == 0:
-                H.close()
-                sys.exit('ERROR: No sources in output table ' + '/'.join([solset, 'source']))
-            # No reordering needed
-            elif all(ss.source[:]['name'] == ss._f_get_child(list(ss._v_groups.keys())[0]).dir[:]):
-                H.close()
-                return self
-            # Reordering needed
-            else:
-                sources = array(sort(ss.source[:]), dtype=[('name', 'S128'), ('dir', '<f4', (2,))])
-                overwrite_table(H, solset, 'source', sources)
-                for soltab in ss._v_groups.keys():
-                    st = ss._f_get_child(soltab)
-                    st.dir._f_remove()
-                    H.create_array(st, 'dir', array(sources['name'], dtype='|S5'))
-        H.close()
-        return self
-
     def reduce_memory_source(self):
         """
-        Store the data in 136 bytes per directions.
-        Python 3 saves it automatically in more than that number (for yet some unknown reason).
+        Store the source table in 136 bytes per direction
+        (Python 3 otherwise stores it with more bytes).
         """
 
-        T = tables.open_file(self.h5name_out, 'r+')
-        for solset in T.root._v_groups.keys():
-            ss = T.root._f_get_child(solset)
-            if ss.source[:][0].nbytes > 140:
-                overwrite_table(T, solset, 'source', ss.source[:])
-        T.close()
+        with tables.open_file(self.h5name_out, 'r+') as T:
+            for solset in T.root._v_groups.keys():
+                ss = T.root._f_get_child(solset)
+                if ss.source[:][0].nbytes > 140:
+                    overwrite_table(T, solset, 'source', ss.source[:])
         return self
 
     @staticmethod
     def keep_new_sources(current_sources, new_sources):
         """
-        Remove sources from new_sources that are already in current_sources
+        Remove sources from new_sources that are already in current_sources (by name or by coordinates)
 
         :param current_sources: current sources that need to be compared with new_sources
         :param new_sources: new sources to be add
@@ -1371,30 +1507,29 @@ class MergeH5:
         del_index = []
         for coor in current_sources_coor:
             for n, source in enumerate(new_sources):
-                if round(coor[0], 5) == round(source[1][0], 5) and round(coor[1], 5) == round(source[1][1], 5):
+                if np.round(coor[0], 5) == np.round(source[1][0], 5) and np.round(coor[1], 5) == np.round(source[1][1], 5):
                     del_index.append(n)
 
         return [source for i, source in enumerate(new_sources) if i not in del_index]
 
     def create_new_dataset(self, solset, soltab):
         """
-        Create a new dataset in the h5 table
+        Write the merged values of a soltab to the output h5
 
         :param solset: solution set name
         :param soltab: solution table name
         """
 
-        if len(self.directions.keys()) == 0:  # return if no directions
+        if len(self.directions.keys()) == 0:
             return self
 
-        self.h5_out = h5parm(self.h5name_out, readonly=False)
-        if solset in self.h5_out.getSolsetNames():
-            solsetout = self.h5_out.getSolset(solset)
+        h5_out = h5parm(self.h5name_out, readonly=False)
+        if solset in h5_out.getSolsetNames():
+            solsetout = h5_out.getSolset(solset)
         else:
-            solsetout = self.h5_out.makeSolset(solset)
+            solsetout = h5_out.makeSolset(solset)
 
         new_sources = self.keep_new_sources(solsetout.obj.source[:], list(self.directions.items()))
-
         if len(new_sources) > 0:
             solsetout.obj.source.append(new_sources)
 
@@ -1403,7 +1538,7 @@ class MergeH5:
                      'freq': self.ax_freq,
                      'time': self.ax_time}
 
-        DP3_axes = self._DP3_order(soltab)  # reorder the axis to DP3 style
+        DP3_axes = self._DP3_order(soltab)
 
         if 'pol' in self.axes_final:
             axes_vals.update({'pol': self.polarizations})
@@ -1411,66 +1546,44 @@ class MergeH5:
         elif len(self.axes_final) == 4 and len(DP3_axes) > 0:
             self.axes_final = DP3_axes
 
-        # right order vals
         axes_vals = [v[1] for v in sorted(axes_vals.items(), key=lambda pair: self.axes_final.index(pair[0]))]
         shape_axes_vals = tuple(len(s) for s in axes_vals)
 
-        # make new solution table
         if 'phase' in soltab:
-            if shape_axes_vals != self.phases.shape:
-                self.phases = reorderAxes(self.phases, self.axes_current, self.axes_final)
-            weights = ones(self.phases.shape)
-            print('Value shape after --> {values}'.format(values=weights.shape))
-            solsetout.makeSoltab('phase', axesNames=self.axes_final, axesVals=axes_vals, vals=self.phases,
-                                 weights=weights)
+            sol_type, name = 'phase', 'phases'
         elif 'amplitude' in soltab:
-            if shape_axes_vals != self.amplitudes.shape:
-                self.amplitudes = reorderAxes(self.amplitudes, self.axes_current, self.axes_final)
-            weights = ones(self.amplitudes.shape)
-            print('Value shape after --> {values}'.format(values=weights.shape))
-            solsetout.makeSoltab('amplitude', axesNames=self.axes_final, axesVals=axes_vals, vals=self.amplitudes,
-                                 weights=weights)
+            sol_type, name = 'amplitude', 'amplitudes'
         elif 'tec' in soltab and not self.convert_tec:
-            if shape_axes_vals != self.tec.shape:
-                self.tec = reorderAxes(self.tec, self.axes_current, self.axes_final)
-            weights = ones(self.tec.shape)
-            print('Value shape after --> {values}'.format(values=weights.shape))
-            solsetout.makeSoltab('tec', axesNames=self.axes_final,
-                                 axesVals=axes_vals,
-                                 vals=self.tec, weights=weights)
+            sol_type, name = 'tec', 'tec'
         elif 'delay' in soltab and not self.convert_delay:
-            if shape_axes_vals != self.delay.shape:
-                self.delay = reorderAxes(self.delay, self.axes_current, self.axes_final)
-            weights = ones(self.delay.shape)
-            print('Value shape after --> {values}'.format(values=weights.shape))
-            solsetout.makeSoltab('delay', axesNames=self.axes_final,
-                                 axesVals=axes_vals,
-                                 vals=self.delay, weights=weights)
+            sol_type, name = 'delay', 'delay'
         elif 'error' in soltab:
-            if shape_axes_vals != self.error.shape:
-                self.error = reorderAxes(self.error, self.axes_current, self.axes_final)
-            weights = ones(self.error.shape)
+            sol_type, name = 'error', 'error'
+        else:
+            sol_type = name = None
+
+        if name is not None:
+            if shape_axes_vals != getattr(self, name).shape:
+                setattr(self, name, reorderAxes(getattr(self, name), self.axes_current, self.axes_final))
+            values = _contiguous(getattr(self, name), np.float64)
+            setattr(self, name, values)
+            weights = _full(values.shape)
             print('Value shape after --> {values}'.format(values=weights.shape))
-            solsetout.makeSoltab('error', axesNames=self.axes_final,
-                                 axesVals=axes_vals,
-                                 vals=self.error, weights=weights)
+            _write_soltab(solsetout, sol_type, self.axes_final, axes_vals, values, weights)
 
         print('DONE: {solset}/{soltab}'.format(solset=solset, soltab=soltab))
 
-        self.h5_out.close()
+        h5_out.close()
 
         return self
 
     def change_pol(self, single=False, nopol=False):
         """
-        Change polarization dimension
-        (Standard output is poldim=1)
+        Change polarization dimension of the output
 
-        :param single: if True --> leave a single pole such that values have shape=(..., 1), if False --> remove pol-axis entirely
-        :param nopol: if True --> no polarization in output
+        :param single: if True --> leave a single polarization 'I' such that values have shape=(..., 1)
+        :param nopol: if True --> remove the polarization axis
         """
-
-        T = tables.open_file(self.h5name_out, 'r+')
 
         # DP3 axes order
         if self.poldim == 5 or single:
@@ -1478,25 +1591,21 @@ class MergeH5:
         else:
             output_axes = ['time', 'ant', 'dir', 'freq']
 
-        for solset in T.root._v_groups.keys():
-            ss = T.root._f_get_child(solset)
-            for soltab in ss._v_groups.keys():
-                st = ss._f_get_child(soltab)
+        with tables.open_file(self.h5name_out, 'r+') as T:
+            for _, _, soltab, st in list(_soltabs(T)):
 
                 if self.poldim == 0:
-                    print('No polarization in ' + solset + '/' + soltab)
+                    print('No polarization in ' + st._v_parent._v_name + '/' + soltab)
                     if nopol:
                         continue
                     elif single:
-                        T.create_array(st, 'pol', array([b'I'], dtype='|S2'))
-
+                        T.create_array(st, 'pol', np.array([b'I'], dtype='|S2'))
                 elif self.poldim == 1:
                     st.pol._f_remove()
-                    T.create_array(st, 'pol', array([b'I'], dtype='|S2'))
-                elif self.poldim > 1 and (single or nopol):
+                    T.create_array(st, 'pol', np.array([b'I'], dtype='|S2'))
+                elif single or nopol:
                     for axes in ['val', 'weight']:
-                        if not all(st._f_get_child(axes)[..., 0] == \
-                                   st._f_get_child(axes)[..., -1]):
+                        if not np.all(st._f_get_child(axes)[..., 0] == st._f_get_child(axes)[..., -1]):
                             sys.exit('WARNING: ' + '/'.join([soltab, axes]) +
                                      ' does not have the same values for XX and YY polarization.'
                                      '\nERROR: No polarization reduction will be done.'
@@ -1506,43 +1615,22 @@ class MergeH5:
                     if self.poldim > 0 and single:
                         newval = st._f_get_child(axes)[:, :, :, :, 0:1]
                         st.pol._f_remove()
-                        T.create_array(st, 'pol', array([b'I'], dtype='|S2'))
+                        T.create_array(st, 'pol', np.array([b'I'], dtype='|S2'))
                     elif nopol and self.poldim > 0:
                         newval = st._f_get_child(axes)[:, :, :, :, 0]
-                        try:
+                        if 'pol' in st._v_children:
                             st.pol._f_remove()
-                        except:
-                            pass
                     elif self.poldim == 0 and single:
-                        newval = expand_dims(st._f_get_child(axes)[:], len(st._f_get_child(axes).shape))
-                        try:
+                        newval = np.expand_dims(st._f_get_child(axes)[:], len(st._f_get_child(axes).shape))
+                        if 'pol' in st._v_children:
                             st.pol._f_remove()
-                        except:
-                            pass
-                        T.create_array(st, 'pol', array([b'I'], dtype='|S2'))
+                        T.create_array(st, 'pol', np.array([b'I'], dtype='|S2'))
                     else:
                         continue
 
-                    valtype = str(st._f_get_child(axes).dtype)
-                    if '16' in valtype:
-                        atomtype = tables.Float16Atom()
-                    elif '32' in valtype:
-                        atomtype = tables.Float32Atom()
-                    elif '64' in valtype:
-                        atomtype = tables.Float64Atom()
-                    else:
-                        atomtype = tables.Float64Atom()
-
-                    old_axes = [ax for ax in st._f_get_child(axes).attrs['AXES'].decode('utf8').split(',') + ['pol']
-                                if ax in output_axes]
-                    idx = [old_axes.index(ax) for ax in output_axes]
-                    newval = transpose(newval, idx)
-                    st._f_get_child(axes)._f_remove()
-                    T.create_array(st, axes, newval.astype(valtype), atom=atomtype)
-                    if sys.version_info.major > 2:
-                        st._f_get_child(axes).attrs['AXES'] = bytes(','.join(output_axes), 'utf-8')
-                    else:
-                        st._f_get_child(axes).attrs['AXES'] = bytes(','.join(output_axes))
+                    old_axes = [ax for ax in _axes(st._f_get_child(axes)) + ['pol'] if ax in output_axes]
+                    newval = np.transpose(newval, [old_axes.index(ax) for ax in output_axes])
+                    _replace_array(T, st, axes, newval, bytes(','.join(output_axes), 'utf-8'))
 
                 print('Value shape after changing poldim --> ' + str(st._f_get_child('val')[:].shape))
                 if 'pol' in st._v_children:
@@ -1550,47 +1638,40 @@ class MergeH5:
                 else:
                     print('Polarization --> no polarization axis')
 
-        T.close()
-
         return self
 
     def add_h5_antennas(self):
         """
-        Add antennas to output table from H5 list.
+        Copy the antenna table of the first input to the output.
         """
 
         print('Add antenna table from ' + self.h5_tables[0])
-        T = tables.open_file(self.h5_tables[0])
-        antennas = T.root.sol000.antenna[:]
-        T.close()
-        H = tables.open_file(self.h5name_out, 'r+')
-        for solset in H.root._v_groups.keys():
-            overwrite_table(H, solset, 'antenna', antennas)
-        H.close()
+        with tables.open_file(self.h5_tables[0]) as T:
+            antennas = T.root.sol000.antenna[:]
+        with tables.open_file(self.h5name_out, 'r+') as H:
+            for solset in H.root._v_groups.keys():
+                overwrite_table(H, solset, 'antenna', antennas)
 
         return self
 
     def add_ms_antennas(self, keep_h5_interstations=None):
         """
-        Add antennas from MS.
+        Put the solutions on the stations of the MS: core stations get the solutions of the
+        superstation ST001, stations missing in the input get unity gains.
 
-        :param keep_h5_interstations: keep h5 international stations
+        :param keep_h5_interstations: keep international stations from the h5 that are not in the MS
         """
 
-        print('Add antenna table from ' + self.ms[0])
         if len(self.ms) == 0:
             sys.exit("ERROR: Measurement set needed to add antennas. Use --ms.")
+        print('Add antenna table from ' + self.ms[0])
 
-        with ct.table(self.ms[0] + "::ANTENNA", ack=False) as t:
-            try:
-                ms_antlist = [n.decode('utf8') for n in t.getcol('NAME')]
-            except AttributeError:
-                ms_antlist = t.getcol('NAME')
+        with _casacore_tables().table(self.ms[0] + "::ANTENNA", ack=False) as t:
+            ms_antlist = [make_utf8(n) for n in t.getcol('NAME')]
             ms_antpos = t.getcol('POSITION')
-            ms_antennas = array([list(zip(*(ms_antlist, ms_antpos)))], dtype=[('name', 'S16'), ('position', '<f4', (3,))])
+            ms_antennas = np.array([list(zip(*(ms_antlist, ms_antpos)))], dtype=[('name', 'S16'), ('position', '<f4', (3,))])
 
         with tables.open_file(self.h5name_out, 'r+') as H:
-
             for solset in H.root._v_groups.keys():
                 ss = H.root._f_get_child(solset)
 
@@ -1600,101 +1681,85 @@ class MergeH5:
                 for soltab in ss._v_groups.keys():
                     st = ss._f_get_child(soltab)
                     AXES = st.val.attrs['AXES']
-                    attrsaxes = AXES.decode('utf8').split(',')
+                    attrsaxes = _axes(st.val)
                     antenna_index = attrsaxes.index('ant')
+                    pol_index = attrsaxes.index('pol') if 'pol' in attrsaxes else None
 
-                    if 'pol' in attrsaxes:
-                        pol_index = attrsaxes.index('pol')
-                    else:
-                        pol_index = None
-
-                    h5_antlist = [v.decode('utf8') for v in list(st.ant[:])]
+                    h5_antlist = [make_utf8(v) for v in st.ant[:]]
 
                     if keep_h5_interstations:  # keep international stations if these are not in MS
                         new_antlist = [station for station in ms_antlist if 'CS' in station] + \
                                       [station for station in h5_antlist if 'ST' not in station]
-                        all_antennas = [a for a in unique(append(ms_antennas, h5_antennas), axis=0) if a[0] != 'ST001']
-                        antennas_new = [all_antennas[[a[0].decode('utf8') for a in all_antennas].index(na)] for na in
-                                        new_antlist]  # sorting
+                        all_antennas = [a for a in np.unique(np.append(ms_antennas, h5_antennas), axis=0)]
+                        all_names = [a[0].decode('utf8') for a in all_antennas]
+                        antennas_new = [all_antennas[all_names.index(na)] for na in new_antlist]
                     else:
                         new_antlist = ms_antlist
                         antennas_new = ms_antennas
 
                     st.ant._f_remove()
                     overwrite_table(H, solset, 'antenna', antennas_new)
-                    H.create_array(st, 'ant', array(list(new_antlist), dtype='|S16'))
+                    H.create_array(st, 'ant', np.array(list(new_antlist), dtype='|S16'))
 
-                    try:
+                    superstation = 'ST001' in h5_antlist
+                    if superstation:
                         superstation_index = h5_antlist.index('ST001')
-                        superstation = True
-                    except ValueError:
-                        superstation = False
+                    else:
                         print('No super station (ST001) in antennas.')
 
                     for axes in ['val', 'weight']:
-                        assert axes in list(
-                            st._v_children.keys()), axes + ' not in .root.' + solset + '.' + soltab + ' (not in axes)'
+                        assert axes in st._v_children, axes + ' not in .root.' + solset + '.' + soltab + ' (not in axes)'
                         h5_values = st._f_get_child(axes)[:]
                         shape = list(h5_values.shape)
                         shape[antenna_index] = len(new_antlist)
-                        ms_values = zeros(shape)
+                        ms_values = np.zeros(shape)
 
                         for idx, antenna in enumerate(new_antlist):
                             if antenna in h5_antlist:
                                 idx_h5 = h5_antlist.index(antenna)
-                                ms_values[get_slices(ms_values, idx, antenna_index)] += h5_values[get_slices(h5_values, idx_h5, antenna_index)]
+                                ms_values[get_slices(ms_values, idx, antenna_index)] += \
+                                    h5_values[get_slices(h5_values, idx_h5, antenna_index)]
                             elif 'CS' in antenna and superstation:  # core stations
-                                ms_values[get_slices(ms_values, idx, antenna_index)] += h5_values[get_slices(h5_values, superstation_index, antenna_index)]
-                            elif antenna not in h5_antlist and ('amplitude' in soltab or axes == 'weight'):
+                                ms_values[get_slices(ms_values, idx, antenna_index)] += \
+                                    h5_values[get_slices(h5_values, superstation_index, antenna_index)]
+                            elif 'amplitude' in soltab or axes == 'weight':
                                 if axes == 'val':
                                     print('Add ' + antenna + ' to output H5 from MS')
                                 ms_values[get_slices(ms_values, idx, antenna_index)] = 1
-                                if pol_index is not None and axes != 'weight' and shape[pol_index]==4:
+                                if pol_index is not None and axes != 'weight' and shape[pol_index] == 4:
                                     ms_values[get_double_slice(ms_values, [idx, 1], [antenna_index, pol_index])] = 0
                                     ms_values[get_double_slice(ms_values, [idx, 2], [antenna_index, pol_index])] = 0
 
-                        valtype = str(st._f_get_child(axes).dtype)
-                        if '16' in valtype:
-                            atomtype = tables.Float16Atom()
-                        elif '32' in valtype:
-                            atomtype = tables.Float32Atom()
-                        elif '64' in valtype:
-                            atomtype = tables.Float64Atom()
-                        else:
-                            atomtype = tables.Float64Atom()
-
-                        st._f_get_child(axes)._f_remove()
-                        H.create_array(st, axes, ms_values.astype(valtype), atom=atomtype)
-                        st._f_get_child(axes).attrs['AXES'] = AXES
+                        _replace_array(H, st, axes, ms_values, AXES)
                     print('Value shape after --> ' + str(st.val.shape))
 
         return self
 
     def add_template(self):
         """
-        Make template for phase000 and/or amplitude000 if missing.
+        Add a unity phase000 or amplitude000 table if one of the two is missing.
         """
 
         with tables.open_file(self.h5name_out, 'r+') as H:
             soltabs = list(H.root.sol000._v_groups.keys())
-            if 'amplitude000' not in soltabs:
-                if 'phase000' in soltabs:
-                    self.amplitudes = ones(H.root.sol000.phase000.val.shape)
-                    if len(self.polarizations) == 4:
-                        self.amplitudes[..., 1] = 0.
-                        self.amplitudes[..., 2] = 0.
-                    self.create_new_dataset('sol000', 'amplitude')
-            if 'phase000' not in soltabs:
-                if 'amplitude000' in soltabs:
-                    self.phases = zeros(H.root.sol000.amplitude000.val.shape)
-                    self.create_new_dataset('sol000', 'phase')
+            if 'amplitude000' not in soltabs and 'phase000' in soltabs:
+                self.amplitudes = np.ones(H.root.sol000.phase000.val.shape)
+                if len(self.polarizations) == 4:
+                    self.amplitudes[..., 1] = 0.
+                    self.amplitudes[..., 2] = 0.
+                self.create_new_dataset('sol000', 'amplitude')
+            if 'phase000' not in soltabs and 'amplitude000' in soltabs:
+                self.phases = np.zeros(H.root.sol000.amplitude000.val.shape)
+                self.create_new_dataset('sol000', 'phase')
 
         return self
 
-    def add_weights(self):
+    def add_weights(self, same_weights_for_all_dirs=False):
         """
-        Upsample weights (propagate flags to weights)
+        Interpolate the input weights to the output (propagate flags)
 
+        :param same_weights_for_all_dirs: if the output has multiple directions, give all directions the
+                                          product of their weights (as h5_helpers/multidir_h5.same_weights_multidir)
         """
 
         print("\nPropagating weights in:")
@@ -1702,135 +1767,176 @@ class MergeH5:
             for solset in H.root._v_groups.keys():
                 ss = H.root._f_get_child(solset)
                 soltabs = list(ss._v_groups.keys())
+                final_weights = OrderedDict()  # output soltab --> weights, written once at the end
 
-                if self.has_converted_tec and not any(['tec' in i for i in soltabs]):
+                # weights of tec/delay tables that were converted to phase go to the phase table
+                if self.has_converted_tec and not any('tec' in i for i in soltabs):
                     soltabs += ['tec000']
-                if self.has_converted_delay and not any(['delay' in i for i in soltabs]):
+                if self.has_converted_delay and not any('delay' in i for i in soltabs):
                     soltabs += ['delay000']
 
-                for n, soltab in enumerate(soltabs):
+                for soltab in soltabs:
                     print(soltab + ', from:')
 
-                    if 'tec' in soltab and soltab not in list(ss._v_groups.keys()):
-                        st = ss._f_get_child(soltab.replace('tec', 'phase'))
-                    elif 'delay' in soltab and soltab not in list(ss._v_groups.keys()):
-                        st = ss._f_get_child(soltab.replace('delay', 'phase'))
-                    else:
-                        st = ss._f_get_child(soltab)
+                    # tec/delay converted to phase: write into the phase table
+                    conv = next((c for c in ('tec', 'delay') if c in soltab), None)
+                    phase_soltab = soltab.replace(conv, 'phase') if conv else soltab
+                    st = ss._f_get_child(phase_soltab if soltab not in ss._v_groups.keys() else soltab)
 
                     shape = st.val.shape
-
-                    if self.has_converted_tec and 'tec' in soltab:
-                        weight_out = ss._f_get_child(soltab.replace('tec', 'phase')).weight[:]
-                    elif self.has_converted_delay and 'delay' in soltab:
-                        weight_out = ss._f_get_child(soltab.replace('delay', 'phase')).weight[:]
+                    if (conv == 'tec' and self.has_converted_tec) or (conv == 'delay' and self.has_converted_delay):
+                        weight_out = final_weights[phase_soltab] if phase_soltab in final_weights \
+                            else ss._f_get_child(phase_soltab).weight[:]
                     else:
-                        weight_out = ones(shape)
+                        weight_out = None
 
-                    axes_new = make_utf8(st.val.attrs["AXES"]).split(',')
-                    for m, input_h5 in enumerate(self.h5_tables):
-                        print(input_h5)
+                    axes_new = _axes(st.val)
+                    if weight_out is None:
+                        # unity weights stored with the direction axis outermost in memory (same logical shape),
+                        # so that multiplying in the weights of one direction is a contiguous operation
+                        dir_axis = axes_new.index('dir') if 'dir' in axes_new else 0
+                        weight_out = np.moveaxis(_full((shape[dir_axis],) + shape[:dir_axis] + shape[dir_axis + 1:]),
+                                                 0, dir_axis)
+                    time_out, freq_out = st.time[:], st.freq[:]
+
+                    def load(input_h5, solset=solset, soltab=soltab):
+                        """All HDF5 reads for one input (done in a background thread while the previous one merges)."""
                         with tables.open_file(input_h5) as T:
-                            if soltab not in list(T.root._f_get_child(solset)._v_groups.keys()):
-                                print(soltab + ' not in ' + input_h5)
-                                continue
+                            if soltab not in T.root._f_get_child(solset)._v_groups.keys():
+                                return None
                             st2 = T.root._f_get_child(solset)._f_get_child(soltab)
-                            axes = make_utf8(st2.val.attrs["AXES"]).split(',')
-                            weight = st2.weight[:]
-                            weight[(weight>0) & (weight<1)] = 1
-                            weight_axes = [a for a in axes_new if a in axes]
-                            weight = reorderAxes(weight, axes, weight_axes)
+                            return (_axes(st2.val), st2.weight[:], st2.time[:],
+                                    st2.freq[:] if 'freq' in st2._v_children else None)
 
-                            # keep only the weights of the directions that survived --filter_directions
-                            if self.filtered_dir and 'dir' in weight_axes:
-                                dir_axis = weight_axes.index('dir')
-                                keep_dirs = [d for d in self.filtered_dir if d < weight.shape[dir_axis]]
-                                if 0 < len(keep_dirs) < weight.shape[dir_axis]:
-                                    weight = weight.take(keep_dirs, axis=dir_axis)
+                    loaded = _prefetch(load, self.h5_tables,
+                                       lambda r: _ahead_for(r[1].nbytes * 4) if r is not None else 1)
+                    for m, (input_h5, data) in enumerate(zip(self.h5_tables, loaded)):
+                        print(input_h5)
+                        if data is None:
+                            print(soltab + ' not in ' + input_h5)
+                            continue
+                        axes, weight, time_in, freq_in = data
+                        if weight.dtype.itemsize <= 4:  # float16/32: the cast is exact, and float32 compares faster
+                            weight = weight.astype(np.float32, copy=False)
+                        _set_where(weight, lambda w: (w > 0) & (w < 1), 1)
+                        weight = weight.astype(np.float32, copy=False)  # (taking values commutes with the cast)
+                        weight_axes = [a for a in axes_new if a in axes]
+                        weight = reorderAxes(weight, axes, weight_axes)
 
-                            # important to do the following in case the input tables are not all different directions
-                            m = min(weight_out.shape[axes_new.index('dir')] - 1, m)
-                            if self.merge_all_in_one:
-                                m = 0
+                        # tables without frequency axis (e.g. tec): constant over frequency
+                        if 'freq' not in axes:
+                            weight_axes = [a for a in axes_new if a in axes or a == 'freq']
+                            weight = np.expand_dims(weight, weight_axes.index('freq'))
+                            axes = axes + ['freq']
+                            freq_in = np.zeros(1)
 
-                            newvals = self._interp_along_axis(weight, st2.time[:], st.time[:], axes_new.index('time')).astype(float32)
-                            newvals = self._interp_along_axis(newvals, st2.freq[:], st.freq[:], axes_new.index('freq')).astype(float32)
+                        # keep only the weights of the directions that survived --filter_directions
+                        if self.filtered_dir and 'dir' in weight_axes:
+                            dir_axis = weight_axes.index('dir')
+                            keep_dirs = [d for d in self.filtered_dir if d < weight.shape[dir_axis]]
+                            if 0 < len(keep_dirs) < weight.shape[dir_axis]:
+                                weight = weight.take(keep_dirs, axis=dir_axis)
 
-                            if weight.shape[-2] != 1 and len(weight.shape) == 5:
-                                print("Merge multi-dir weights")
-                                if weight.shape[-2] != weight_out.shape[-2]:
-                                    sys.exit("ERROR: multi-dirs do not have equal shape.")
-                                if 'pol' not in axes and 'pol' in axes_new:
-                                    newvals = expand_dims(newvals, axis=axes_new.index('pol'))
-                                for n in range(weight_out.shape[-1]):
-                                    weight_out[..., n] *= newvals[..., -1]
+                        # in case the input tables are not all different directions
+                        m = min(weight_out.shape[axes_new.index('dir')] - 1, m)
+                        if self.merge_all_in_one:
+                            m = 0
 
-                            elif weight.ndim != weight_out.ndim:  # not the same value shape
-                                if 'pol' not in axes and 'pol' in axes_new:
-                                    newvals = expand_dims(newvals, axis=axes_new.index('pol'))
-                                    if newvals.shape[-1] != weight_out.shape[-1]:
-                                        temp = ones(shape)
-                                        for n in range(temp.shape[-1]):
-                                            temp[..., m, n] *= newvals[..., 0, 0]
-                                        newvals = temp
-                                    weight_out *= newvals
-                                else:
-                                    sys.exit(
-                                        'ERROR: Upsampling of weights bug due to unexpected missing axes.\n axes from '
-                                        + input_h5 + ': ' + str(axes) + '\n axes from '
-                                        + self.h5name_out + ': ' + str(axes_new) + '.\n'
-                                        + debug_message)
-                            elif set(axes) == set(axes_new) and 'pol' in axes:  # same axes
-                                pol_index = axes_new.index('pol')
-                                if weight_out.shape[pol_index] == newvals.shape[pol_index]:  # same pol numbers
-                                    weight_out[:, :, :, m, ...] *= newvals[:, :, :, 0, ...]
-                                else:  # not the same polarization axis
-                                    if newvals.shape[pol_index] != newvals.shape[-1]:
-                                        sys.exit('ERROR: Upsampling of weights bug due to polarization axis mismatch.\n'
-                                                 + debug_message)
-                                    if newvals.shape[pol_index] == 1:  # new values have only 1 pol axis
-                                        for i in range(weight_out.shape[pol_index]):
-                                            weight_out[:, :, :, m, i] *= newvals[:, :, :, 0, 0]
-                                    elif newvals.shape[pol_index] == 2 and weight_out.shape[pol_index] == 1:
-                                        for i in range(newvals.shape[pol_index]):
-                                            weight_out[:, :, :, m, 0] *= newvals[:, :, :, 0, i]
-                                    elif newvals.shape[pol_index] == 2 and weight_out.shape[pol_index] == 4:
-                                        weight_out[:, :, :, m, 0] *= newvals[:, :, :, 0, 0]
-                                        weight_out[:, :, :, m, 1] *= newvals[:, :, :, 0, 0] * newvals[:, :, :, 0, -1]
-                                        weight_out[:, :, :, m, 2] *= newvals[:, :, :, 0, 0] * newvals[:, :, :, 0, -1]
-                                        weight_out[:, :, :, m, -1] *= newvals[:, :, :, 0, -1]
-                                    else:
-                                        sys.exit(
-                                            'ERROR: Upsampling of weights bug due to unexpected polarization mismatch.\n'
-                                            + debug_message)
-                            elif set(axes) == set(axes_new) and 'pol' not in axes:  # same axes but no pol
-                                dirind = axes_new.index('dir')
-                                if weight_out.shape[dirind] != newvals.shape[dirind] and newvals.shape[dirind] == 1:
-                                    if len(weight_out.shape) == 4:
-                                        weight_out[:, :, m, :] *= newvals[:, :, 0, :]
-                                    elif len(weight_out.shape) == 5:
-                                        weight_out[:, :, :, m, :] *= newvals[:, :, :, 0, :]
-                                elif weight_out.shape[dirind] != newvals.shape[dirind]:
-                                    sys.exit(
-                                        'ERROR: Upsampling of weights because same direction exists multiple times in input h5 '
-                                        '(verify and/or update directions or add --no_weight_prop)')
-                                else:
-                                    weight_out *= newvals
+                        newvals = self._interp_along_axis(weight, time_in, time_out, axes_new.index('time'))
+                        newvals = self._interp_along_axis(newvals, freq_in, freq_out, axes_new.index('freq'))
 
-                            else:
-                                sys.exit('ERROR: Upsampling of weights bug due to unexpected missing axes.\n axes from '
-                                         + input_h5 + ': ' + str(axes) + '\n axes from '
-                                         + self.h5name_out + ': ' + str(axes_new) + '.\n'
-                                         + debug_message)
+                        weight_out = self._combine_weights(weight_out, newvals, weight, axes, axes_new, m, shape, input_h5)
 
-                    st.weight[:] = weight_out
+                    final_weights[st._v_name] = weight_out
+
+                multidir = same_weights_for_all_dirs and any(len(st.dir[:]) > 1 for st in ss._v_groups.values())
+                for soltab, weight_out in final_weights.items():
+                    st = ss._f_get_child(soltab)
+                    if multidir:
+                        axes = _axes(st.weight)
+                        if 'dir' in axes:
+                            _set_where(weight_out, lambda w: (w > 0) & (w < 1), 1)
+                            weight_out = np.broadcast_to(_prod(weight_out, axes.index('dir')), weight_out.shape)
+                        else:
+                            print(f"WARNING: no directions in solution table: {self.h5name_out}/{soltab}")
+                    st.weight[:] = _contiguous(weight_out, st.weight.dtype)
 
         print('\n')
         return self
 
+    def _combine_weights(self, weight_out, newvals, weight, axes, axes_new, m, shape, input_h5):
+        """Multiply the interpolated input weights newvals into output weights weight_out (direction m)."""
+
+        def unexpected_axes():
+            sys.exit('ERROR: Upsampling of weights bug due to unexpected missing axes.\n axes from '
+                     + input_h5 + ': ' + str(axes) + '\n axes from '
+                     + self.h5name_out + ': ' + str(axes_new) + '.\n'
+                     + debug_message)
+
+        if weight.shape[-2] != 1 and len(weight.shape) == 5:
+            print("Merge multi-dir weights")
+            if weight.shape[-2] != weight_out.shape[-2]:
+                sys.exit("ERROR: multi-dirs do not have equal shape.")
+            if 'pol' not in axes and 'pol' in axes_new:
+                newvals = np.expand_dims(newvals, axis=axes_new.index('pol'))
+            for n in range(weight_out.shape[-1]):
+                _inplace(np.multiply, weight_out[..., n], newvals[..., -1])
+
+        elif weight.ndim != weight_out.ndim:  # not the same value shape
+            if 'pol' not in axes and 'pol' in axes_new:
+                newvals = np.expand_dims(newvals, axis=axes_new.index('pol'))
+                if newvals.shape[-1] != weight_out.shape[-1]:
+                    temp = _full(shape)
+                    for n in range(temp.shape[-1]):
+                        _inplace(np.multiply, temp[..., m, n], newvals[..., 0, 0])
+                    newvals = temp
+                _inplace(np.multiply, weight_out, newvals)
+            else:
+                unexpected_axes()
+
+        elif set(axes) == set(axes_new) and 'pol' in axes:  # same axes
+            pol_index = axes_new.index('pol')
+            if weight_out.shape[pol_index] == newvals.shape[pol_index]:  # same pol numbers
+                _inplace(np.multiply, weight_out[:, :, :, m, ...], newvals[:, :, :, 0, ...])
+            else:  # not the same polarization axis
+                if newvals.shape[pol_index] != newvals.shape[-1]:
+                    sys.exit('ERROR: Upsampling of weights bug due to polarization axis mismatch.\n' + debug_message)
+                if newvals.shape[pol_index] == 1:  # new values have only 1 pol axis
+                    for i in range(weight_out.shape[pol_index]):
+                        _inplace(np.multiply, weight_out[:, :, :, m, i], newvals[:, :, :, 0, 0])
+                elif newvals.shape[pol_index] == 2 and weight_out.shape[pol_index] == 1:
+                    for i in range(newvals.shape[pol_index]):
+                        _inplace(np.multiply, weight_out[:, :, :, m, 0], newvals[:, :, :, 0, i])
+                elif newvals.shape[pol_index] == 2 and weight_out.shape[pol_index] == 4:
+                    _inplace(np.multiply, weight_out[:, :, :, m, 0], newvals[:, :, :, 0, 0])
+                    _inplace(np.multiply, weight_out[:, :, :, m, 1], newvals[:, :, :, 0, 0] * newvals[:, :, :, 0, -1])
+                    _inplace(np.multiply, weight_out[:, :, :, m, 2], newvals[:, :, :, 0, 0] * newvals[:, :, :, 0, -1])
+                    _inplace(np.multiply, weight_out[:, :, :, m, -1], newvals[:, :, :, 0, -1])
+                else:
+                    sys.exit('ERROR: Upsampling of weights bug due to unexpected polarization mismatch.\n'
+                             + debug_message)
+
+        elif set(axes) == set(axes_new) and 'pol' not in axes:  # same axes but no pol
+            dirind = axes_new.index('dir')
+            if weight_out.shape[dirind] != newvals.shape[dirind] and newvals.shape[dirind] == 1:
+                if len(weight_out.shape) == 4:
+                    _inplace(np.multiply, weight_out[:, :, m, :], newvals[:, :, 0, :])
+                elif len(weight_out.shape) == 5:
+                    _inplace(np.multiply, weight_out[:, :, :, m, :], newvals[:, :, :, 0, :])
+            elif weight_out.shape[dirind] != newvals.shape[dirind]:
+                sys.exit('ERROR: Upsampling of weights because same direction exists multiple times in input h5 '
+                         '(verify and/or update directions or add --no_weight_prop)')
+            else:
+                _inplace(np.multiply, weight_out, newvals)
+
+        else:
+            unexpected_axes()
+
+        return weight_out
+
     def format_tables(self):
         """
-        Format direction tables (making sure dir and sources are the same).
+        Make sure that every soltab has all directions of the source table (missing ones get unity gains).
         """
 
         with tables.open_file(self.h5name_out, 'r+') as H:
@@ -1845,69 +1951,38 @@ class MergeH5:
 
                         newdir = list(st._f_get_child('dir')[:]) + difference
                         st._f_get_child('dir')._f_remove()
-                        H.create_array(st, 'dir', array(newdir).astype('|S5'))
+                        H.create_array(st, 'dir', np.array(newdir).astype('|S5'))
 
-                        dir_ind = st.val.attrs['AXES'].decode('utf8').split(',').index('dir')
+                        dir_ind = _axes(st.val).index('dir')
 
                         for axes in ['val', 'weight']:
                             axs = st._f_get_child(axes).attrs['AXES']
                             newval = st._f_get_child(axes)[:]
-
                             shape = list(newval.shape)
+                            shape[dir_ind] = 1
+                            fill = np.ones if ('amplitude' in soltab or axes == 'weight') else np.zeros
                             for _ in difference:
-                                shape[dir_ind] = 1
-                                if 'amplitude' in soltab or axes == 'weight':
-                                    newval = append(newval, ones(shape),
-                                                    axis=dir_ind)
-                                else:
-                                    newval = append(newval, zeros(shape),
-                                                    axis=dir_ind)
-
-                            valtype = str(st._f_get_child(axes).dtype)
-                            if '16' in valtype:
-                                atomtype = tables.Float16Atom()
-                            elif '32' in valtype:
-                                atomtype = tables.Float32Atom()
-                            elif '64' in valtype:
-                                atomtype = tables.Float64Atom()
-                            else:
-                                atomtype = tables.Float64Atom()
-
-                            st._f_get_child(axes)._f_remove()
-                            H.create_array(st, axes, newval.astype(valtype), atom=atomtype)
-                            st._f_get_child(axes).attrs['AXES'] = axs
+                                newval = np.append(newval, fill(shape), axis=dir_ind)
+                            _replace_array(H, st, axes, newval, axs)
                     elif len(sources[:]) < len(dirs):
                         output_check(self.h5name_out)
 
         return self
 
 
-def _create_h5_name(h5_name):
-    """
-    Correct such that output has always .h5 as extension
-
-    :param h5_name: h5 input file name
-
-    :return: h5 corrected name with .h5 extension
-    """
-
-    if '.h5' != h5_name[-3:]:
-        h5_name += '.h5'
-    return h5_name
-
+# --------------------------------------------------------------------------------------------------
+# module functions
+# --------------------------------------------------------------------------------------------------
 
 def _change_solset(h5, solset_in, solset_out, delete=True, overwrite=True):
     """
-    This function is to change the solset numbers.
+    Copy solset_in to solset_out (overwriting if overwrite) and delete solset_in if delete.
 
     :param h5: h5 input file
     :param solset_in: solution set name input
     :param solset_out: solution set name output
     :param delete: delete solution set input
     :param overwrite: overwrite if solution set out already exists
-
-    1) Copy solset_in to solset_out (overwriting if overwrite==True)
-    2) Delete solset_in if delete==True
     """
 
     with tables.open_file(h5, 'r+') as H:
@@ -1916,8 +1991,6 @@ def _change_solset(h5, solset_in, solset_out, delete=True, overwrite=True):
         if delete:
             H.root._f_get_child(solset_in)._f_remove(recursive=True)
             print('Removed ' + solset_in + ' in output')
-
-    return
 
 
 def output_check(h5):
@@ -1933,22 +2006,18 @@ def output_check(h5):
 
     with tables.open_file(h5) as H:
 
-        # check number of solset
         assert len(list(H.root._v_groups.keys())) == 1, \
             'More than 1 solset in ' + str(list(H.root._v_groups.keys())) + '. Only 1 is allowed for h5_merger.py.'
 
         for solset in H.root._v_groups.keys():
 
-            # check sol00.. name
             assert 'sol' in solset, solset + ' is a wrong solset name, should be sol***'
             ss = H.root._f_get_child(solset)
 
-            # check antennas
             antennas = ss.antenna
             assert antennas.attrs.FIELD_0_NAME == 'name', 'No name in ' + '/'.join([solset, 'antenna'])
             assert antennas.attrs.FIELD_1_NAME == 'position', 'No coordinate in ' + '/'.join([solset, 'antenna'])
 
-            # check sources
             sources = ss.source
             assert sources.attrs.FIELD_0_NAME == 'name', 'No name in ' + '/'.join([solset, 'source'])
             assert sources.attrs.FIELD_1_NAME == 'dir', 'No coordinate in ' + '/'.join([solset, 'source'])
@@ -1958,39 +2027,30 @@ def output_check(h5):
                 assert st.val.shape == st.weight.shape, \
                     'weight ' + str(st.weight.shape) + ' and values ' + str(st.val.shape) + ' do not have same shape'
 
-                # check if pol and/or dir are missing
                 for pd in ['pol', 'dir']:
-                    assert not (st.val.ndim == 5 and pd not in list(st._v_children.keys())), \
+                    assert not (st.val.ndim == 5 and pd not in st._v_children), \
                         '/'.join([solset, soltab, pd]) + ' is missing'
 
-                # check if freq, time, and ant arrays are missing
                 for fta in ['freq', 'time', 'ant']:
-                    assert fta in list(st._v_children.keys()), \
-                        '/'.join([solset, soltab, fta]) + ' is missing'
+                    assert fta in st._v_children, '/'.join([solset, soltab, fta]) + ' is missing'
 
-                # check if val and weight have AXES
                 for vw in ['val', 'weight']:
                     assert 'AXES' in st._f_get_child(vw).attrs._f_list("user"), \
                         'AXES missing in ' + '/'.join([solset, soltab, vw])
 
-                # check if dimensions of values match with length of arrays
-                for ax_index, ax in enumerate(st.val.attrs['AXES'].decode('utf8').split(',')):
+                for ax_index, ax in enumerate(_axes(st.val)):
                     assert st.val.shape[ax_index] == len(st._f_get_child(ax)[:]), \
                         ax + ' length is not matching with dimension from val in ' + '/'.join([solset, soltab, ax])
-
-                    # check if ant and antennas have equal sizes
                     if ax == 'ant':
                         assert len(antennas[:]) == len(st._f_get_child(ax)[:]), \
                             '/'.join([solset, 'antenna']) + ' and ' + '/'.join(
                                 [solset, soltab, ax]) + ' do not have same length'
-
-                    # check if dir and sources have equal sizes
                     if ax == 'dir':
                         assert len(sources[:]) == len(st._f_get_child(ax)[:]), \
                             '/'.join([solset, 'source']) + ' and ' + '/'.join(
                                 [solset, soltab, ax]) + ' do not have same length'
 
-                # check if phase and amplitude have same shapes
+                # phase and amplitude must have the same shapes
                 for soltab1 in ss._v_groups.keys():
                     if ('phase' in soltab or 'amplitude' in soltab) and ('phase' in soltab1 or 'amplitude' in soltab1):
                         st1 = ss._f_get_child(soltab1)
@@ -2002,6 +2062,7 @@ def output_check(h5):
 
     return True
 
+
 def _get_rm_freqs(ms_files, h5_time_freq, h5_tables):
     """
     Frequency axis on which a rotationmeasure table is evaluated (same priority as MergeH5 uses for its output axis)
@@ -2012,64 +2073,50 @@ def _get_rm_freqs(ms_files, h5_time_freq, h5_tables):
             return T.root.sol000.phase000.freq[:]
 
     ms = glob(ms_files) if isinstance(ms_files, str) else (ms_files or [])
-    freqs = array([])
     if len(ms) > 0 and not h5_time_freq:
-        for m in ms:
-            with ct.taql('SELECT CHAN_FREQ FROM ' + os.path.abspath(m) + '::SPECTRAL_WINDOW') as t:
-                freqs = append(freqs, t.getcol('CHAN_FREQ')[0])
+        freqs = _ms_freqs(ms)
     else:
+        freqs = np.array([])
         for h5_name in h5_tables:
             with tables.open_file(h5_name) as H:
-                for ss in H.root._v_groups.values():
-                    for st in ss._v_groups.values():
-                        if 'freq' in make_utf8(st.val.attrs['AXES']).split(','):
-                            freqs = append(freqs, st.freq[:])
-    return sort(unique(freqs))
+                for _, _, _, st in _soltabs(H):
+                    if 'freq' in _axes(st.val):
+                        freqs = np.append(freqs, st.freq[:])
+    return np.sort(np.unique(freqs))
 
 
 def split_rotation(h5_in, freqs=None):
     """
-    Split rotation (rotation000 or rotationmeasure000) from input h5 and return fulljones output matrix h5
-    See Eq. B1 in https://www.aanda.org/articles/aa/pdf/2019/02/aa33867-18.pdf
+    Split a rotation (rotation000 or rotationmeasure000) table from an h5 into a separate h5 with the
+    rotation as full-Jones phase/amplitude matrix (Eq. B1 in https://www.aanda.org/articles/aa/pdf/2019/02/aa33867-18.pdf),
+    and an h5 with the other (phase/amplitude) tables, if any.
 
+    :param h5_in: input h5
     :param freqs: frequencies [Hz] to evaluate a rotationmeasure table on (rotation angle = RM * lambda^2)
+
+    :return: rotation h5, phase/amplitude h5 (None if the input has only a rotation table)
     """
 
     rot_h5 = f'{h5_in}.rotation.h5'
+    shutil.copy(h5_in, rot_h5)
 
-    os.system(f'cp {h5_in} {rot_h5}')
-
-    with tables.open_file(rot_h5, 'r+') as H:
+    with tables.open_file(rot_h5, 'r') as H:
         rotnames = [st for st in H.root.sol000._v_groups.keys() if 'rotation' in st]
         if len(rotnames) != 1:
             sys.exit(f'ERROR: expected exactly one rotation table in {h5_in}, found {rotnames}')
         rotname = rotnames[0]
-        if not 'phase000' in H.root.sol000._v_children.keys() \
-                and not 'amplitude000' in H.root.sol000._v_children.keys():
-            phaseamp_h5 = None
-            hasphase = False
-            hasamp = False
-        else:
-            phaseamp_h5 = f'{h5_in}.phase_amp.h5'
-            os.system(f'cp {h5_in} {phaseamp_h5}')
+        has_phase_amp = 'phase000' in H.root.sol000._v_children or 'amplitude000' in H.root.sol000._v_children
 
-    if phaseamp_h5 is not None:
+    phaseamp_h5 = None
+    if has_phase_amp:
+        phaseamp_h5 = f'{h5_in}.phase_amp.h5'
+        shutil.copy(h5_in, phaseamp_h5)
         with tables.open_file(phaseamp_h5, 'r+') as H:
             H.remove_node("/sol000", rotname, recursive=True)
 
-            if 'phase000' in H.root.sol000._v_children.keys():
-                hasphase = True
-            else:
-                hasphase = False
-
-            if 'amplitude000' in H.root.sol000._v_children.keys():
-                hasamp = True
-            else:
-                hasamp = False
-
     with tables.open_file(rot_h5, 'r+') as H:
         rt = H.root.sol000._f_get_child(rotname)
-        axlist = make_utf8(rt.val.attrs["AXES"]).split(',')
+        axlist = _axes(rt.val)
         rot = rt.val[:]
         rot_freq = rt.freq[:]
 
@@ -2078,44 +2125,19 @@ def split_rotation(h5_in, freqs=None):
             if 'freq' in axlist:
                 freq_shape = [1] * rot.ndim
                 freq_shape[axlist.index('freq')] = -1
-                rot = rot * ((299792458.0 / rot_freq) ** 2).reshape(freq_shape)
+                rot = rot * ((SPEED_OF_LIGHT / rot_freq) ** 2).reshape(freq_shape)
             else:
                 if freqs is None or len(freqs) == 0:
                     print(f'WARNING: no frequency axis available to evaluate {rotname} on, '
                           f'using its reference frequency only. Better provide --ms.')
                     freqs = rot_freq
-                rot = rot[..., None] * (299792458.0 / array(freqs)) ** 2
+                rot = rot[..., None] * (SPEED_OF_LIGHT / np.array(freqs)) ** 2
                 axlist.append('freq')
-                rot_freq = array(freqs)
+                rot_freq = np.array(freqs)
 
-        axes = ','.join(axlist) + ',pol'
-        Axx = cos(rot)
-        Axy = -sin(rot)
-        Ayx = sin(rot)
-        Ayy = cos(rot)
-
-        phasesxx = angle(Axx)
-        amplitudesxx = abs(Axx)
-        phasesxy = angle(Axy)
-        amplitudesxy = abs(Axy)
-        phasesyx = angle(Ayx)
-        amplitudesyx = abs(Ayx)
-        phasesyy = angle(Ayy)
-        amplitudesyy = abs(Ayy)
-
-        new_shape = list(rot.shape) + [4]
-        newphase = zeros(new_shape)
-        newamps = zeros(new_shape)
-
-        newphase[..., 0] = phasesxx
-        newphase[..., 1] = phasesxy
-        newphase[..., 2] = phasesyx
-        newphase[..., 3] = phasesyy
-
-        newamps[..., 0] = amplitudesxx
-        newamps[..., 1] = amplitudesxy
-        newamps[..., 2] = amplitudesyx
-        newamps[..., 3] = amplitudesyy
+        axes = bytes(','.join(axlist) + ',pol', 'utf-8')
+        jones = np.stack([np.cos(rot), -np.sin(rot), np.sin(rot), np.cos(rot)], axis=-1)  # XX, XY, YX, YY
+        new_values = {'phase000': np.angle(jones), 'amplitude000': np.abs(jones)}
 
         # (re)build phase000/amplitude000 on the axes of the rotation table, so that axes and values always match
         for st_name, st_type in [('phase000', 'phase'), ('amplitude000', 'amplitude')]:
@@ -2129,30 +2151,27 @@ def split_rotation(h5_in, freqs=None):
 
         H.remove_node("/sol000", rotname, recursive=True)
 
-        H.create_array('/sol000/phase000', 'weight', ones(newphase.shape))
-        H.create_array('/sol000/amplitude000', 'weight', ones(newamps.shape))
-        H.create_array('/sol000/phase000', 'val', newphase)
-        H.create_array('/sol000/amplitude000', 'val', newamps)
-        H.create_array('/sol000/phase000', 'pol', array([b'XX', b'XY', b'YX', b'YY']))
-        H.create_array('/sol000/amplitude000', 'pol', array([b'XX', b'XY', b'YX', b'YY']))
-
-        H.root.sol000.phase000.val.attrs['AXES'] = bytes(axes, 'utf-8')
-        H.root.sol000.phase000.weight.attrs['AXES'] = bytes(axes, 'utf-8')
-        H.root.sol000.amplitude000.val.attrs['AXES'] = bytes(axes, 'utf-8')
-        H.root.sol000.amplitude000.weight.attrs['AXES'] = bytes(axes, 'utf-8')
+        for st_name in ('phase000', 'amplitude000'):
+            H.create_array(f'/sol000/{st_name}', 'weight', np.ones(new_values[st_name].shape))
+        for st_name in ('phase000', 'amplitude000'):
+            H.create_array(f'/sol000/{st_name}', 'val', new_values[st_name])
+        for st_name in ('phase000', 'amplitude000'):
+            H.create_array(f'/sol000/{st_name}', 'pol', np.array(FULLJONES_POLS))
+            st = H.root.sol000._f_get_child(st_name)
+            st.val.attrs['AXES'] = axes
+            st.weight.attrs['AXES'] = axes
 
     return rot_h5, phaseamp_h5
 
 
 def h5_check(h5):
     """
-    With this function you can print a summary from the h5 solution file
+    Print a summary of an h5 solution file
 
     :param h5: h5 solution file
     """
 
-    print(
-        '%%%%%%%%%%%%%%%%%%%%%%%%%\nSOLUTION FILE CHECK START\n%%%%%%%%%%%%%%%%%%%%%%%%%\n\nSolution file name:\n' + h5)
+    print('%%%%%%%%%%%%%%%%%%%%%%%%%\nSOLUTION FILE CHECK START\n%%%%%%%%%%%%%%%%%%%%%%%%%\n\nSolution file name:\n' + h5)
     with tables.open_file(h5) as H:
         solsets = list(H.root._v_groups.keys())
         print('\nFollowing solution sets in ' + h5 + ':\n' + '\n'.join(solsets))
@@ -2167,80 +2186,37 @@ def h5_check(h5):
             for soltab in soltabs:
                 st = ss._f_get_child(soltab)
                 for table in ['val', 'weight']:
+                    path = '/'.join([solset, soltab, table])
                     axes = make_utf8(st._f_get_child(table).attrs["AXES"])
-                    print('\n' + '/'.join([solset, soltab, table]) + ' axes:\n' +
-                          axes)
-                    print('/'.join([solset, soltab, table]) + ' shape:\n' +
-                          str(st._f_get_child(table).shape))
+                    print('\n' + path + ' axes:\n' + axes)
+                    print(path + ' shape:\n' + str(st._f_get_child(table).shape))
                     if table == 'weight':
                         weights = st._f_get_child(table)[:]
-                        element_sum = 1
-                        for w in weights.shape: element_sum *= w
-                        flagged = round(sum(weights == 0.) / element_sum * 100, 2)
-                        print('/'.join([solset, soltab, table]) + ' flagged:\n' + str(flagged) + '%')
+                        flagged = np.round(np.sum(weights == 0.) / weights.size * 100, 2)
+                        print(path + ' flagged:\n' + str(flagged) + '%')
                     if 'pol' in axes:
                         print('/'.join([solset, soltab, 'pol']) + ':\n' + ','.join(
                             [make_utf8(p) for p in list(st._f_get_child('pol')[:])]))
-                    if 'time' in axes:
-                        time = st._f_get_child('time')[:]
-                        # print('/'.join([solset, soltab, 'time']) + ' start:\n' + str(time[0]))
-                        # print('/'.join([solset, soltab, 'time']) + ' end:\n' + str(time[-1]))
-                        if len(st._f_get_child('time')[:]) > 1:
-                            print('/'.join([solset, soltab, 'time']) + ' time resolution:\n' + str(
-                                diff(st._f_get_child('time')[:])[0]))
-                    if 'freq' in axes:
-                        freq = st._f_get_child('freq')[:]
-                        # print('/'.join([solset, soltab, 'freq']) + ' start:\n' + str(freq[0]))
-                        # print('/'.join([solset, soltab, 'freq']) + ' end:\n' + str(freq[-1]))
-                        if len(st._f_get_child('freq')[:]) > 1:
-                            print('/'.join([solset, soltab, 'freq']) + ' resolution:\n' + str(
-                                diff(st._f_get_child('freq')[:])[0]))
+                    if 'time' in axes and len(st.time[:]) > 1:
+                        print('/'.join([solset, soltab, 'time']) + ' time resolution:\n' + str(np.diff(st.time[:])[0]))
+                    if 'freq' in axes and len(st.freq[:]) > 1:
+                        print('/'.join([solset, soltab, 'freq']) + ' resolution:\n' + str(np.diff(st.freq[:])[0]))
     print('\n%%%%%%%%%%%%%%%%%%%%%%%%%%%%\nSOLUTION FILE CHECK FINISHED\n%%%%%%%%%%%%%%%%%%%%%%%%%%%%\n')
-
-    return
-
-
-def _checknan_input(h5_file):
-    """
-    Check h5 on nan or 0 values
-
-    :param h5_file: h5parm file
-    """
-
-    with tables.open_file(h5_file, mode='r') as H:
-        # Check for amplitude
-        try:
-            amp = H.root.sol000.amplitude000.val[:]
-            nan_or_zero_amp = amp[(~isfinite(amp)) | (amp == 0.)]
-            print('Amplitude:')
-            print(nan_or_zero_amp)
-        except AttributeError:
-            print('H.root.sol000.amplitude000 does not exist.')
-
-        # Check for phase
-        try:
-            phase = H.root.sol000.phase000.val[:]
-            nan_or_zero_phase = phase[(~isfinite(phase)) | (phase == 0.)]
-            print('Phase:')
-            print(nan_or_zero_phase)
-        except AttributeError:
-            print('H.root.sol000.phase000 does not exist.')
-
-    return
 
 
 def move_source_in_sourcetable(h5, overwrite=False, dir_idx=None, dra_degrees=0, ddec_degrees=0):
     """
-    Change source table for specific direction
+    Shift the coordinates of one direction in the source table
 
-    :param overwrite: overwrite input file. If False -> add replace .h5 with _update.h5
-    :param dir_idx: directions index
-    :param ra_degrees: change right ascension degrees
-    :param dec_degrees: change declination degrees
+    :param h5: h5 file
+    :param overwrite: overwrite input file. If False -> write to <name>_upd.h5
+    :param dir_idx: direction index
+    :param dra_degrees: change of right ascension in degrees
+    :param ddec_degrees: change of declination in degrees
     """
 
     if not overwrite:
-        os.system('cp ' + h5 + ' ' + h5.replace('.h5', '_upd.h5'))
+        shutil.copy(h5, h5.replace('.h5', '_upd.h5'))
         h5 = h5.replace('.h5', '_upd.h5')
     with tables.open_file(h5, 'r+') as H:
         sources = H.root.sol000.source[:]
@@ -2248,78 +2224,81 @@ def move_source_in_sourcetable(h5, overwrite=False, dir_idx=None, dra_degrees=0,
         sources[dir_idx][1][1] += _degree_to_radian(ddec_degrees)
         overwrite_table(H, 'sol000', 'source', sources)
 
-    return
-
 
 def check_overlap(h5_tables, check_type='freq'):
     """
-    Verify if the frequency bands or time slots between the HDF5 tables overlap.
+    Warn if the frequency bands or time slots of the h5 tables do not overlap.
 
     :param h5_tables: List of h5parm input tables.
-    :param check_type: Type of overlap to check ('freq' for frequency, 'time' for time).
+    :param check_type: 'freq' or 'time'
     """
 
-    def _get_data(h5_file, data_type):
-        """
-        Helper function to extract frequency or time data from an HDF5 file.
-
-        :param h5_file: Opened HDF5 file object.
-        :param data_type: 'freq' for frequency data, 'time' for time data.
-        :return: Data array, or None if it doesn't exist.
-        """
-        try:
-            if data_type == 'freq':
-                return h5_file.root.sol000.phase000.freq[:]
-            elif data_type == 'time':
-                return h5_file.root.sol000.phase000.time[:]
-        except tables.NoSuchNodeError:
+    def _get_data(H):
+        """Time or freq values of phase000 (or amplitude000), None if neither exists."""
+        for soltab in ('phase000', 'amplitude000'):
             try:
-                if data_type == 'freq':
-                    return h5_file.root.sol000.amplitude000.freq[:]
-                elif data_type == 'time':
-                    return h5_file.root.sol000.amplitude000.time[:]
+                return H.get_node(f'/sol000/{soltab}/{check_type}')[:]
             except tables.NoSuchNodeError:
-                return None
+                continue
+        return None
+
+    data = {}
+    for h5 in h5_tables:
+        with tables.open_file(h5, mode='r') as H:
+            data[h5] = _get_data(H)
 
     for h51 in h5_tables:
-        with tables.open_file(h51, mode='r') as H:
-            data_h51 = _get_data(H, check_type)
+        for h52 in h5_tables:
+            if h51 == h52 or data[h51] is None or data[h52] is None:
+                continue
+            # a table with one time slot is applied as a constant, nothing is interpolated
+            # (its time is the centre of the solution interval, which can lie past the data)
+            if check_type == 'time' and (len(data[h51]) == 1 or len(data[h52]) == 1):
+                continue
+            if data[h52].max() < data[h51].min():
+                if check_type == 'freq':
+                    print(f"WARNING: Frequency bands between {h51} and {h52} do not overlap. "
+                          "You might want to use --freq_concat to merge over different frequency bands.")
+                else:
+                    print(f"WARNING: Time slots between {h51} and {h52} do not overlap. "
+                          "This might result in interpolation issues.")
 
-            for h52 in h5_tables:
-                if h51 == h52:
-                    continue
 
-                with tables.open_file(h52, mode='r') as F:
-                    data_h52 = _get_data(F, check_type)
+def _has_free_space(h5, tolerance=0.05):
+    """True if the file is noticeably larger than its data (removed nodes leave unused space; then repack)."""
+    with tables.open_file(h5) as H:
+        data = sum(leaf.size_on_disk for leaf in H.walk_nodes('/', classname='Leaf'))
+    return os.path.getsize(h5) > (1 + tolerance) * data + 1024 ** 2
 
-                    if data_h51 is not None and data_h52 is not None:
-                        # a table with one time slot is applied as a constant, nothing is interpolated
-                        # (its time is the centre of the solution interval, which can lie past the data)
-                        if check_type == 'time' and (len(data_h51) == 1 or len(data_h52) == 1):
-                            continue
-                        if data_h52.max() < data_h51.min():
-                            if check_type == 'freq':
-                                print(f"WARNING: Frequency bands between {h51} and {h52} do not overlap. "
-                                      "You might want to use --freq_concat to merge over different frequency bands.")
-                            elif check_type == 'time':
-                                print(f"WARNING: Time slots between {h51} and {h52} do not overlap. "
-                                      "This might result in interpolation issues.")
 
-    return
+def _copy_config_to_output(h5_out, h5_tables):
+    """Transfer the facetselfcal parameters and version of the inputs to a multi-dir merged h5parm."""
+    try:
+        configs = ''
+        for h5 in h5_tables:
+            config = get_config_from_h5(h5, printlog=False)
+            configs += f'Solution file ==> {h5}\n' + config + '\n'
+        add_config_to_h5(h5_out, configs)
+        add_version_to_h5(h5_out, get_facetselfcal_version_from_h5(h5_tables[0], False))
+    except Exception:
+        # no version logged in h5 (old h5_merger of facetselfcal)
+        pass
 
 
 def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time_res=None, freq_res=None, convert_tec=True, merge_all_in_one=False,
              lin2circ=False, circ2lin=False, add_directions=None, single_pol=None, no_pol=None, use_solset='sol000',
              filtered_dir=None, add_cs=None, add_ms_stations=None, check_output=None, freq_av=None, time_av=None,
              propagate_weights=True, freq_concat=None, time_concat=None, no_antenna_crash=None,
-             output_summary=None, min_distance=0.):
+             output_summary=None, min_distance=0., ncpu=None, max_memory=None):
     """
-    Main function that uses the class MergeH5 to merge h5 tables.
+    Merge h5 tables.
 
-    :param h5_out (string): h5 table name out
+    :param h5_out (string): h5 table name out (None: only print a summary of the inputs)
     :param h5_tables (string or list): h5 tables to merge
     :param ms_files (string or list): ms files
-    :param h5_time_freq (str or boolean): h5 file to take freq and time axis from
+    :param h5_time_freq (str or boolean): h5 file to take freq and time axis from (True: from all inputs)
+    :param time_res: time resolution of the output in seconds
+    :param freq_res: frequency resolution of the output in kHz
     :param freq_av (int): averaging factor frequency axis
     :param time_av (int): averaging factor time axis
     :param convert_tec (boolean): convert TEC (and delay) to phase or not
@@ -2330,7 +2309,7 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     :param single_pol: only one polarization
     :param no_pol: no polarization output
     :param use_solset: use specific solset number
-    :param filtered_dir: filter a specific list of directions from h5 file. Only lists allowed.
+    :param filtered_dir: keep only these direction indices of the input tables. Only lists allowed.
     :param add_cs: use MS to replace super station with core station
     :param add_ms_stations: return only stations from Measurement set
     :param check_output: check if output has all correct output information
@@ -2340,88 +2319,81 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     :param no_antenna_crash: do not crash if antenna tables are not the same between h5s
     :param output_summary: print solution file output
     :param min_distance: Minimal coordinate distance between sources for merging directions (in degrees). If smaller, directions will be merged together.
+    :param ncpu: number of threads (default: all CPUs available to the job, see h5_helpers/resources.py)
+    :param max_memory: memory budget in GB (default: memory available to the job)
     """
 
     tables.file._open_files.close_all()
 
-    if type(h5_tables) == str:
-        h5_tables = glob(h5_tables)
+    _settings['nthreads'] = int(ncpu) if ncpu else available_cpus()
+    _settings['memory'] = int(max_memory * 1024 ** 3) if max_memory else available_memory()
+    print(f"Using {_settings['nthreads']} threads and a memory budget of {_settings['memory'] / 1024 ** 3:.1f} GB")
+
+    h5_tables = glob(h5_tables) if isinstance(h5_tables, str) else list(h5_tables)
 
     if h5_out is None:
         for h5check in h5_tables:
             h5_check(h5check)
         return
 
-    # Make sure that the h5 output file is not in the input list (as that will cause conflicts)
+    # the output may not be one of the inputs (also not as a different path to the same file)
     if h5_out in h5_tables or os.path.realpath(h5_out) in [os.path.realpath(h5) for h5 in h5_tables]:
         sys.exit('ERROR: output h5 file cannot be in your input h5 files.\n'
                  'Change your --h5_out and --h5_tables input.')
-    elif h5_out.split('/')[-1] in [f.split('/')[-1] for f in glob(h5_out)]:
-        os.system('rm {}'.format(h5_out))
+    elif os.path.exists(h5_out):
+        os.remove(h5_out)
 
-    # If alternative solset number is given, we will make a temp h5 file that has the alternative solset number because the code runs on sol000
+    # the merging runs on sol000: copy other solsets to temporary files with sol000
     if use_solset != 'sol000':
         for h5_ind, h5 in enumerate(h5_tables):
             temph5 = h5.replace('.h5', '_temph5merger.h5')
             print('Using different solset. Make temporary h5 file: ' + temph5)
-            os.system('cp ' + h5 + ' ' + temph5)
+            shutil.copy(h5, temph5)
             _change_solset(temph5, use_solset, 'sol000')
             h5_tables[h5_ind] = temph5
 
-    # If rotation table is given, split this from the list of h5s and add tmp file
-    rm_freqs = _get_rm_freqs(ms_files, h5_time_freq, h5_tables) if any(has_rotation(h) for h in h5_tables) else None
-    for n, h5_in in enumerate(h5_tables):
-        if has_rotation(h5_in):
-            print("Rotation table in " + h5_in + " splitting table into fulljones for correct merging")
-            rot_h5, phaseamp_h5 = split_rotation(h5_in, freqs=rm_freqs)
-            if phaseamp_h5 is not None:
-                h5_tables[n] = phaseamp_h5
-                h5_tables.insert(n + 1, rot_h5)
+    # rotation tables are split off and converted to full-Jones tables
+    if any(has_rotation(h) for h in h5_tables):
+        rm_freqs = _get_rm_freqs(ms_files, h5_time_freq, h5_tables)
+        expanded = []
+        for h5_in in h5_tables:
+            if has_rotation(h5_in):
+                print("Rotation table in " + h5_in + " splitting table into fulljones for correct merging")
+                rot_h5, phaseamp_h5 = split_rotation(h5_in, freqs=rm_freqs)
+                expanded += [rot_h5] if phaseamp_h5 is None else [phaseamp_h5, rot_h5]
             else:
-                h5_tables[n] = rot_h5
+                expanded.append(h5_in)
+        h5_tables = expanded
 
-    # If add direction
+    # extra directions are added as unity-gain template tables
     if add_directions:
-        if type(add_directions) == list:
-            outcoor = add_directions
-        else:
-            outcoor = ast.literal_eval(add_directions)
-
-        if array(outcoor).ndim == 1:
-            T = Template(h5_tables[0], 'add_dir.h5')
-            T.make_template(outcoor)
+        outcoor = add_directions if isinstance(add_directions, list) else ast.literal_eval(add_directions)
+        if np.array(outcoor).ndim == 1:
+            Template(h5_tables[0], 'add_dir.h5').make_template(outcoor)
             h5_tables += ['add_dir.h5']
             print(f"Added mock direction add_dir.h5 with coordinates {outcoor}")
-        elif array(outcoor).ndim > 1:
-            for n, dir in enumerate(outcoor):
-                T = Template(h5_tables[0], f'add_dir_{n}.h5')
-                T.make_template(dir)
+        elif np.array(outcoor).ndim > 1:
+            for n, coor in enumerate(outcoor):
+                Template(h5_tables[0], f'add_dir_{n}.h5').make_template(coor)
                 h5_tables += [f'add_dir_{n}.h5']
                 print(f"Added mock direction add_dir_{n}.h5 with coordinates {outcoor}")
-
-    #################################################
-    #################### MERGING ####################
-    #################################################
 
     print('\n##################################\nSTART MERGE HDF5 TABLES FOR LOFAR\n##################################'
           '\n\nMerging the following tables:\n' + '\n'.join(h5_tables) + '\n')
 
-    # Check if frequencies from h5_tables overlap
     if not freq_concat:
         check_overlap(h5_tables, 'freq')
     if not time_concat:
         check_overlap(h5_tables, 'time')
     if freq_concat and time_concat:
-        sys.exit(
-            "ERROR: Cannot do both time and frequency concat (ask Jurjen for assistance to implement this feature)")
+        sys.exit("ERROR: Cannot do both time and frequency concat (ask Jurjen for assistance to implement this feature)")
 
-    # Merge class setup
-    merge = MergeH5(h5_out=h5_out, h5_tables=h5_tables, ms_files=ms_files, convert_tec=convert_tec, convert_delay=convert_tec, # Currently convert_tec also converts delay to phases, as we don't use them separately (yet)
+    # convert_tec also converts delay to phases, as we don't use them separately (yet)
+    merge = MergeH5(h5_out=h5_out, h5_tables=h5_tables, ms_files=ms_files, convert_tec=convert_tec, convert_delay=convert_tec,
                     merge_all_in_one=merge_all_in_one, h5_time_freq=h5_time_freq, time_res=time_res, freq_res=freq_res,
                     filtered_dir=filtered_dir, no_antenna_crash=no_antenna_crash, freq_concat=freq_concat,
                     time_concat=time_concat)
 
-    # Time averaging
     if time_av:
         print("Time averaging with factor " + str(time_av))
         if len(merge.ax_time) >= time_av:
@@ -2429,7 +2401,6 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
         else:
             print("WARNING: Time averaging factor larger than time axis, no averaging applied")
 
-    # Freq averaging
     if freq_av:
         print("Frequency averaging with factor " + str(freq_av))
         if len(merge.ax_freq) >= freq_av:
@@ -2437,42 +2408,36 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
         else:
             print("WARNING: Frequency averaging factor larger than frequency axis, no averaging applied")
 
-    # Get all keynames
     merge.get_allkeys()
 
-    # Merging
+    # merge the soltabs group by group
     print(merge.all_soltabs)
     for st_group in merge.all_soltabs:
-        if len(st_group) > 0:
-            for st in st_group:
-                if 'rotation' in st:
-                    continue
-                merge.get_model_h5('sol000', st)
-                merge.merge_tables('sol000', st, min_distance)
-            if not merge.doublefulljones:
-                if merge.convert_tec and (('phase' in st_group[0]) or ('tec' in st_group[0]) or ('delay' in st_group[0])):
-                    # make sure tec and delay are merged in phase only (if convert_tec==True)
-                    merge.create_new_dataset('sol000', 'phase')
-                else:
-                    if not 'rotation' in st:
-                        merge.create_new_dataset('sol000', st)
+        if len(st_group) == 0:
+            continue
+        for st in st_group:
+            if 'rotation' in st:
+                continue
+            merge.get_model_h5('sol000', st)
+            merge.merge_tables('sol000', st, min_distance)
+        if not merge.doublefulljones:
+            if merge.convert_tec and any(t in st_group[0] for t in ('phase', 'tec', 'delay')):
+                # tec and delay are merged in phase
+                merge.create_new_dataset('sol000', 'phase')
+            elif 'rotation' not in st:
+                merge.create_new_dataset('sol000', st)
 
     if merge.doublefulljones:
         merge.matrix_multiplication()
         merge.create_new_dataset('sol000', 'phase')
         merge.create_new_dataset('sol000', 'amplitude')
 
-    # Make sure direction tables are in the same format
     merge.format_tables()
 
-    # Propagate weight flags from input into output
     if propagate_weights:
-        merge.add_weights()
-        # Multidir-weights
-        if len(h5_tables) > 1 and is_multidir(h5_out):
-            same_weights_multidir(h5_out)
+        merge.add_weights(same_weights_for_all_dirs=len(h5_tables) > 1)
 
-    # Add antennas
+    # antennas
     if (add_cs or add_ms_stations) and len(merge.ms) == 0:
         sys.exit('ERROR: --add_cs and --add_ms_stations need an MS, given with --ms.')
     if add_cs:
@@ -2482,20 +2447,11 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     else:
         merge.add_h5_antennas()
 
-    # Close all remaining open h5 files (should be unnecessary)
     tables.file._open_files.close_all()
 
-    # If amplitude000 or phase000 are missing --> add a template for these
     merge.add_template()
-
-    # Reorder directions for Python 2
-    if sys.version_info.major == 2:
-        merge.reorder_directions()
-
-    # Check table source size
     merge.reduce_memory_source()
 
-    # Change polarization axis if necessary
     if no_pol:
         print('Remove polarization')
         merge.change_pol(nopol=True)
@@ -2503,15 +2459,10 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
         print('Make a single polarization')
         merge.change_pol(single=True)
 
-    #################################################
-    ############ POLARIZATION CONVERSION ############
-    #################################################
-
+    # polarization conversion
     if lin2circ and circ2lin:
         sys.exit('Both polarization conversions are given, please choose 1.')
-
     elif lin2circ or circ2lin:
-
         if lin2circ:
             h5_polchange = h5_out[0:-3] + '_circ.h5'
             print('\nPolarization will be converted from linear to circular')
@@ -2519,55 +2470,39 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
             h5_polchange = h5_out[0:-3] + '_lin.h5'
             print('\nPolarization will be converted from circular to linear')
 
-        # Polarization conversion
         Pol = PolChange(h5_in=h5_out, h5_out=h5_polchange)
-
         Pol.create_template('phase')
         if Pol.G.ndim > 1:
             Pol.create_template('amplitude')
-
         Pol.create_new_gain_table(lin2circ, circ2lin)
         Pol.add_antenna_source_tables()
 
-        os.system('rm ' + h5_out + ' && cp ' + h5_polchange + ' ' + h5_out + ' && rm ' + h5_polchange)
+        shutil.move(h5_polchange, h5_out)
 
-    # Cleanup temp files
     for h5 in h5_tables:
         if '_temph5merger.h5' in h5:
-            os.system('rm ' + h5)
+            os.remove(h5)
 
-    # Validate output
     if check_output:
         output_check(h5_out)
 
     print('\nSee output file --> ' + h5_out + '\n\n###################\nEND MERGE H5 TABLES \n###################\n')
 
-    try:
-        # Close all tables that are still open
-        tables.file._open_files.close_all()
-    except:
-        pass
+    tables.file._open_files.close_all()
 
-    # Transfer facetselfcal parameters to multi-dir merged h5parm
     if not merge_all_in_one and len(h5_tables) > 1:
-        try:
-            configs = ''
-            for h5 in h5_tables:
-                config = get_config_from_h5(h5, printlog=False)
-                configs+=f'Solution file ==> {h5}\n'+config+'\n'
-            add_config_to_h5(h5_out, configs)
-            add_version_to_h5(h5_out, get_facetselfcal_version_from_h5(h5_tables[0], False))
-        except:
-            # If no version logged in h5 (old h5_merger of facetselfcal)
-            pass
+        _copy_config_to_output(h5_out, h5_tables)
 
-    repack(h5_out)
+    if _has_free_space(h5_out):
+        repack(h5_out)
 
-    # Check content of h5
     if output_summary:
         h5_check(h5_out)
-    return
 
+
+# --------------------------------------------------------------------------------------------------
+# command line
+# --------------------------------------------------------------------------------------------------
 
 def parse_input():
     """
@@ -2594,7 +2529,7 @@ def parse_input():
     parser.add_argument('--single_pol', action='store_true', default=None, help='Return only a single polarization axis if both polarizations are the same.')
     parser.add_argument('--no_pol', action='store_true', default=None, help='Remove polarization axis if both polarizations are the same.')
     parser.add_argument('--usesolset', type=str, default='sol000', help='Choose a solset to merge from your input solution files (only necessary if not sol000 is used).')
-    parser.add_argument('--filter_directions', type=str, default=None, help='Filter out a list of indexed directions from your output solution file. Only lists allowed (example: --filter_directions [2, 3]).')
+    parser.add_argument('--filter_directions', type=str, default=None, help='Keep only these indexed directions of the input solution files (example: --filter_directions [2, 3]).')
     parser.add_argument('--add_cs', action='store_true', default=None, help='Add core stations to antenna output from MS (needs --ms).')
     parser.add_argument('--add_ms_stations', action='store_true', default=None, help='Use only antenna stations from measurement set (needs --ms). Note that this is different from --add_cs, as it does not keep the international stations if these are not in the MS.')
     parser.add_argument('--no_weight_prop', action='store_true', default=None, help='No interpolation of weights.')
@@ -2604,51 +2539,36 @@ def parse_input():
     parser.add_argument('--merge_diff_freq', action='store_true', default=None, help='Merging tables over different frequency bands --> same as old "freq_concat" setting')
     parser.add_argument('--time_concat', action='store_true', default=None, help='Merging tables over different time slots (ensuring correct interpolation)')
     parser.add_argument('--freq_concat', action='store_true', default=None, help='Merging tables over different frequency bands (ensuring correct interpolation) --> same as old "merge_diff_freq" setting')
-    parser.add_argument('--min_distance', type=float, help='(ONLY PYTHON 3) Minimal coordinate distance between sources for merging directions (in degrees). If smaller, directions will be merged together.', default=0.)
+    parser.add_argument('--ncpu', type=int, default=None, help='Number of threads (default: all CPUs available to the job, also under SLURM; or set H5_MERGER_NCPU).')
+    parser.add_argument('--max_memory', type=float, default=None, help='Memory budget in GB (default: memory available to the job, also under SLURM; or set H5_MERGER_MAX_MEMORY_GB).')
+    parser.add_argument('--min_distance', type=float, help='Minimal coordinate distance between sources for merging directions (in degrees). If smaller, directions will be merged together.', default=0.)
 
     args = parser.parse_args()
 
-    # check if solset name is accepted
-    if 'sol' not in args.usesolset or sum([c.isdigit() for c in args.usesolset]) != 3:
-        sys.exit(
-            args.usesolse + ' not an accepted name. Only sol000, sol001, sol002, ... are accepted names for solsets.')
+    if 'sol' not in args.usesolset or sum(c.isdigit() for c in args.usesolset) != 3:
+        sys.exit(args.usesolset + ' not an accepted name. Only sol000, sol001, sol002, ... are accepted names for solsets.')
 
     if args.filter_directions:
-        if (args.filter_directions.startswith("[") and args.filter_directions.endswith("]")):
-            filtered_dir = args.filter_directions.replace(' ', '').replace('[', '').replace(']', '').split(',')
-            for n, v in enumerate(filtered_dir):
-                if not v.isdigit():
-                    sys.exit('--filter_directions can only have integers in the list.')
-                else:
-                    filtered_dir[n] = int(v)
-            args.filter_directions = filtered_dir
-        else:
+        if not (args.filter_directions.startswith("[") and args.filter_directions.endswith("]")):
             sys.exit('--filter_directions given but no list format. Please pass a list to --filter_directions.')
+        filtered_dir = args.filter_directions.replace(' ', '').replace('[', '').replace(']', '').split(',')
+        if not all(v.isdigit() for v in filtered_dir):
+            sys.exit('--filter_directions can only have integers in the list.')
+        args.filter_directions = [int(v) for v in filtered_dir]
     else:
         args.filter_directions = []
 
-    # make sure h5 tables in right format
-    if '[' in args.h5_tables[0]:
-        args.h5_tables = args.h5_tables[0].replace('[', '').replace(']', '').replace(' ', '').split(',')
-    elif ' ' in args.h5_tables:
-        args.h5_tables = args.h5_tables[0].split()
-
-    if type(args.h5_tables) == str or len(args.h5_tables) == 1:
-        if len(args.h5_tables) == 1:
-            args.h5_tables = args.h5_tables[0]
-        if ' ' not in args.h5_tables:
-            args.h5_tables = glob(args.h5_tables)
-        else:
-            args.h5_tables = args.h5_tables.split()
-        if len(args.h5_tables) == 0:
-            sys.exit(f"ERROR: parsing of input h5s failed")
-    elif type(args.h5_tables) == list and len(args.h5_tables) == 1:
-        args.h5_tables = glob(args.h5_tables[0])
-    elif type(args.h5_tables) == list:
-        h5tablestemp = []
-        for h5 in args.h5_tables:
-            h5tablestemp += glob(h5)
-        args.h5_tables = h5tablestemp
+    # h5 tables: a list string "[a.h5,b.h5]", one (quoted) space-separated string, wildcards, or separate arguments
+    h5_tables = args.h5_tables
+    if '[' in h5_tables[0]:
+        h5_tables = h5_tables[0].replace('[', '').replace(']', '').replace(' ', '').split(',')
+    if len(h5_tables) == 1:
+        h5_tables = h5_tables[0].split() if ' ' in h5_tables[0] else glob(h5_tables[0])
+        if len(h5_tables) == 0:
+            sys.exit("ERROR: parsing of input h5s failed")
+    else:
+        h5_tables = [f for h5 in h5_tables for f in glob(h5)]
+    args.h5_tables = h5_tables
 
     if args.h5_time_freq is not None:
         if args.h5_time_freq.lower() == 'true' or str(args.h5_time_freq) == '1':
@@ -2665,8 +2585,6 @@ def main():
     """
     Main function
     """
-    if sys.version_info.major == 2:
-        print('WARNING: This code is optimized for Python 3. Please switch to Python 3 if possible.')
 
     args = parse_input()
 
@@ -2698,7 +2616,9 @@ def main():
              time_concat=args.time_concat,
              no_antenna_crash=args.no_antenna_crash,
              output_summary=args.output_summary,
-             min_distance=args.min_distance)
+             min_distance=args.min_distance,
+             ncpu=args.ncpu,
+             max_memory=args.max_memory)
 
 
 if __name__ == '__main__':
