@@ -41,8 +41,12 @@ class MsInfo:
         nchan = nchan if nchan > 0 else len(nu) - startchan
         self.chan = slice(startchan, startchan + nchan)
         self.nu = nu[self.chan]
-        self.pdir = table(ms + "/FIELD", ack=False).getcol("PHASE_DIR")[0, 0]
-        self.corr_type = list(table(ms + "/POLARIZATION", ack=False).getcol("CORR_TYPE")[0])
+        fld = table(ms + "/FIELD", ack=False)
+        self.pdir = fld.getcol("PHASE_DIR")[0, 0]
+        fld.close()
+        pol = table(ms + "/POLARIZATION", ack=False)
+        self.corr_type = list(pol.getcol("CORR_TYPE")[0])
+        pol.close()
         t = table(ms, ack=False)
         tm = t.getcol("TIME")
         a1, a2 = t.getcol("ANTENNA1"), t.getcol("ANTENNA2")
@@ -64,6 +68,8 @@ class MsInfo:
 
     def rows(self, s0, s1):
         """Row numbers of time slots [s0, s1) (relative to the first used slot)."""
+        if self.sorted:  # rows in time order: one range of rows
+            return np.arange(*np.searchsorted(self.slot, [s0, s1]))
         return np.flatnonzero((self.slot >= s0) & (self.slot < s1))
 
 

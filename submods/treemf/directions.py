@@ -45,6 +45,7 @@ and offset are re-referenced in the same way.
 """
 import numpy as np
 
+from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
 from submods.treemf.solver import _gains, _z, array_objective, build_nodes, converge, treemf
 
 
@@ -273,8 +274,8 @@ def shared_offsets(probs, params, fitter, group_of, ref, active, tau=None, use=N
 def joint_refine(zs, starts, x, share_b, share_c, pens=None, c_pen=None, p=1, eps3=0.0,
                  iters=50, rows=None):
     """
-    Joint Gauss-Newton fit (the IRLS form of fitter.vm_refine) of the nodes of one station in
-    all directions: per node i the model a_i B(x) + b + c x on the coherent sum z_i, with b and/or
+    Joint Gauss-Newton fit (the IRLS form of fitter.vm_refine, with its Newton steps near the
+    optimum) of the nodes of one station in all directions: per node i the model a_i B(x) + b + c x on the coherent sum z_i, with b and/or
     c shared by all the nodes.
 
     Parameters
@@ -322,22 +323,42 @@ def joint_refine(zs, starts, x, share_b, share_c, pens=None, c_pen=None, p=1, ep
                 pm[i], pp[i] = pen[0][0], pen[1][0]
     if c_pen is not None and share_c:
         pm[n + nb], pp[n + nb] = c_pen
+    Js = []
+    for i in range(n):
+        B, X = rows[i]
+        J = np.zeros((len(X), npar))
+        J[:, i], J[:, ib(i)], J[:, ic(i)] = B, 1.0, X
+        Js.append(J)
     for _ in range(iters):
         g = -pp * (par - pm)
         H = np.diag(pp.copy())
+        crs = []
         for i in range(n):
             B, X = rows[i]
             r = ys[i] - (par[i] * B + par[ib(i)] + par[ic(i)] * X)
-            J = np.zeros((len(X), npar))
-            J[:, i], J[:, ib(i)], J[:, ic(i)] = B, 1.0, X
-            g += J.T @ (ws[i] * np.sin(r))
-            H += (J * (ws[i] * np.maximum(np.cos(r), 0.05))[:, None]).T @ J
+            crs.append(np.cos(r))
+            g += Js[i].T @ (ws[i] * np.sin(r))
+            H += (Js[i] * (ws[i] * np.maximum(crs[i], 0.05))[:, None]).T @ Js[i]
         try:
             step = np.linalg.solve(H, g)
         except np.linalg.LinAlgError:
             step = np.linalg.lstsq(H, g, rcond=None)[0]
+        size, tol = np.max(np.abs(step)), 1e-10
+        if size < NEWTON_AT:
+            # near the optimum: the Newton step of the true Hessian (see fitter.refine_batch)
+            Hn = np.diag(pp.copy())
+            for i in range(n):
+                Hn += (Js[i] * (ws[i] * crs[i])[:, None]).T @ Js[i]
+            try:
+                ev = np.linalg.eigvalsh(Hn)
+                if ev[0] > 1e-8 * ev[-1]:
+                    sn = np.linalg.solve(Hn, g)
+                    if np.max(np.abs(sn)) < NEWTON_MAX:
+                        step, size, tol = sn, np.max(np.abs(sn)), NEWTON_TOL
+            except np.linalg.LinAlgError:
+                pass
         par += step
-        if np.max(np.abs(step)) < 1e-10:
+        if size < tol:
             break
     out = np.zeros((n, 3))
     for i in range(n):

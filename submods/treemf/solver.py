@@ -136,6 +136,11 @@ def noise_var(slots):
     return max((pd - pm) / 2, 1e-3 * pm)
 
 
+# Mean-field sweeps at the final temperature stop when no soft gain changed by more than this
+# (the hard sweeps that follow converge to a mean phase change of 1e-4 rad)
+MF_TOL = 1e-5
+
+
 def _z(node, hflat):
     return np.sum(node["Y"] * hflat[node["pidx"]], axis=0)
 
@@ -189,14 +194,21 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
     for k in ref_nodes:
         h[k] = 1.0
         hflat[nodes[k]["members"]] = 1.0
+    states = [{} for _ in range(nn)]  # per node, between its updates (fitter.mf_rows)
     for it in range(nsweep):
-        T = T0 * (1.0 / T0) ** min(1.0, it / max(nhot - 1, 1))
+        cool = min(1.0, it / max(nhot - 1, 1))
+        T = T0 * (1.0 / T0) ** cool
+        change = 0.0
         for k in order:
             z = _z(nodes[k], hflat)
             if not np.any(np.abs(z) > 0):
                 continue
-            h[k] = meanfield_update(z, fitter, sig2, T, nodes[k]["ant"], prior)
-            hflat[nodes[k]["members"]] = h[k]
+            hk = meanfield_update(z, fitter, sig2, T, nodes[k]["ant"], prior, states[k])
+            change = max(change, float(np.max(np.abs(hk - h[k]))))
+            h[k] = hk
+            hflat[nodes[k]["members"]] = hk
+        if cool >= 1.0 and change < MF_TOL:
+            break  # the soft gains have converged at the final temperature
     params = np.zeros((nn, fitter.npar))
     for k in order:
         f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior)
@@ -217,9 +229,11 @@ def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4):
         hflat[nd["members"]] = g[k]
     order = [k for k in np.argsort([-nd["sens"] for nd in nodes]) if k not in ref_set]
     g_old = g.copy()
+    states = [{} for _ in nodes]  # per node, between its fits (fitter.fit_rows)
     for it in range(maxsweeps):
         for k in order:
-            f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior, p0=params[k])
+            f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior, p0=params[k],
+                           st=states[k])
             if f is None or not np.all(np.isfinite(f)):
                 continue
             dlt = f - params[k]

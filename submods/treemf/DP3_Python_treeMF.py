@@ -45,9 +45,17 @@ treeMF keys (<step>.treemf.*):
                         is the tied core with tiecore; without core stations the most sensitive
                         within 100 km of the array centre) or 'sens' (the most sensitive)
   nsweep, T0            mean-field sweeps (30), start temperature (3)
-  tecstep               TEC grid step (TECU; default 0.005, or finer where a grid cell would move
+  tecstep               TEC grid step (TECU; default 0.01, or finer where a grid cell would move
                         the phase by more than 0.5 rad across the band: 0.5 / (K_TEC (1/nu_min -
-                        1/nu_max)) TECU, which matters below about 40 MHz)
+                        1/nu_max)) TECU, which matters below about 100 MHz; fr=tied and polalign
+                        start from 0.005)
+  nfft                  FFT length that sets the delay grid of the search: the delay bins are
+                        1 / (nfft x channel-block width) apart. Default 1024 where that is at
+                        least 6 bins per delay resolution element 1 / bandwidth (up to 170 channel
+                        blocks across the band), else 2048; fr=tied and polalign use 2048. At
+                        least twice the number of channel blocks across the band is always used.
+                        The search cost is proportional to the number of (TEC, delay) grid cells.
+                        Models without a free phase offset set their own finer grid
   delaycentre           centre of each station's delay window (the bound delaymax applies around it):
                         'zero' (default), 'track' (from the data: a delay track per station over
                         the whole MS, see below) or an h5parm with delay000 (e.g. a previous solve,
@@ -274,8 +282,25 @@ enter). The RM is per station, relative to the reference. Keys:
                         and block, from the residuals of all solutions in the block. The slow RM
                         absorbs what the tie and term 2 do not describe (map errors, a slowly
                         changing field)
-  fr_npass              tied: passes over all solutions with the tie (default 3); the first starts
-                        from a pass with a free RM, the slow RM is updated between the passes
+  fr_npass              tied: the most passes over all solutions with the tie (default 3); the
+                        first starts from a pass with a free RM, the slow RM is updated between the
+                        passes
+  fr_tol                tied: stop the passes when the slow-RM update moves the RR-LL phase by less
+                        than this (rad, the largest change over stations and blocks, at the lowest
+                        frequency; default 0.05; 0: always fr_npass passes). With fr_kappa=auto or
+                        tec3=auto the kappa factor and C3 must also be unchanged by the update
+  fr_slowsigma          tied: width (rad/m^2) of a Gaussian prior on the slow RM of each station
+                        relative to the reference, centred on term 2: a number, 'none' (flat) or
+                        'auto' (default: 0.02 with fr_term2=spinifex, none with fr_term2=none,
+                        where the slow RM also carries the part term 2 describes). It
+                        shrinks the first estimate (the median over the block of the free-pass RM
+                        minus the tie, by its uncertainty from the scatter) and enters each
+                        slow-RM update, where it also chooses between likelihood peaks: a
+                        station that the data do not constrain stays near term 2 instead of
+                        taking a noise peak
+  fr_warmstart          tied, one direction: each tied pass starts every interval from the previous
+                        pass's solution (hard sweeps only, without the mean-field start-up; default
+                        True)
   fr_applied            tied: an RM correction already in the data (for example from the
                         pipeline, or an earlier facetselfcal phase-difference solve) removes part of
                         the RM that the tie describes, so it must be added back: 'none' (default:
@@ -360,6 +385,7 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, 
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
+                       nfft=None,
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
                        rmextract_ionexpath="./IONEXdata/", rmextract_server="http://chapman.upc.es",
@@ -376,11 +402,13 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, 
                        ddpasses=4, ddtol=1e-3, tec3_ddprofile="bright",
                        fr="none", fr_rmmax=0.5, fr_rmstep=None, fr_output="auto",
                        fr_kappa="spinifex", fr_kappafactor=1.0, fr_slowblock=30.0, fr_npass=3,
+                       fr_tol=0.05, fr_warmstart=True, fr_slowsigma="auto",
                        fr_term2="spinifex", fr_applied="none", fr_ionexdir="./IONEXdata/",
                        fr_ionexprefix="uqr", fr_ionexserver=None, fr_height=None,
                        fr_spinifex_step=300.0, fr_ddfree="shared", fr_kappamin=0.6,
                        fr_kappamax=1.4, fr_kappastep=0.05, fr_kappasigma=0.1)
 FR_MODES = ("none", "free", "tied")
+FR_SLOWSIGMA_AUTO = 0.02  # rad/m^2: fr_slowsigma=auto with fr_term2=spinifex
 
 # shared with the worker processes (set before forking)
 G = {}
@@ -467,6 +495,9 @@ def configure(kv):
     for k in ("delaysigma", "priorcal", "rmstep", "offsetsigma", "tecstep"):
         tm[k] = None if tm[k] in (None, "", "None", "none") else float(tm[k])
     tm["nsweep"] = int(tm["nsweep"])
+    tm["nfft"] = None if tm["nfft"] in (None, "", "None", "none", "auto") else int(tm["nfft"])
+    if tm["nfft"] is not None and tm["nfft"] < 2:
+        raise ValueError("treemf.nfft must be at least 2")
     tm["propagate"] = as_bool(tm["propagate"])
     tm["tiecore"] = as_bool(tm["tiecore"])
     tm["pdiffmodel"] = as_bool(tm["pdiffmodel"])
@@ -592,8 +623,9 @@ def configure_fr(tm, ndir):
     if tm["fr"] not in FR_MODES:
         raise ValueError(f"treemf.fr must be one of {', '.join(FR_MODES)}, got {tm['fr']}")
     for k in ("fr_rmmax", "fr_kappafactor", "fr_slowblock", "fr_spinifex_step", "fr_kappamin",
-              "fr_kappamax", "fr_kappastep"):
+              "fr_kappamax", "fr_kappastep", "fr_tol"):
         tm[k] = float(tm[k])
+    tm["fr_warmstart"] = as_bool(tm["fr_warmstart"])
     tm["fr_kappasigma"] = None if tm["fr_kappasigma"] in (None, "", "None", "none") else float(tm["fr_kappasigma"])
     tm["fr_npass"] = int(tm["fr_npass"])
     for k in ("fr_rmstep", "fr_height"):
@@ -621,6 +653,15 @@ def configure_fr(tm, ndir):
     tm["fr_term2"] = str(tm["fr_term2"]).strip().lower()
     if tm["fr_term2"] not in ("spinifex", "none"):
         raise ValueError(f"treemf.fr_term2 must be 'spinifex' or 'none', got {tm['fr_term2']}")
+    ss = str(tm["fr_slowsigma"]).strip().lower()
+    if ss in ("", "none"):
+        tm["fr_slowsigma"] = None
+    elif ss == "auto":
+        tm["fr_slowsigma"] = FR_SLOWSIGMA_AUTO if tm["fr_term2"] == "spinifex" else None
+    else:
+        tm["fr_slowsigma"] = float(ss)
+        if tm["fr_slowsigma"] <= 0:
+            raise ValueError(f"treemf.fr_slowsigma must be > 0, 'none' or 'auto', got {ss}")
     app = tm["fr_applied"]
     if isinstance(app, str) and app.strip().lower() in ("none", "spinifex", ""):
         tm["fr_applied"] = app.strip().lower() or "none"
@@ -655,6 +696,26 @@ def configure_fr(tm, ndir):
         if tm["fr_term2"] == "spinifex" and isinstance(tm["fr_kappa"], float):
             raise ValueError("treemf.fr_term2=spinifex needs the slant TEC: fr_kappa spinifex or a "
                              "file with stec (or set fr_term2=none)")
+
+
+def default_grid(tm, nu_blk):
+    """The TEC grid step (TECU) and the FFT length of the delay grid of the search, for the keys
+    treemf.tecstep and treemf.nfft that are not set.
+
+    The search only has to give the refinement a start inside the right peak, but a peak that
+    falls between grid cells is seen lower than it is, which costs correct solutions at the lowest
+    S/N. A TEC cell therefore moves the phase by at most 0.5 rad across the band and is at most
+    0.01 TECU, and the delay grid has 1024 bins where that is at least 6 bins per delay resolution
+    element 1 / bandwidth, else 2048. The tied Faraday rotation solve, which feeds each pass with
+    the fits of the one before it, and the polalign models keep the finer grid (0.005 TECU at
+    most, 2048 bins)."""
+    fine = tm["fr"] == "tied" or tm["kind"] == "polalign"
+    tecstep = 0.005 if fine else 0.01
+    nspan = 1
+    if len(nu_blk) > 1:
+        tecstep = min(tecstep, 0.5 / (K_TEC * (1 / nu_blk[0] - 1 / nu_blk[-1])))
+        nspan = int(np.rint((nu_blk[-1] - nu_blk[0]) / np.median(np.diff(nu_blk)))) + 1
+    return tecstep, 2048 if fine or 6 * nspan > 1024 else 1024
 
 
 def setup(c):
@@ -706,20 +767,18 @@ def setup(c):
         fitter = FftFitter(nu_blk, tec_range=tm["rmmax"], tec_step=tm["rmstep"], delay_max=0.0,
                            fit_tec=fit_tec, fit_offset=fit_offset, fit_delay=False, kind="rm")
     else:
-        tecstep = tm["tecstep"]
-        if tecstep is None:
-            # 0.005 TECU, or finer where a cell would move the phase by more than 0.5 rad across
-            # the band (decameter wavelengths)
-            tecstep = min(0.005, 0.5 / (K_TEC * (1 / nu_blk[0] - 1 / nu_blk[-1])))
-        tm["tecstep_used"] = tecstep
+        tecstep, nfft = default_grid(tm, nu_blk)
+        tecstep = tecstep if tm["tecstep"] is None else tm["tecstep"]
+        nfft = nfft if tm["nfft"] is None else tm["nfft"]
+        tm["tecstep_used"], tm["nfft_used"] = tecstep, nfft
         if tm["fr"] != "none":
             # pass 0 of a tied solve is free; solve_interval sets the mode and the per-antenna terms
             fitter = FrFitter(nu_blk, mode="free", rmmax=tm["fr_rmmax"], rmstep=tm["fr_rmstep"],
-                              tec_range=tm["tecmax"], tec_step=tecstep,
+                              tec_range=tm["tecmax"], tec_step=tecstep, nfft=nfft,
                               delay_max=tm["delaymax"] * 1e-9, fit_tec=fit_tec,
                               fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
         else:
-            fitter = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tecstep,
+            fitter = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tecstep, nfft=nfft,
                                delay_max=tm["delaymax"] * 1e-9, fit_tec=fit_tec,
                                fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     minsnr = None
@@ -758,7 +817,7 @@ def setup(c):
         if tm["delayshare_used"] or tm["offsetshare_used"]:
             # the per-direction fits with the shared terms fixed per antenna (the delay as the
             # window centre, the offset as the fixed offset): the model without them
-            kw = dict(tec_range=tm["tecmax"], tec_step=tm["tecstep_used"],
+            kw = dict(tec_range=tm["tecmax"], tec_step=tm["tecstep_used"], nfft=tm["nfft_used"],
                       delay_max=0.0 if tm["delayshare_used"] else tm["delaymax"] * 1e-9,
                       fit_tec=fit_tec, fit_offset=fit_offset and not tm["offsetshare_used"],
                       fit_delay=fit_delay and not tm["delayshare_used"], c3=c3_start(tm))
@@ -767,16 +826,16 @@ def setup(c):
                                      **kw)
             else:
                 fitter_sh = FftFitter(nu_blk, **kw)
-        if tm["fr"] != "none":
-            # tied: one kernel pair per antenna and direction (eta differs per direction)
-            for f in (fitter, fitter_sh):
-                if f is not None:
-                    f.reserve_kernels(nant * c["ndir"] + 1)
         dirs = tm["dirs"]
         if dirs is None:
             print("WARNING: no treemf.dirs: the phase centre is used as the coordinates of all "
                   "directions (h5parm source table and TEC prior geometry)")
             dirs = np.tile(np.asarray(info.pdir, float), (c["ndir"], 1))
+    if tm["fr"] != "none":
+        # tied: one kernel pair per antenna and direction (eta differs per direction)
+        for f in (fitter, fitter_sh):
+            if f is not None:
+                f.reserve_kernels(nant * c["ndir"] + 1)
     return dict(info=info, nant=nant, solint=solint, nsub=nsub, blocks=blocks, nu_blk=nu_blk,
                 factors=factors, group_of=group_of, fitter=fitter, wide=wide, block_of=block_of,
                 nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs)
@@ -886,7 +945,14 @@ def solve_interval(i, prev):
         keep = fr_interval_terms(i, ref)
     prior, cen = interval_prior(i, P, prev)
     ref_nodes = sorted(set(prob["node_of"][:, ref]))
-    params, nsw = treemf(prob, ref_nodes, fitter, sig2, prior, tm["nsweep"], tm["T0"])
+    # tied passes: start from the previous pass's solution of the interval (fr_warmstart)
+    p0 = G["fr_p0"][i] if G.get("fr_p0") is not None and G.get("fr_mode") == "tied" else None
+    if p0 is not None and p0.shape == (len(nodes), fitter.npar):
+        p0 = p0.copy()
+        p0[:, 3] = 0.0  # the tied RM follows from the TEC and the RM centre
+        params, nsw = converge(prob, p0, set(ref_nodes), fitter, prior)
+    else:
+        params, nsw = treemf(prob, ref_nodes, fitter, sig2, prior, tm["nsweep"], tm["T0"])
     ndet = 0
     if tm["kind"] in ("rm", "polalign") and tm["minsnr"] != 0:
         thr = S["minsnr"] if tm["minsnr"] == "auto" else tm["minsnr"]
@@ -905,6 +971,7 @@ def solve_interval(i, prev):
         out["rm"] = np.zeros((nsub, nant))
         if G.get("fr_mode") == "tied":
             out["sums"] = fr_slow_sums(prob, params, fitter, ref_nodes, keep, nant)
+            out["sig2"] = sig2
     for s in range(nsub):
         k = prob["node_of"][s * solint // nsub]
         out["tec"][s], out["phase"][s], out["delay"][s] = tec[k], off[k], dl[k]
@@ -914,6 +981,8 @@ def solve_interval(i, prev):
         out["detected"][s] = [kk not in weak for kk in k]
     out.update(ref=ref, sweeps=nsw, last=(out["tec"][-1].copy(), out["delay"][-1].copy(),
                                           out["weight"][-1] > 0))
+    if fr:
+        out["params"] = params
     if cen is not None:
         out["centre"] = cen
     out["seconds"] = time.time() - t0
@@ -1877,7 +1946,14 @@ def fr_run(t_start, frinfo):
         s0, w0 = np.concatenate(s0), np.concatenate(w0)
         for a in range(nant):
             if a != ref and w0[:, a].any():
-                Sb[b, a] = np.median(s0[w0[:, a], a])
+                v = s0[w0[:, a], a]
+                Sb[b, a] = np.median(v)
+                if tm["fr_slowsigma"] is not None:
+                    # shrink to term 2 by the prior and the uncertainty of the median (its scatter;
+                    # the values of the sub-solutions of an interval are not independent)
+                    nind = max(1, len(v) // max(1, S["nsub"]))
+                    sm2 = (1.2533 * 1.4826 * np.median(np.abs(v - Sb[b, a]))) ** 2 / nind
+                    Sb[b, a] *= tm["fr_slowsigma"] ** 2 / (tm["fr_slowsigma"] ** 2 + sm2)
     G["fr_S"] = Sb[block_of]
     hist = [Sb.copy()]
     G["fr_mode"] = "tied"
@@ -1887,21 +1963,47 @@ def fr_run(t_start, frinfo):
     profiled = tm["fr_kappaauto"] or tm["tec3"] == "auto"
     pinfo = []
     fitter = S["fitter"]
+    warm = tm["fr_warmstart"] and c["ndir"] == 1
     for p in range(1, tm["fr_npass"] + 1):
+        G["fr_p0"] = [results[i].get("params") for i in ints] if warm else None
         results = run_intervals(ints, t_start, f"intervals (tied, pass {p})")
+        G["fr_p0"] = None
         if p == tm["fr_npass"]:
             break
         refs = np.array([results[i]["ref"] for i in ints])
+        prec = 0.0 if tm["fr_slowsigma"] is None else tm["fr_slowsigma"] ** -2
+        sig2s = [float(np.mean(np.atleast_1d(results[i].get("sig2", 1.0)))) for i in ints]
         Sb, bref = slow_rm_blocks([results[i]["sums"] for i in ints], block_of, refs, nant,
-                                  fitter.lam2, fitter.rmmax, fitter.rmstep, S_cur=hist[-1])
-        print(f"  slow RM update {p}: change rms {np.sqrt(np.mean((Sb - hist[-1]) ** 2)):.4f} rad/m^2 "
-              f"({time.time() - t_start:.0f} s)", flush=True)
+                                  fitter.lam2, fitter.rmmax, fitter.rmstep, S_cur=hist[-1], prec=prec,
+                                  sig2=sig2s)
+        dS = np.abs(Sb - hist[-1])
+        dph = 2 * float(np.max(fitter.lam2)) * float(dS.max())
+        print(f"  slow RM update {p}: change rms {np.sqrt(np.mean(dS ** 2)):.4f}, max {dS.max():.4f} rad/m^2 "
+              f"({dph:.3f} rad RR-LL phase at the lowest frequency) ({time.time() - t_start:.0f} s)",
+              flush=True)
+        conv = tm["fr_tol"] > 0 and dph < tm["fr_tol"]
         if profiled:
+            kfac_old = G["fr_kfac"].copy()
+            c3_old = None if G.get("c3") is None else np.array(G["c3"], float)
             Sb, info = fr_profile_update(results, block_of, bref, Sb, t_start, p)
-            pinfo.append(info)
+            c3_new = None if G.get("c3") is None else np.array(G["c3"], float)
+            conv = conv and np.max(np.abs(G["fr_kfac"] - kfac_old)) < 0.5 * tm["fr_kappastep"] and \
+                ((c3_old is None and c3_new is None) or
+                 (c3_old is not None and c3_new is not None and np.allclose(c3_old, c3_new)))
+            if conv:
+                # the results of this pass used the old factor and C3: keep them with the solutions
+                G["fr_kfac"] = kfac_old
+                if c3_old is not None:
+                    G["c3"] = c3_old
+            else:
+                pinfo.append(info)
+        if conv:
+            print(f"  converged after tied pass {p} (fr_tol {tm['fr_tol']:g} rad): no further passes",
+                  flush=True)
+            break
         hist.append(Sb.copy())
         G["fr_S"] = Sb[block_of]
-    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {tm['fr_npass']} tied passes; "
+    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {p} tied passes; "
           f"term 2 {tm['fr_term2']}, applied RM "
           f"{tm['fr_applied'] if isinstance(tm['fr_applied'], str) else 'from h5parm'}")
     frinfo.update(slow_rm_blocks=np.array(hist), slow_block_of=block_of, slow_rm=G["fr_S"],
@@ -1962,7 +2064,9 @@ def delay_track(t_start):
                        tm["delaytrack_nperm"])
     nproc = max(1, min(c["nproc"], nint))
     pool = mp.get_context("fork").Pool(nproc) if nproc > 1 else None
-    res = pool.imap_unordered(profile_interval, range(nint), chunksize=2) if pool else \
+    # in the order of the intervals: the reference kept and the shifts of the permutation test
+    # then do not depend on which process finishes first
+    res = pool.imap(profile_interval, range(nint), chunksize=2) if pool else \
         map(profile_interval, range(nint))
     # maps relative to different references cannot be stacked: keep the first reference's
     ref0, nskip = None, 0
@@ -2281,8 +2385,26 @@ def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
               f"{1e9 * np.abs(dl[ok]).max():.3f} ns; |offset| median {np.median(np.abs(off[ok])):.3f} rad")
 
 
+def tune_malloc():
+    """
+    Keep numpy's large temporaries on the heap (glibc): by default every array above 128 kB is
+    mapped from and returned to the system, and the solver makes several of a few MB in every
+    station update, so that a fifth of the run time went into page faults. Set before the worker
+    processes are forked; without glibc nothing changes.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 32 << 20)  # M_MMAP_THRESHOLD (its maximum, 32 MB)
+        libc.mallopt(-1, 256 << 20)  # M_TRIM_THRESHOLD
+        libc.mallopt(-2, 64 << 20)  # M_TOP_PAD
+    except (OSError, AttributeError):
+        pass
+
+
 def main(argv=None):
     t_start = time.time()
+    tune_malloc()
     kv = ps.read_args(sys.argv[1:] if argv is None else argv)
     print("DP3_Python_treeMF\nParameters:\n" + "\n".join(f"  {k}={v}" for k, v in sorted(kv.items())))
     c = configure(kv)
@@ -2313,15 +2435,20 @@ def main(argv=None):
              f"reference {tm['polalignref']}, "
              if tm["kind"] == "polalign" else
              f"model {tm['model']}, delay bound {tm['delaymax']} ns, TEC bound {tm['tecmax']} TECU, "
-             f"TEC grid step {tm['tecstep_used']:.4g} TECU, TEC prior {tm['tecprior']}"
+             f"TEC grid step {S['fitter'].tecs[1] - S['fitter'].tecs[0] if len(S['fitter'].tecs) > 1 else 0:.4g} "
+             f"TECU, delay grid step {1e9 / (S['fitter'].nfft * S['fitter'].dnu):.4g} ns (nfft "
+             f"{S['fitter'].nfft}), TEC prior {tm['tecprior']}"
              f"{' (s100 %.3g TECU)' % tm['tecsig100'] if tm['tecprior'] == 'geometric' else ''}, "
              + (f"third-order term C3 {tm['tec3']}{'' if tm['tec3'] == 'auto' else ' MHz^2'}, "
                 if tm["tec3"] != 0 else ""))
           + f"propagate {tm['propagate']}"
           + (f"; joint Faraday rotation fit fr={tm['fr']} on RR and LL (RM bound {tm['fr_rmmax']:g}, grid "
              f"step {S['fitter'].rmstep:.4g} rad/m^2"
-             + (f"; kappa {tm['fr_kappa']}, slow RM per {tm['fr_slowblock']:g} min, {tm['fr_npass']} "
-                f"tied passes, term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
+             + (f"; kappa {tm['fr_kappa']}, slow RM per {tm['fr_slowblock']:g} min, at most {tm['fr_npass']} "
+                f"tied passes (fr_tol {tm['fr_tol']:g} rad{', warm start' if tm['fr_warmstart'] and c['ndir'] == 1 else ''}"
+                + (f", slow-RM prior {tm['fr_slowsigma']:g} rad/m^2" if tm["fr_slowsigma"] is not None else "")
+                + "), "
+                f"term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
              if tm["fr"] != "none" else ""))
     nint, nsub, nant = S["nint"], S["nsub"], S["nant"]
     trk_blk, trk_info = None, None
