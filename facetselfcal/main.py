@@ -123,6 +123,7 @@ from submods.h5_helpers.nan_values import (remove_nans,
                                            removenans_fulljones)
 from submods.h5_helpers.overwrite_table import (copy_over_source_direction_h5,
                                                 set_weights_h5_to_one)
+from submods.h5_helpers.pol_basis import set_h5_pol_basis
 from submods.h5_helpers.reset_h5parm_structure import fix_h5
 from submods.h5_helpers.reset_solutions import (resetsolsfordir,
                                                 resetsolsforstations)
@@ -321,7 +322,7 @@ from submods.facet_directions import (remove_previous_run_directions,
                                       write_ds9_regions)
 from submods.ms_info import (check_phaseup_station, checklongbaseline,
                              choose_refant_from_ms, get_frequencies_from_ms,
-                             is_linear_ms)
+                             is_linear_ms, ms_pol_basis)
 from submods.ms_operations import (_write_stack_imaging_group_manifest,
                                    applycal_restart_di, archive, average,
                                    cleanup, concat_ms_wsclean_facetimaging,
@@ -2503,6 +2504,10 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
             single_pol_merge = True
         else:
             single_pol_merge = False
+        # the solutions have the basis of the data (phase-difference solutions on linear data are
+        # converted to linear above); it also names XX, YY solutions of circular data, such as a
+        # --preapplyH5-list file of a solver that always writes XX, YY, as circular
+        merge_basis = ms_pol_basis(ms)
 
         # reset h5parm structure
         if not merge_all_in_one:  # only for a DDE solve
@@ -2525,11 +2530,11 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
             and ('treemf' not in args['soltype_list']):
             merge_h5(h5_out=parmdbmergename, h5_tables=parmdbmergelist[msnumber][::-1],
                      merge_all_in_one=merge_all_in_one,
-                     propagate_weights=True, single_pol=single_pol_merge)
+                     propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis)
         else:
             merge_h5(h5_out=parmdbmergename, h5_tables=parmdbmergelist[msnumber][::-1], ms_files=ms,
                      convert_tec=True, merge_all_in_one=merge_all_in_one,
-                     propagate_weights=True, single_pol=single_pol_merge)
+                     propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis)
         # add CS stations back for superstation (only LOFAR MSs are phased up)
         phasedup_ms = mslist_beforephaseup is not None and telescope_of(ms) == 'LOFAR'
         if phasedup_ms:
@@ -2542,7 +2547,7 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                                                     "addCS_selfcalcycle"), h5_tables=parmdbmergename,
                      ms_files=mslist_beforephaseup[msnumber], convert_tec=True,
                      merge_all_in_one=merge_all_in_one, single_pol=single_pol_merge,
-                     propagate_weights=True, add_cs=True)
+                     propagate_weights=True, add_cs=True, pol_basis=merge_basis)
 
         # make LINEAR solutions from CIRCULAR (never do a single_pol merge here!)
         if ('scalarphasediff' in args['soltype_list']) or ('scalarphasediffFR' in args['soltype_list']) \
@@ -3551,6 +3556,13 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             # in the scalarphase layout, checked, plotted and merged as scalarphase
             soltype = 'scalarphase'
 
+    # name the polarizations of the solutions in the basis they were solved in: phase-difference solves
+    # (RR conj(LL)) are circular, the others have the basis of the data
+    solution_basis = 'circular' if incol == 'DATA_CIRCULAR_PHASEDIFF' or soltypein == 'treemfphasediff' \
+        else ms_pol_basis(ms)
+    if solution_basis is not None and os.path.isfile(parmdb) and set_h5_pol_basis(parmdb, solution_basis):
+        logger.info(f'Polarizations of {parmdb} named in the {solution_basis} basis')
+
     if ms_tmp is not None:
         # remove the temporary MS
         terminal_print('Removing temporary MS:', ms_tmp)
@@ -3663,10 +3675,11 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         terminal_print('Fiting for Faraday Rotation with losoto on the phase differences')
         # work with copies H5 because losoto changes the format splitting off the length 1 direction axis creating issues
         # with H5merge (also add additional solution talbes which we do not want)
-        shutil.copy(parmdb, 'FRcopy' + parmdb)
+        frcopy = os.path.join(os.path.dirname(parmdb), 'FRcopy' + os.path.basename(parmdb))
+        shutil.copy(parmdb, frcopy)
         losoto_parsetFR = create_losoto_FRparset(ms, refant=findrefant_core(parmdb, telescope=telescope), outplotname=outplotname,dejump=dejumpFR,skip_solution_plotting=args["skip_solution_plotting"])
-        run('losoto ' + 'FRcopy' + parmdb + ' ' + losoto_parsetFR)
-        rotationmeasure_to_phase('FRcopy' + parmdb, parmdb, dejump=dejumpFR)
+        run('losoto ' + frcopy + ' ' + losoto_parsetFR)
+        rotationmeasure_to_phase(frcopy, parmdb, dejump=dejumpFR)
         if not args["skip_solution_plotting"]:
             run('losoto ' + parmdb + ' ' + create_losoto_FRparsetplotfit(ms, refant=findrefant_core(parmdb, telescope=telescope),
                                                                      outplotname=outplotname))

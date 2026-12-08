@@ -688,6 +688,13 @@ def _read_fulljones(H):
     return jones, axes, pols
 
 
+def _cross_indices(pols):
+    """Indices of the off-diagonal Jones elements (XY, YX on linear, RL, LR on circular solutions)."""
+    if 'XY' in pols and 'YX' in pols:
+        return pols.index('XY'), pols.index('YX')
+    return pols.index('RL'), pols.index('LR')
+
+
 def _write_fulljones(H, jones, axes):
     """Write complex 2x2 solutions (standard axis order) to amplitude000/phase000, NaN means flagged."""
     ok = np.all(np.isfinite(jones), axis=-1, keepdims=True) & np.ones(jones.shape, dtype=bool)
@@ -709,7 +716,8 @@ def fix_leakage_gauge(h5parm):
     Parameters
     ----------
     h5parm : str
-        Full-Jones (leakage) h5parm with amplitude000 and phase000 and pols XX, XY, YX, YY.
+        Full-Jones (leakage) h5parm with amplitude000 and phase000 and pols XX, XY, YX, YY (or
+        RR, RL, LR, LL).
 
     Returns
     -------
@@ -718,7 +726,7 @@ def fix_leakage_gauge(h5parm):
     """
     with tables.open_file(h5parm, 'r+') as H:
         jones, axes, pols = _read_fulljones(H)
-        ixy, iyx = pols.index('XY'), pols.index('YX')
+        ixy, iyx = _cross_indices(pols)
         dx, dy = jones[..., ixy], jones[..., iyx]
         with np.errstate(all='ignore'):
             c = -np.nanmean(dx - np.conj(dy), axis=2, keepdims=True) / 2.
@@ -742,7 +750,7 @@ def qa_leakage(h5parm, window=15, nsigma=5., dmax=0.3, chan_frac=0.5, ant_frac=0
     Parameters
     ----------
     h5parm : str
-        Full-Jones (leakage) h5parm with pols XX, XY, YX, YY.
+        Full-Jones (leakage) h5parm with pols XX, XY, YX, YY (or RR, RL, LR, LL).
     window : int, optional
         Window (channels) of the running fit. Default is 15.
     nsigma : float, optional
@@ -767,7 +775,7 @@ def qa_leakage(h5parm, window=15, nsigma=5., dmax=0.3, chan_frac=0.5, ant_frac=0
     with tables.open_file(h5parm, 'r+') as H:
         jones, axes, pols = _read_fulljones(H)
         ants = [a.decode() if isinstance(a, bytes) else str(a) for a in H.root.sol000.amplitude000.ant[:]]
-        d = jones[..., [pols.index('XY'), pols.index('YX')]]
+        d = jones[..., list(_cross_indices(pols))]
         flagged0 = np.any(np.isnan(jones), axis=-1)
         # running_outliers normalises complex residuals by |smooth|, so use real and imaginary parts
         re, im = _real_imag(d)

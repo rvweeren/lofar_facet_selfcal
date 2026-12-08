@@ -30,6 +30,8 @@ import casacore.quanta as qa
 from casacore.tables import table  # type: ignore
 from losoto.h5parm import h5parm
 
+from submods.h5_helpers.pol_basis import LINEAR_POLS, pol_names
+from submods.ms_info import ms_pol_basis
 from submods.runtime_utils import _track_resource_phase, terminal_print
 
 
@@ -179,7 +181,8 @@ def solve_dqu(samples, nant, fitpol, nsigma=5., niter=3):
 def write_leakage_h5(h5out, template_ms, freqs, time, dR, dL, direction):
     """
     Leakage h5parm in the layout of a DP3 DDECal leakage solve (amplitude000, phase000; axes time, freq,
-    ant, dir, pol XX, XY, YX, YY; flagged (NaN, weight 0) where there is no solution).
+    ant, dir, pol RR, RL, LR, LL on circular data, XX, XY, YX, YY on linear data; flagged (NaN, weight 0)
+    where there is no solution).
 
     Parameters
     ----------
@@ -203,7 +206,8 @@ def write_leakage_h5(h5out, template_ms, freqs, time, dR, dL, direction):
     ss.obj.antenna.append(list(zip(names, positions)))
     ss.obj.source.append([('pointing', list(direction))])
     axes = ['time', 'freq', 'ant', 'dir', 'pol']
-    axesvals = [np.array([time]), np.asarray(freqs, dtype=float), names, ['pointing'], ['XX', 'XY', 'YX', 'YY']]
+    pols = pol_names(LINEAR_POLS, ms_pol_basis(template_ms) or 'linear')
+    axesvals = [np.array([time]), np.asarray(freqs, dtype=float), names, ['pointing'], pols]
     ss.makeSoltab('amplitude', 'amplitude000', axesNames=axes, axesVals=axesvals,
                   vals=np.where(ok, np.abs(jones), np.nan), weights=ok.astype(float))
     ss.makeSoltab('phase', 'phase000', axesNames=axes, axesVals=axesvals,

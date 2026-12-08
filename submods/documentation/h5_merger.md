@@ -55,6 +55,25 @@ or\
 ```h5_merger -in *.h5 -out out.h5 --lin2circ```\
 ```--circ2lin``` and ```-lin2circ``` can be added to any type of merge, as this conversion will be done at the end of the algorithm.
 
+#### Polarization basis of the solutions
+
+The polarization names of a solution table say in which basis the solutions are: RR, LL (RR, RL, LR, LL for full-Jones)
+for circular data, XX, YY (XX, XY, YX, YY) for linear data. Scalar solutions have no polarization axis (or the single
+name I after ```--single_pol```) and are the same in both bases. The output polarizations are named in the basis of the
+inputs; ```--circ2lin``` and ```--lin2circ``` name them in the converted basis.
+
+Solvers that always name the polarizations XX, YY (DP3 versions without circular names) also do so for solutions of
+circular data, so XX, YY names can belong to circular solutions, while RR, LL names are always circular. Therefore:
+- inputs with XX, YY names and inputs with RR, LL names are only merged when ```--pol_basis``` gives the basis. Give
+  ```--pol_basis circular``` if the XX, YY solutions were solved on circular data; the output is then named RR, LL.
+  ```--pol_basis linear``` stops on inputs with RR, LL names.
+- ```--lin2circ``` stops on inputs with RR, LL names; ```--circ2lin``` accepts XX, YY names (as circular solutions).
+
+```h5_merger -in new_circular.h5 old_circular_named_XX.h5 -out out.h5 --pol_basis circular```
+
+facetselfcal names the polarizations of its solutions in the basis they were solved in (phase-difference solutions are
+circular, also on linear data) and merges with the basis of the data.
+
 #### 7) Merge h5 solutions with different freq and time axis:
 
 ```h5_merger -in *.h5 -out out.h5 --merge_diff_freq```\

@@ -198,6 +198,12 @@ jobs:
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polchange.py'
 
+      - name: Test polarization basis names of solutions (h5_helpers/pol_basis, h5_merger --pol_basis)
+        run: |
+          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_pol_basis.py'
+
       - name: Run --auto with facetselfcal
         run: |
           run_directory="$(mktemp -d "$RUNNER_TEMP/facetselfcal.XXXXXX")"

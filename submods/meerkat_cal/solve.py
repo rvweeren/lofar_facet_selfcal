@@ -13,7 +13,9 @@ from submods.h5_helpers.h5_info import findrefant_core
 from submods.h5_helpers.modify_delay import fix_delayreference
 from submods.h5_helpers.modify_phase import fix_phasereference
 from submods.h5_helpers.modify_tec import fix_tecreference
+from submods.h5_helpers.pol_basis import set_h5_pol_basis
 from submods.meerkat_cal.prepare import nchan_divisible
+from submods.ms_info import ms_pol_basis
 from submods.runtime_utils import _track_resource_phase, allocated_cpu_count, run, terminal_print
 
 TREEMF_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'treemf',
@@ -179,6 +181,9 @@ def solve_ddecal(ms, h5out, mode, incol, solint=0, nchan=1, modelcol='MODEL_DATA
         cmd += f'ddecal.uvlambdamin={uvlambdamin} '
     terminal_print('DDECal solve:', cmd)
     run(cmd, log=True)
+    basis = ms_pol_basis(ms)  # name the polarizations in the basis of the data
+    if basis is not None:
+        set_h5_pol_basis(h5out, basis)
     if avgms is not None:
         shutil.rmtree(avgms)
     check_solutions(h5out)

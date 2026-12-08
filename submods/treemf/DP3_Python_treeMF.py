@@ -352,8 +352,8 @@ from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps,  
 from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
 from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # noqa: E402
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
-from submods.treemf.h5out import (add_rotationmeasure, solution_times, write_h5parm,  # noqa: E402
-                                  write_h5parm_phase, write_h5parm_phasediff)
+from submods.treemf.h5out import (add_rotationmeasure, diagonal_pols, solution_times,  # noqa: E402
+                                  write_h5parm, write_h5parm_phase, write_h5parm_phasediff)
 from submods.treemf.msio import MsInfo, SnrTable, read_slots  # noqa: E402
 try:
     from submods.runtime_utils import allocated_cpu_count  # noqa: E402
@@ -2201,7 +2201,8 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
         c3[i * nsub:(i + 1) * nsub] = r.get("c3") or 0.0
     c3 = c3[:n]
     if layout == "diagonalphase":
-        # per-channel phases, XX = phase + RM lambda^2 and YY = phase - RM lambda^2 (RR and LL)
+        # per-channel phases, RR = phase + RM lambda^2 and LL = phase - RM lambda^2 (correlations 0 and
+        # 3, named in the basis of the data)
         nu = info.nu[None, :, None]
         tv, ov, dv, rv = tec[:n][:, u], phase[:n][:, u], delay[:n][:, u], rm[:n][:, u]
         ph = np.zeros((n, len(info.nu), len(u), ndir, 2), np.float32)
@@ -2213,7 +2214,7 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
             ph[..., d, 1] = np.mod(base - th + np.pi, 2 * np.pi) - np.pi
         wt = np.broadcast_to(weight[:n][:, None, u, :, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dnames, S["dirs"], times, info.nu,
-                           ph, wt, parset_text, pols=["XX", "YY"])
+                           ph, wt, parset_text, pols=diagonal_pols(info.corr_type))
     elif tm["tec3"] != 0 or layout == "rotationmeasure":
         # per-channel phase: with the third-order term (DP3's tec+phase+delay layout has none),
         # and next to a rotationmeasure000 soltab (see write_fr)
@@ -2280,8 +2281,8 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
     h5parm of a joint Faraday rotation solve. fr_output 'rotationmeasure' (default for linear
     data): per-channel scalar phase000 (DP3's scalarphase layout) plus rotationmeasure000 (DP3's
     faradayrotation layout), which DP3 applies as a rotation of the linear basis. 'diagonalphase' (default for circular
-    data): per-channel phase000 with a pol axis, XX = phase + RM lambda^2 and YY = phase -
-    RM lambda^2 (correlations 0 and 3: RR and LL of circular data). All values also in
+    data): per-channel phase000 with a pol axis, correlation 0 = phase + RM lambda^2 and correlation
+    3 = phase - RM lambda^2 (RR and LL of circular data, named in the basis of the data). All values also in
     <h5parm>.fr.npz. tec, phase, delay, weight, rm: (ntime, nant).
     """
     info, tm = S["info"], c["treemf"]
@@ -2315,7 +2316,7 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
         ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
         wt = np.broadcast_to(wv[:, None, :, None, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times, info.nu,
-                           ph, wt, parset_text, pols=["XX", "YY"])
+                           ph, wt, parset_text, pols=diagonal_pols(info.corr_type))
     extra = {} if frinfo is None else {k: np.asarray(v) for k, v in frinfo.items()}
     np.savez(c["h5parm"] + ".fr.npz", times=times, ant=np.array([info.names[a] for a in u]),
              tec=tv, offset=ov, delay=dv, rm=rv, weight=wv, c3=c3 / 1e12, mode=tm["fr"], output=out,
@@ -2353,7 +2354,8 @@ def polalign_coremean(names, dl, off, wt, det):
 def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
     """
     Polalign h5parm in the LoSoTo polalign layout: per-channel phases, XX = 0 and
-    YY = -(2 pi tau nu + offset), the fitted X - Y gain phase with the sign that corrects Y onto X;
+    YY = -(2 pi tau nu + offset), the fitted X - Y gain phase with the sign that corrects Y onto X
+    (named RR and LL on circular data);
     delay and offset per solution in <h5parm>.polalign.npz. dl, off, wt, det: (ntime, nused);
     det is False where a station was below the detection threshold (written as no correction).
     """
@@ -2368,7 +2370,8 @@ def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
     ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
     w = np.repeat(np.repeat(wt[:, None, :, None, None], len(info.nu), axis=1), 2, axis=-1)
     write_h5parm_phase(c["h5parm"], info.names, info.pos, u, [f"[{c['modelcolumn']}]"], [info.pdir],
-                       times, info.nu, ph, w.astype(np.float32), parset_text, pols=["XX", "YY"])
+                       times, info.nu, ph, w.astype(np.float32), parset_text,
+                       pols=diagonal_pols(info.corr_type))
     np.savez(c["h5parm"] + ".polalign.npz", times=times, ant=np.array(names), delay=dl, offset=off,
              weight=wt, detected=det,
              alpha=np.array([r.get("alpha") or np.nan for _, r in sorted(results.items())]))
