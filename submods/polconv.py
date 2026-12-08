@@ -1,12 +1,3 @@
-"""
-This code is based on MockPyStep.py from https://dp3.readthedocs.io/en/latest/steps/PythonStep.html
-Polarization conversion implemented by Jurjen de Jong.
-
-To use this script in DPPP/DP3, you can save this file in the same folder as from where you run your DPPP command.
-Or you save this python file somewhere you like and run:
-export PYTHONPATH=/somewhere/you/like:$PYTHONPATH
-
-"""
 from subprocess import check_output
 import re
 import numpy as np

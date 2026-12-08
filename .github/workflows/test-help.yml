@@ -180,17 +180,23 @@ jobs:
           singularity exec --bind "$(pwd)":/repo flocs.sif \
           python /repo/submods/fits_compression.py --help
 
-      - name: Multi-directional merge h5_merger
+      - name: Test h5_merger merges and their output
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
-          python /repo/submods/h5_merger.py \
-          -in /repo/.github/data/dirtest?.h5 -out merged.h5 --single_pol --add_directions [0,0]
+          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_h5_merger_output.py'
 
-      - name: Full-Jones merge h5_merger
+      - name: Test polconv DP3 step (lin2circ, circ2lin, swapxy)
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
-          python /repo/submods/h5_merger.py \
-          -in /repo/.github/data/fulljones?.h5 -out fulljonesmerged.h5 --circ2lin
+          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polconv.py'
+
+      - name: Test h5parm polarisation conversion (h5_helpers/polchange)
+        run: |
+          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polchange.py'
 
       - name: Run --auto with facetselfcal
         run: |
