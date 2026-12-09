@@ -151,7 +151,8 @@ each direction is solved as a one-direction problem against the residual of the 
 D - sum over the other directions of g_p conj(g_q) M, in passes over the directions in order of
 model power (brightest first). solutions_per_direction has one entry per direction (or one for
 all), each dividing solint; the h5parm then has a dir axis on the finest solution-time grid, the
-coarser directions repeated. The models tec+phase+delay, tec+phase, tec+delay, tec,
+coarser directions repeated (as DP3: one solution per time slot when the largest entry is not a
+multiple of all the others, e.g. [3,2]). The models tec+phase+delay, tec+phase, tec+delay, tec,
 delay+phase and delay are supported; delaycentre and delayadapt are not. With tec3 one C3 per
 interval applies to all directions: a fixed value, or with 'auto' the C3 track (as above) from
 per-interval profiles of the solution at tec3_start; the intervals are then solved again at their
@@ -1045,10 +1046,16 @@ def setup(c):
         raise ValueError("treemf.pdifflag applies to the phase-difference fits, not to treemf.fr")
     if c["treemf"]["pdifflag"] and solint < 2:
         raise ValueError("treemf.pdifflag pairs adjacent time slots: it needs solint >= 2")
-    nsub = c["nsub"] if c["ndir"] == 1 else max(c["nsubs"])
+    nsub_max = c["nsub"] if c["ndir"] == 1 else max(c["nsubs"])
     for n in c["nsubs"]:
         if solint % n:
             raise ValueError(f"solutions_per_direction {n} must divide solint {solint}")
+    # sub-solutions per interval in the h5parm: as DP3 (SolutionResampler), the largest
+    # solutions_per_direction if it is a multiple of all of them, else one per time slot, so that
+    # every h5parm time cell lies within one sub-solution of every direction
+    nsub = nsub_max
+    if c["ndir"] > 1 and any(nsub_max % n for n in c["nsubs"]):
+        nsub = solint
     nch = len(info.nu)
     # as DP3: nchan 0 (or more than the channels) is one block, else floor(nch / nchan) blocks
     # with the leftover channels spread over them
@@ -1059,8 +1066,8 @@ def setup(c):
         raise ValueError(f"at least 3 channel blocks are needed for the fit, got {nblk}")
     factors = np.array(ps.value_per_station(c["aaf"], info.names, 1, int)) if c["aaf"] else \
         np.ones(nant, int)
-    if np.any(factors > nsub) or np.any(factors < 1):
-        raise ValueError(f"antenna averaging factors must be in 1..{nsub} (solutions_per_direction)")
+    if np.any(factors > nsub_max) or np.any(factors < 1):
+        raise ValueError(f"antenna averaging factors must be in 1..{nsub_max} (solutions_per_direction)")
     group_of = np.arange(nant)
     if c["antcon"].strip("[] "):
         for gi, grp in enumerate(ps.antenna_groups(c["antcon"])):
