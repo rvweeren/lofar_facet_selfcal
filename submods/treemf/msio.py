@@ -18,6 +18,7 @@ columns (circular, or linear converted as lin2circ), each scaled by the square r
 weight (circular: w_RR, w_LL; linear: 4 / sum of the inverse weights of the four correlations, the
 inverse noise variance of RR and LL); w = w_R + w_L. Linear data need all four correlations.
 """
+import os
 import warnings
 
 import numpy as np
@@ -53,6 +54,9 @@ class MsInfo:
         self.dt = float(t.getcell("INTERVAL", 0))
         self.ncorr = t.getcell("DATA", 0).shape[1]
         self.colnames = t.colnames()
+        # storage manager type per column (read_ahead: columns without random access)
+        self.stman = {col: dm.get("TYPE", "") for dm in t.getdminfo().values()
+                      for col in dm.get("COLUMNS", [])}
         t.close()
         cross = a1 != a2
         used = np.unique(np.concatenate([a1[cross], a2[cross]]))
@@ -371,9 +375,119 @@ def circular_weights(w, corr_type):
     return wc, wc
 
 
+# Storage managers that decode a column from its first row up to the rows asked for (no random
+# access): a read at row r costs as much as reading rows 0..r, so the columns are read once, in row
+# order (feed.SlotFeed), where the time order of the solve allows it.
+SEQUENTIAL_STMANS = ("SiscoStMan",)
+
+_TABLES = {}  # (pid, ms) -> the open main table of this process (see open_ms)
+
+
+def open_ms(ms):
+    """
+    The main table of ms, opened once per process and left open: reads of consecutive row ranges
+    by one process (a chunk of intervals) then continue where the last one ended, which a storage
+    manager without random access needs. A table opened by a parent process is not used by its
+    forked children (they would share its file positions).
+    """
+    key = (os.getpid(), ms)
+    t = _TABLES.get(key)
+    if t is None:
+        t = _TABLES[key] = table(ms, ack=False)
+    return t
+
+
+def close_ms():
+    """
+    Close the tables open_ms opened in this process. A process does this before it forks processes
+    that read the MS: casacore gives a forked process that opens the table again the open table it
+    inherited, with file positions it shares with the other processes.
+    """
+    pid = os.getpid()
+    for key in [k for k in _TABLES if k[0] == pid]:
+        _TABLES.pop(key).close()
+
+
+def corr_pair(info):
+    """The parallel-hand correlations averaged for datause=single."""
+    return [0, info.ncorr - 1] if info.ncorr > 1 else [0]
+
+
+def main_fields(info, reduce):
+    """(name, dtype, shape per row) of what read_main returns."""
+    nch, nc = len(info.nu), info.ncorr
+    f = [("a1", np.int32, ()), ("a2", np.int32, ()), ("uvw", np.float64, (3,))]
+    if reduce:
+        return f + [("d", np.complex64, (nch,)), ("bad", np.bool_, (nch,)), ("wsum", np.float32, (nch,))]
+    return f + [("data", np.complex64, (nch, nc)), ("flag", np.bool_, (nch, nc)),
+                ("wspec", np.float32, (nch, nc))]
+
+
+def model_fields(info, reduce):
+    """(name, dtype, shape per row) of what read_model returns."""
+    nch, nc = len(info.nu), info.ncorr
+    if reduce:
+        return [("m", np.complex64, (nch,)), ("fin", np.bool_, (nch,))]
+    return [("model", np.complex64, (nch, nc))]
+
+
+def read_main(sel, r0, nr, info, datacolumn, weightcolumn, reduce):
+    """
+    Antennas, UVW, data, flags and weights of rows [r0, r0 + nr) of the table (selection) sel, as
+    a dict. reduce (datause=single against model columns): d = the mean of the parallel hands,
+    bad = flagged or not finite in any correlation, wsum = the sum of the weights of the parallel
+    hands, each (nrow, nchan); else data, flag and wspec with all correlations.
+    """
+    def col(name):
+        return sel.getcol(name, startrow=r0, nrow=nr)
+
+    raw = dict(a1=col("ANTENNA1"), a2=col("ANTENNA2"), uvw=col("UVW"))
+    ch = info.chan
+    data, flag = col(datacolumn)[:, ch], col("FLAG")[:, ch]
+    if weightcolumn in info.colnames:
+        wspec = col(weightcolumn)[:, ch]
+    else:  # as DP3: WEIGHT copied to all channels, WEIGHT == 0 set to 1
+        wt = col("WEIGHT")
+        wt = np.where(wt == 0, 1.0, wt)
+        wspec = np.repeat(wt[:, None, :], data.shape[1], axis=1)
+    if reduce:
+        ip = corr_pair(info)
+        raw.update(d=data[..., ip].mean(axis=2),
+                   bad=flag.any(axis=2) | ~np.isfinite(data).all(axis=2),
+                   wsum=wspec[..., ip].sum(axis=2))
+    else:
+        raw.update(data=data, flag=flag, wspec=wspec)
+    return raw
+
+
+def read_model(sel, r0, nr, info, column, reduce):
+    """
+    Model column `column` of rows [r0, r0 + nr), as a dict. reduce: m = the mean of the parallel
+    hands and fin = finite in all correlations, each (nrow, nchan); else model with all
+    correlations.
+    """
+    x = sel.getcol(column, startrow=r0, nrow=nr)[:, info.chan]
+    if reduce:
+        return dict(m=x[..., corr_pair(info)].mean(axis=2), fin=np.isfinite(x).all(axis=2))
+    return dict(model=x)
+
+
+def read_raw(info, rows, datacolumn, modelcolumns, weightcolumn, reduce):
+    """read_main and read_model of every column in modelcolumns (a list, may be empty) for the
+    row numbers `rows`: the dict of read_main with models = the list of the read_model dicts."""
+    t = open_ms(info.ms)
+    if info.sorted and rows[-1] - rows[0] + 1 == len(rows):
+        sel, r0, nr = t, int(rows[0]), len(rows)
+    else:
+        sel, r0, nr = t.selectrows(rows), 0, len(rows)
+    raw = read_main(sel, r0, nr, info, datacolumn, weightcolumn, reduce)
+    raw["models"] = [read_model(sel, r0, nr, info, mc, reduce) for mc in modelcolumns]
+    return raw
+
+
 def read_slots(info, s0, s1, datacolumn, modelcolumn, weightcolumn, uvlmin=0.0, uvlmax=np.inf,
                uvmmin=0.0, uvmmax=np.inf, pdiff=None, pdiff_source="rrll", pdiff_model=False,
-               fr=False, snrtab=None, pdiff_lag=False):
+               fr=False, snrtab=None, pdiff_lag=False, raw=None):
     """
     Data of time slots [s0, s1), one dict per slot (None for a missing slot) with
     a1, a2, d, m (sqrt(w)-scaled, (nbl, nchan)) and w. With pdiff ('unit', 'product' or 'snr') d is
@@ -389,81 +503,69 @@ def read_slots(info, s0, s1, datacolumn, modelcolumn, weightcolumn, uvlmin=0.0, 
     and s0 + 2k + 1 paired: p_a conj(q_b) and p_b conj(q_a); the last slot of an odd interval pairs
     with the one before it): their noise is independent, so a noise correlation between the hands
     (a station's X and Y noise can be correlated) gives no phase-0 bias.
+    raw: the columns of these rows as read_raw returns them (from the read-ahead, feed.SlotFeed),
+    instead of reading them here.
     """
     rows = info.rows(s0, s1)
     out = [None] * (s1 - s0)
     if len(rows) == 0:
         return out
-    t = table(info.ms, ack=False)
-    if info.sorted and rows[-1] - rows[0] + 1 == len(rows):
-        sel, r0, nr = t, int(rows[0]), len(rows)
-    else:
-        sel, r0, nr = t.selectrows(rows), 0, len(rows)
-
-    def col(name):
-        return sel.getcol(name, startrow=r0, nrow=nr)
-
-    a1, a2, uvw = col("ANTENNA1"), col("ANTENNA2"), col("UVW")
-    ch = info.chan
-    data, flag = col(datacolumn)[:, ch], col("FLAG")[:, ch]
     multi = isinstance(modelcolumn, (list, tuple))
-    if pdiff and pdiff_model:
-        model = col(modelcolumn)[:, ch]
-    elif pdiff:
-        model = None
-    elif multi:
-        model = np.stack([col(mc)[:, ch] for mc in modelcolumn])
+    reduce = raw_reduced(pdiff, fr)
+    if raw is None:
+        cols = [] if (pdiff and not pdiff_model) else (list(modelcolumn) if multi else [modelcolumn])
+        raw = read_raw(info, rows, datacolumn, cols, weightcolumn, reduce)
+    a1, a2, uvw = raw["a1"], raw["a2"], raw["uvw"]
+    if reduce:
+        # datause=single against model columns: everything follows from the reduced columns
+        bad = raw["bad"].copy()
+        for mr in raw["models"]:
+            bad |= ~mr["fin"]
+        d = raw["d"]
+        m = np.stack([mr["m"] for mr in raw["models"]]) if multi else raw["models"][0]["m"]
+        w = np.where(bad, 0.0, raw["wsum"])
     else:
-        model = col(modelcolumn)[:, ch]
-    if weightcolumn in info.colnames:
-        wspec = col(weightcolumn)[:, ch]
-    else:  # as DP3: WEIGHT copied to all channels, WEIGHT == 0 set to 1
-        wt = col("WEIGHT")
-        wt = np.where(wt == 0, 1.0, wt)
-        wspec = np.repeat(wt[:, None, :], data.shape[1], axis=1)
-    t.close()
-    ip = [0, info.ncorr - 1] if info.ncorr > 1 else [0]
-    bad = flag.any(axis=2) | ~np.isfinite(data).all(axis=2)
-    if fr:
-        return _slots_fr(info, rows, s0, s1, a1, a2, uvw, data, model, wspec, bad, multi, uvlmin,
-                         uvlmax, uvmmin, uvmmax, out)
-    if pdiff and pdiff_lag:
-        part = _lag_partner(info.slot[rows] - s0, a1 * len(info.names) + a2, s1 - s0)
-        bad |= part[:, None] < 0
-        pr = np.where(part >= 0, part, np.arange(len(rows)))
-        bad |= bad[pr]
-        hp, hq = _pq(np.nan_to_num(data), info.corr_type, pdiff_source)
-        wp, wq = _pq_weights(wspec, info.corr_type, pdiff_source)
-        hq, wq = hq[pr], wq[pr]
-        d = hp * np.conj(hq)
-        if pdiff in ("unit", "snr"):
-            a = np.abs(d)
-            d = np.where(a > 0, d / np.where(a > 0, a, 1.0), 0.0)
-        bad |= ~(np.abs(d) > 0)
-        m = np.ones(d.shape)
-        if pdiff_model:
-            m = phasediff(model, info.corr_type, "unit", pdiff_source)
-            bad |= ~(np.abs(m) > 0) | ~np.isfinite(model).all(axis=2)
-    elif pdiff:
-        if pdiff_source != "column":
+        data, flag, wspec = raw["data"], raw["flag"], raw["wspec"]
+        if not raw["models"]:
+            model = None
+        elif multi:
+            model = np.stack([mr["model"] for mr in raw["models"]])
+        else:
+            model = raw["models"][0]["model"]
+        ip = corr_pair(info)
+        bad = flag.any(axis=2) | ~np.isfinite(data).all(axis=2)
+        if fr:
+            return _slots_fr(info, rows, s0, s1, a1, a2, uvw, data, model, wspec, bad, multi, uvlmin,
+                             uvlmax, uvmmin, uvmmax, out)
+        if pdiff_lag:
+            part = _lag_partner(info.slot[rows] - s0, a1 * len(info.names) + a2, s1 - s0)
+            bad |= part[:, None] < 0
+            pr = np.where(part >= 0, part, np.arange(len(rows)))
+            bad |= bad[pr]
             hp, hq = _pq(np.nan_to_num(data), info.corr_type, pdiff_source)
             wp, wq = _pq_weights(wspec, info.corr_type, pdiff_source)
-        d = phasediff(data, info.corr_type, pdiff, pdiff_source)
-        bad |= ~(np.abs(d) > 0)
-        if pdiff_model:
-            m = phasediff(model, info.corr_type, "unit", pdiff_source)
-            bad |= ~(np.abs(m) > 0) | ~np.isfinite(model).all(axis=2)
-        else:
+            hq, wq = hq[pr], wq[pr]
+            d = hp * np.conj(hq)
+            if pdiff in ("unit", "snr"):
+                a = np.abs(d)
+                d = np.where(a > 0, d / np.where(a > 0, a, 1.0), 0.0)
+            bad |= ~(np.abs(d) > 0)
             m = np.ones(d.shape)
-    elif multi:
-        bad |= ~np.isfinite(model).all(axis=(0, 3))
-        d = data[..., ip].mean(axis=2)
-        m = model[..., ip].mean(axis=3)
-    else:
-        bad |= ~np.isfinite(model).all(axis=2)
-        d = data[..., ip].mean(axis=2)
-        m = model[..., ip].mean(axis=2)
-    w = np.where(bad, 0.0, wspec[..., ip].sum(axis=2))
+            if pdiff_model:
+                m = phasediff(model, info.corr_type, "unit", pdiff_source)
+                bad |= ~(np.abs(m) > 0) | ~np.isfinite(model).all(axis=2)
+        else:
+            if pdiff_source != "column":
+                hp, hq = _pq(np.nan_to_num(data), info.corr_type, pdiff_source)
+                wp, wq = _pq_weights(wspec, info.corr_type, pdiff_source)
+            d = phasediff(data, info.corr_type, pdiff, pdiff_source)
+            bad |= ~(np.abs(d) > 0)
+            if pdiff_model:
+                m = phasediff(model, info.corr_type, "unit", pdiff_source)
+                bad |= ~(np.abs(m) > 0) | ~np.isfinite(model).all(axis=2)
+            else:
+                m = np.ones(d.shape)
+        w = np.where(bad, 0.0, wspec[..., ip].sum(axis=2))
     if pdiff == "snr":
         if snrtab is None:
             raise ValueError("pdiffamp snr needs the S/N table (SnrTable)")
@@ -483,6 +585,12 @@ def read_slots(info, s0, s1, datacolumn, modelcolumn, weightcolumn, uvlmin=0.0, 
         r = (slot == s) & (a1 != a2)
         out[s - s0] = dict(a1=a1[r], a2=a2[r], d=d[r], m=m[:, r] if m.ndim == 3 else m[r], w=w[r])
     return out
+
+
+def raw_reduced(pdiff, fr):
+    """Whether read_slots works on the reduced columns (read_main, read_model with reduce): the
+    fits of the mean of the parallel hands against model columns."""
+    return not pdiff and not fr
 
 
 def _lag_partner(ls, bid, n):
