@@ -590,6 +590,39 @@ class TestFacetselfcalOptions(unittest.TestCase):
         self.assertNotIn("ddecal.treemf.fr_kappa", free)
         self.assertNotIn("ddecal.treemf.fr_applied", free)
 
+    def test_fr_per_solve(self):
+        """--treemf-fr and --treemf-model per --soltype-list entry."""
+        from submods.input_checks import check_treemf_fr
+        from submods.treemf.command import treemf_command, treemf_fr_any, treemf_fr_list, treemf_model_list
+        three = ["treemf", "scalarcomplexgain", "treemf"]
+        # a single value: the first treemf solve only
+        self.assertEqual(treemf_fr_list("tied", three), ["tied", "none", "none"])
+        self.assertEqual(treemf_fr_list("free", ["scalarphase", "treemf", "treemf"]), ["none", "free", "none"])
+        self.assertEqual(treemf_fr_list("['tied',None,'free']", three), ["tied", "none", "free"])
+        with self.assertRaises(ValueError):
+            treemf_fr_list("['tied']", three)
+        self.assertTrue(treemf_fr_any(fs_args(soltype_list=three)))
+        self.assertFalse(treemf_fr_any(fs_args(treemf_fr="none", soltype_list=three)))
+        self.assertFalse(treemf_fr_any(fs_args(treemf_fr="[None,None,'none']", soltype_list=three)))
+        # the command of each solve
+        a = fs_args(treemf_fr="['tied',None,'free']", treemf_model="['tec+phase+delay',None,'tec']",
+                    soltype_list=three)
+        k0 = self.keys(treemf_command("DP3 msin=x.ms", a, soltypenumber=0))
+        k2 = self.keys(treemf_command("DP3 msin=x.ms", a, soltypenumber=2))
+        self.assertEqual((k0["ddecal.treemf.fr"], k0["ddecal.treemf.model"]), ("tied", "tec+phase+delay"))
+        self.assertEqual((k2["ddecal.treemf.fr"], k2["ddecal.treemf.model"]), ("free", "tec"))
+        self.assertNotIn("ddecal.treemf.fr_applied", k2)
+        k2 = self.keys(treemf_command("DP3 msin=x.ms", fs_args(soltype_list=three), soltypenumber=2))
+        self.assertFalse(any(key.startswith("ddecal.treemf.fr") for key in k2))
+        self.assertEqual(treemf_model_list("tec", 3), ["tec"] * 3)
+        # input checks
+        for ok in ("['tied',None,'free']", "[None,None,'tied']", "['free',None,'free']", "tied"):
+            check_treemf_fr(fs_args(treemf_fr=ok, soltype_list=three), [])
+        for bad in ("['tied',None,'tied']", "['free',None,'tied']", "['tied','free','none']",
+                    "['tied',None]", "['banana',None,None]", "[1"):
+            with self.assertRaises(Exception, msg=bad):
+                check_treemf_fr(fs_args(treemf_fr=bad, soltype_list=three), [])
+
     def test_fr_applied_value(self):
         from submods.treemf.command import fr_applied_value
         self.assertIsNone(fr_applied_value(None))

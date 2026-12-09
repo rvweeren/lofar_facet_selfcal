@@ -37,6 +37,12 @@ treeMF keys (<step>.treemf.*):
   propagate_delaysigma  delay prior width around the propagated solution (ns, default 5)
   nchunk                with propagate: contiguous chunks solved in parallel (default numthreads);
                         the first interval of each chunk is solved cold
+  maxmem                memory cap in GB for the worker processes (default None). The processes
+                        run at the same time (at most numthreads) are limited to what fits in 80%
+                        of the memory available on the node (MemAvailable, the job's cgroup or
+                        SLURM limit, ulimit -v, maxmem). Jobs of 1 GB or more each run in their
+                        own process and are started as the memory on the node allows, re-read
+                        before every start, with the peak of the finished jobs as the measure
   tiecore               solve the core stations (CS*) as one station (default True): they share the
                         clock and see the same ionosphere, and at long-baseline uv cuts each of
                         them alone sees only a few partners; core stations already in an
@@ -368,7 +374,7 @@ except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python st
             return os.cpu_count() or 1
 from submods.treemf.prior import Prior, geometric_tec_sigma, geometry  # noqa: E402
 from submods.treemf.solver import (_empty_gains, _gains, _z, array_objective,  # noqa: E402
-                                   build_nodes, converge, node_snr, noise_var,
+                                   build_nodes, converge, node_snr, noise_var, noise_var_scaled,
                                    phasediff_amplitude, treemf)
 
 IGNORED = {"type", "solveralgorithm", "maxiter", "tolerance", "stepsize", "propagatesolutions",
@@ -383,7 +389,7 @@ MODELS = {"tec+phase+delay": (True, True, True), "tec+phase": (True, True, False
           "rm": (True, False, False), "rm+phase": (True, True, False),
           "polalign": (False, False, True), "polalign+phase": (False, True, True)}
 POLALIGN_DELAYMAX = 10.0  # ns: default delay bound of the polalign models
-TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
+TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
@@ -414,6 +420,262 @@ FR_SLOWSIGMA_AUTO = 0.02  # rad/m^2: fr_slowsigma=auto with fr_term2=spinifex
 
 # shared with the worker processes (set before forking)
 G = {}
+
+# Memory of a worker process, for the number of processes run at the same time. Measured peak
+# resident memory of one solution interval (HBA, 62 antennas, 240 channels, 4 correlations, 1 and
+# 13 directions, intervals of 4 and 16 slots): per direction about 13.5 MB per antenna plus about
+# 140 bytes per visibility (row x channel) of the interval, plus the parent process. Used until a
+# worker has reported its measured peak.
+MEM_BYTES_PER_ANT = 15e6
+MEM_BYTES_PER_VIS = 160
+# fraction of the memory available on the node that the worker processes may use together
+MEM_FRACTION = 0.8
+# from this expected memory per process on, every job runs in a new worker process: a process
+# that solves several intervals keeps part of the memory of the earlier ones (13 directions:
+# 14 GB for one interval, 18 GB for two)
+MEM_FRESH_BYTES = 1e9
+
+
+def _available_memory(maxmem_gb):
+    """(bytes available to this process and its workers or None, limiting source)."""
+    try:
+        from submods.wsclean_memory import available_memory
+        avail, _, limiting = available_memory(maxmem_gb)
+        return avail, limiting
+    except ImportError:
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        avail = int(line.split()[1]) * 1024
+                        if maxmem_gb is not None:
+                            return min(avail, int(maxmem_gb * 1e9)), "treemf.maxmem"
+                        return avail, "node MemAvailable"
+        except (OSError, ValueError):
+            pass
+    return (None if maxmem_gb is None else int(maxmem_gb * 1e9)), "treemf.maxmem"
+
+
+def _own_rss():
+    """Resident memory of this process in bytes (0 if unknown)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def worker_memory(label):
+    """
+    Expected peak memory (bytes) of one worker process of the pool `label`: 1.1 x the largest
+    peak measured in an earlier pool with that label, else the estimate from the largest
+    interval (visibilities x directions x polarisations) plus this process (shared after the
+    fork, but counted in each worker's resident memory). (bytes, 'measured' or 'estimated').
+    """
+    measured = G.get("worker_peak", {}).get(label.split(" (")[0])
+    if measured:
+        return int(1.1 * measured), "measured"
+    c, S = G["c"], G["S"]
+    tm = c["treemf"]
+    npol = 2 if tm.get("fr", "none") != "none" else 1
+    ndir = max(1, c.get("ndir", 1))
+    est = _own_rss() + ndir * npol * (MEM_BYTES_PER_ANT * S.get("nant", 1)
+                                      + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
+    return int(est), "estimated"
+
+
+def pool_size(njobs, label):
+    """
+    Number of worker processes for njobs jobs: numthreads, at most njobs, and at most as many
+    as fit in MEM_FRACTION of the memory available on the node (MemAvailable, the job's cgroup
+    or SLURM limit, treemf.maxmem) at worker_memory(label) each; at least 1. Returns (number of
+    processes, expected bytes per process).
+    """
+    c = G["c"]
+    want = max(1, min(c["nproc"], njobs))
+    per, how = worker_memory(label)
+    if want == 1:
+        return 1, per
+    avail, limiting = _available_memory(c["treemf"]["maxmem"])
+    if avail is None:
+        return want, per
+    n = max(1, min(want, int(MEM_FRACTION * avail // max(per, 1))))
+    key = label.split(" (")[0]
+    if G.get("mem_reported", {}).get(key) != n:
+        G.setdefault("mem_reported", {})[key] = n
+        print(f"memory ({label}): {avail / 1e9:.1f} GB available ({limiting}), {how} {per / 1e9:.2f} GB "
+              f"per process: {n} processes" + (f" (numthreads {c['nproc']})" if n < want else ""),
+              flush=True)
+        if per > MEM_FRACTION * avail:
+            print(f"WARNING: one process ({per / 1e9:.1f} GB) may not fit in the available memory; "
+                  f"use a shorter solint, fewer directions or a node with more memory", flush=True)
+    return n, per
+
+
+def _tracked_call(job):
+    """Worker: G['pool_fun'](job) and the peak resident memory of this process (bytes)."""
+    import resource
+    res = G["pool_fun"](job)
+    return res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def _run_job(fun, idx, job, q):
+    """Child process of _scheduled_map: put (idx, ok, result or traceback, peak memory) on q."""
+    import resource
+    import traceback
+    try:
+        res = fun(job)
+        q.put((idx, True, res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024))
+    except BaseException:
+        q.put((idx, False, traceback.format_exc(), 0))
+
+
+def _proc_rss(pid):
+    """Resident memory of process pid in bytes (0 if it has ended)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
+    """
+    parallel_map for jobs of MEM_FRESH_BYTES or more: every job in its own forked process, at
+    most nmax at a time. A job is started only when (1) the running jobs (each its expected peak
+    or its current memory, whichever is larger) and the new one fit in MEM_FRACTION of the memory
+    available at the start (node, cgroup, SLURM, ulimit, treemf.maxmem), and (2) the memory
+    available on the node at that moment (re-read before every start) covers the expected peak of
+    the new job, the growth still expected of the running ones and a reserve of 1 - MEM_FRACTION.
+    The expected peak is the estimate until a job has finished, then 1.1 x the largest measured
+    peak. When the available memory still drops below half the reserve, or the running jobs use
+    more than was available at the start, the job started last is stopped and run again later,
+    with fewer jobs at a time. A job killed by the system (out of memory) is run again once, with
+    fewer jobs at a time; a second kill is an error.
+    """
+    import queue
+    c = G["c"]
+    maxmem = c["treemf"]["maxmem"]
+    key = label.split(" (")[0]
+    peaks = G.setdefault("worker_peak", {})
+    ctx = mp.get_context("fork")
+    q = ctx.Queue()
+    avail0, _ = _available_memory(maxmem)
+    budget = None if avail0 is None else MEM_FRACTION * avail0  # for all running jobs together
+    reserve = None if avail0 is None else (1 - MEM_FRACTION) * avail0
+    pending = list(range(len(jobs)))[::-1]  # pop() takes the first job
+    running, order, done, killed = {}, [], {}, {}
+    nout, most, limit = 0, 0, nmax
+    try:
+        while pending or running:
+            while pending and len(running) < limit:
+                if running and budget is not None:
+                    rss = [_proc_rss(p.pid) for p in running.values()]
+                    # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
+                    # memory of the running jobs; the memory available now covers other programs
+                    if sum(max(expected, r) for r in rss) + expected > budget:
+                        break
+                    avail, _ = _available_memory(maxmem)
+                    growth = sum(max(0, expected - r) for r in rss)
+                    if avail is not None and avail - growth - expected < reserve:
+                        break
+                idx = pending.pop()
+                p = ctx.Process(target=_run_job, args=(fun, idx, jobs[idx], q))
+                p.start()
+                running[idx] = p
+                order.append(idx)
+                most = max(most, len(running))
+            try:
+                idx, ok, res, rss = q.get(timeout=1.0)
+            except queue.Empty:
+                for idx, p in list(running.items()):
+                    if p.exitcode is None or p.exitcode == 0:
+                        continue  # running, or finished with its result still on the way
+                    running.pop(idx)
+                    order.remove(idx)
+                    if p.exitcode == -9 and not killed.get(idx):
+                        killed[idx] = True
+                        pending.append(idx)
+                        limit = max(1, len(running))
+                        print(f"WARNING: memory ({label}): a process was killed by the system (out of "
+                              f"memory); its job runs again later, at most {limit} at a time", flush=True)
+                    else:
+                        raise RuntimeError(f"treeMF worker ({label}, job {idx}) ended with exit code "
+                                           f"{p.exitcode}" + (" (killed twice, probably out of memory: use "
+                                                              "a node with more memory or "
+                                                              "--max-memory-GB)" if p.exitcode == -9 else ""))
+                if reserve is not None and len(running) > 1:
+                    avail, _ = _available_memory(maxmem)
+                    used = sum(_proc_rss(p.pid) for p in running.values())
+                    if (avail is not None and avail < 0.5 * reserve) or used > avail0:
+                        idx = order.pop()
+                        p = running.pop(idx)
+                        p.terminate()
+                        p.join()
+                        pending.append(idx)
+                        limit = max(1, len(running))
+                        print(f"WARNING: memory ({label}): {avail / 1e9:.1f} GB left; stopped a job to run it "
+                              f"again later, at most {limit} at a time", flush=True)
+                continue
+            p = running.pop(idx)
+            order.remove(idx)
+            p.join()
+            if not ok:
+                raise RuntimeError(f"treeMF worker ({label}, job {idx}) failed:\n{res}")
+            peaks[key] = max(peaks.get(key, 0), rss)
+            expected = int(1.1 * peaks[key])
+            if ordered:
+                done[idx] = res
+                while nout in done:
+                    yield done.pop(nout)
+                    nout += 1
+            else:
+                yield res
+    finally:
+        for p in running.values():
+            p.terminate()
+            p.join()
+        q.close()
+    print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process, at most {most} at a time",
+          flush=True)
+
+
+def parallel_map(fun, jobs, label, ordered=False, chunksize=1):
+    """
+    fun(job) for every job, in worker processes (forked, so fun and the data in G are shared),
+    as many as pool_size allows: yields the results (in job order with ordered, else as they
+    finish). With MEM_FRESH_BYTES or more per process each job runs in its own process (also
+    with one process), so the memory of a job is returned before the next starts, and jobs are
+    started as the memory on the node allows (_scheduled_map). Records the largest peak memory
+    per process under label.
+    """
+    jobs = list(jobs)
+    nproc, per = pool_size(len(jobs), label)
+    fresh = per >= MEM_FRESH_BYTES
+    if len(jobs) == 0 or (nproc <= 1 and (len(jobs) == 1 or not fresh)):
+        for j in jobs:
+            yield fun(j)
+        return
+    if fresh:
+        chunks = [jobs[k:k + chunksize] for k in range(0, len(jobs), chunksize)]
+        nmax = max(1, min(G["c"]["nproc"], len(chunks)))
+        for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], chunks, label, nmax, per, ordered):
+            yield from out
+        return
+    G["pool_fun"] = fun
+    peak = G.setdefault("worker_peak", {})
+    with mp.get_context("fork").Pool(nproc) as pool:
+        it = (pool.imap if ordered else pool.imap_unordered)(_tracked_call, jobs, chunksize=chunksize)
+        for res, rss in it:
+            key = label.split(" (")[0]  # the same for every pass ("profiles (update 2)")
+            peak[key] = max(peak.get(key, 0), rss)
+            yield res
 
 
 def as_bool(v):
@@ -494,8 +756,10 @@ def configure(kv):
     tm["ddtol"] = float(tm["ddtol"])
     tm["dirs"] = parse_dirs(tm["dirs"], len(cols))
     tm["delayadapt"] = int(tm["delayadapt"])
-    for k in ("delaysigma", "priorcal", "rmstep", "offsetsigma", "tecstep"):
+    for k in ("delaysigma", "priorcal", "rmstep", "offsetsigma", "tecstep", "maxmem"):
         tm[k] = None if tm[k] in (None, "", "None", "none") else float(tm[k])
+    if tm["maxmem"] is not None and tm["maxmem"] <= 0:
+        raise ValueError("treemf.maxmem must be > 0 (GB)")
     tm["nsweep"] = int(tm["nsweep"])
     tm["nfft"] = None if tm["nfft"] in (None, "", "None", "none", "auto") else int(tm["nfft"])
     if tm["nfft"] is not None and tm["nfft"] < 2:
@@ -838,9 +1102,12 @@ def setup(c):
         for f in (fitter, fitter_sh):
             if f is not None:
                 f.reserve_kernels(nant * c["ndir"] + 1)
+    sl = info.slot[(info.slot >= 0) & (info.slot < info.nslot)]
+    interval_vis = int(np.bincount(sl // solint).max()) * len(info.nu) if len(sl) else 0
     return dict(info=info, nant=nant, solint=solint, nsub=nsub, blocks=blocks, nu_blk=nu_blk,
                 factors=factors, group_of=group_of, fitter=fitter, wide=wide, block_of=block_of,
-                nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs)
+                nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
+                interval_vis=interval_vis)
 
 
 def c3_start(tm):
@@ -911,7 +1178,11 @@ def prepare(i):
         pass  # no TEC in the model
     elif tm["tecprior"] == "geometric":
         tec_sig = geometric_tec_sigma(geo, ref, tm["tecsig100"], tm["tecsigmin"], None, tm["priorcal"])
-    P.update(ref=ref, sig2=noise_var(slots), tec_mu=tec_mu, tec_sig=tec_sig)
+    # phase-difference fits: model amplitude alpha measured from the data, so |d|^2 - |m|^2 is the
+    # noise; fits against a model column: residual after fitting the model times a complex
+    # scale and slope per baseline and 8 channels (any amplitude scale of the model)
+    P.update(ref=ref, sig2=noise_var(slots) if pd else noise_var_scaled(slots), tec_mu=tec_mu,
+             tec_sig=tec_sig)
     return P
 
 
@@ -1421,19 +1692,11 @@ def c3_track(t_start):
     tm, nint = c["treemf"], S["nint"]
     grid = c3_grid(tm)
     prof = np.full((nint, len(grid)), np.nan)
-    nproc = max(1, min(c["nproc"], nint))
-    if nproc > 1:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for k, (i, p) in enumerate(pool.imap_unordered(c3_profile_interval, range(nint))):
-                if p is not None:
-                    prof[i] = p
-                if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
-                    print(f"  {k + 1}/{nint} C3 profiles done ({time.time() - t_start:.0f} s)", flush=True)
-    else:
-        for i in range(nint):
-            p = c3_profile_interval(i)[1]
-            if p is not None:
-                prof[i] = p
+    for k, (i, p) in enumerate(parallel_map(c3_profile_interval, range(nint), "C3 profiles")):
+        if p is not None:
+            prof[i] = p
+        if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
+            print(f"  {k + 1}/{nint} C3 profiles done ({time.time() - t_start:.0f} s)", flush=True)
     return c3_select(prof, t_start)
 
 
@@ -1817,16 +2080,10 @@ def fr_map_intervals(fun, label, t_start):
     """fun(i) -> (i, value) over all intervals, in parallel: list of values (None without)."""
     c, nint = G["c"], G["S"]["nint"]
     out = [None] * nint
-    nproc = max(1, min(c["nproc"], nint))
-    if nproc > 1:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for k, (i, v) in enumerate(pool.imap_unordered(fun, range(nint))):
-                out[i] = v
-                if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
-                    print(f"  {k + 1}/{nint} {label} done ({time.time() - t_start:.0f} s)", flush=True)
-    else:
-        for i in range(nint):
-            out[i] = fun(i)[1]
+    for k, (i, v) in enumerate(parallel_map(fun, range(nint), label)):
+        out[i] = v
+        if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
+            print(f"  {k + 1}/{nint} {label} done ({time.time() - t_start:.0f} s)", flush=True)
     return out
 
 
@@ -2071,17 +2328,11 @@ def run_intervals(intervals, t_start, label="intervals"):
     else:
         jobs = [[i] for i in intervals]
     results = {}
-    nproc = max(1, min(c["nproc"], len(jobs)))
-    if nproc == 1:
-        for j in jobs:
-            results.update(dict(solve_chunk(j)))
-    else:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for res in pool.imap_unordered(solve_chunk, jobs):
-                results.update(dict(res))
-                done = len(results)
-                if done % max(1, n // 10) == 0 or done == n:
-                    print(f"  {done}/{n} {label} done ({time.time() - t_start:.0f} s)", flush=True)
+    for res in parallel_map(solve_chunk, jobs, "solve"):
+        results.update(dict(res))
+        done = len(results)
+        if done % max(1, n // 10) == 0 or done == n:
+            print(f"  {done}/{n} {label} done ({time.time() - t_start:.0f} s)", flush=True)
     return results
 
 
@@ -2095,12 +2346,9 @@ def delay_track(t_start):
     wide, block_of = S["wide"], S["block_of"]
     stack = BlockStack(int(block_of.max()) + 1, nant, len(wide.tecs), len(wide.taus),
                        tm["delaytrack_nperm"])
-    nproc = max(1, min(c["nproc"], nint))
-    pool = mp.get_context("fork").Pool(nproc) if nproc > 1 else None
     # in the order of the intervals: the reference kept and the shifts of the permutation test
     # then do not depend on which process finishes first
-    res = pool.imap(profile_interval, range(nint), chunksize=2) if pool else \
-        map(profile_interval, range(nint))
+    res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2)
     # maps relative to different references cannot be stacked: keep the first reference's
     ref0, nskip = None, 0
     for i, ref, maps, lp in res:
@@ -2111,9 +2359,6 @@ def delay_track(t_start):
             nskip += 1
             continue
         stack.add(block_of[i], maps, lp)
-    if pool:
-        pool.close()
-        pool.join()
     if ref0 is None:
         return np.zeros((nint, nant)), None, None
     blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9)

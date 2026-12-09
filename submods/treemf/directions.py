@@ -26,8 +26,10 @@ directions; both are instrumental), pass 0 is followed by:
   shared), the brightest from its pass-0 solution;
 - later passes: a joint update of the shared terms, then hard sweeps per direction.
 
-The noise variance of the mean-field start-up in pass 0 is |d|^2 - sum_d |m_d|^2 (as
-solver.noise_var); later it comes from the residual of all directions.
+The noise variance (mean-field start-up, priors) is the residual power after fitting the model
+times a complex scale and slope per baseline and block of channels (solver.noise_var_scaled), so it does not depend on the
+amplitude scale of the data relative to the model: in pass 0 against the sum of the uncorrupted
+model columns, later against the model visibilities of all solved directions.
 
 Third-order term (C3, see fitter.set_c3): one value per interval for all directions, set on
 both fitters (the model visibilities and every fit use it). For a C3 fitted from the data, the
@@ -46,7 +48,8 @@ and offset are re-referenced in the same way.
 import numpy as np
 
 from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
-from submods.treemf.solver import _gains, _z, array_objective, build_nodes, converge, treemf
+from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, converge,
+                                   noise_var_scaled, treemf)
 
 
 def _npol(sl):
@@ -63,26 +66,9 @@ def model_power(slots, ndir):
     return pw
 
 
-def noise_var_dd(slots):
-    """sigma^2 per real/imag component before any solve: |d|^2 = sum_d |m_d|^2 + 2 sigma^2 on
-    average for unit gains (the cross terms between directions average out)."""
-    pd = pm = n = 0.0
-    for sl in slots:
-        if sl is None:
-            continue
-        ok = sl["w"] > 0
-        npol = _npol(sl)
-        pd += np.sum(np.abs(sl["d"][..., ok]) ** 2) / npol
-        pm += np.sum(np.abs(sl["m"][..., ok]) ** 2) / npol
-        n += ok.sum()
-    if n == 0:
-        return 1.0
-    pd, pm = pd / n, pm / n
-    return max((pd - pm) / 2, 1e-3 * pm)
-
-
 def noise_var_resid(slots, resid):
-    """sigma^2 per real/imag component from the residual of all directions."""
+    """sigma^2 per real/imag component from the residual of all directions (includes any
+    amplitude mismatch between data and model; the solve uses solver.noise_var_scaled)."""
     pr = pm = n = 0.0
     for sl, r in zip(slots, resid):
         if sl is None:
@@ -495,7 +481,7 @@ class DDSolve:
         self.params = [None] * ndir
         self.probs = [None] * ndir
         self.fd = [np.minimum(factors, nsubs[d]) for d in range(ndir)]
-        self.sig2 = noise_var_dd(slots)
+        self.sig2 = noise_var_scaled(slots)
         self.sig2s, self.changes = [self.sig2], []
         self.tau, self.boff = np.zeros(nant), np.zeros(nant)
         self.use_hook, self.pass_start = use, pass_start
@@ -548,12 +534,14 @@ class DDSolve:
         """
         One later pass: the joint update of the shared terms, then hard sweeps per direction
         (with restart, every direction but the brightest from a cold start at the shared terms).
-        sig2: the noise variance to use (default: from the residual of all directions).
+        sig2: the noise variance to use (default: solver.noise_var_scaled against the model
+        visibilities of all directions).
         Returns the largest mean change of the block gains of a direction (rad).
         """
         fitter, fitter_sh = self.fitter, self.fitter_sh
         if sig2 is None:
-            sig2 = noise_var_resid(self.slots, self.resid)
+            sig2 = noise_var_scaled(self.slots, [None if r is None else sl["d"] - r
+                                                 for sl, r in zip(self.slots, self.resid)])
         self.sig2 = sig2
         self.sig2s.append(sig2)
         if self.pass_start is not None:

@@ -1,0 +1,102 @@
+"""Tests for the memory-aware worker processes of the treeMF driver (parallel_map, pool_size)."""
+import os
+import tempfile
+import time
+import unittest
+
+from submods.treemf import DP3_Python_treeMF as drv
+
+
+def configure(nproc=4, maxmem=None, nant=10, interval_vis=1000, ndir=1):
+    drv.G.clear()
+    drv.G.update(c=dict(nproc=nproc, ndir=ndir, treemf=dict(maxmem=maxmem, fr="none")),
+                 S=dict(nant=nant, interval_vis=interval_vis))
+
+
+def square(x):
+    return x * x
+
+
+def fail_on_three(x):
+    if x == 3:
+        raise ValueError("job three")
+    return x
+
+
+def concurrent_count(arg):
+    """Job that records how many jobs run at the same time (files in a directory), holding
+    nbytes of memory."""
+    import numpy as np
+    d, x, nbytes = arg
+    marker = os.path.join(d, str(os.getpid()))
+    open(marker, "w").close()
+    n = len(os.listdir(d))
+    hold = np.ones(int(nbytes) // 8)  # touched: resident
+    time.sleep(0.3)
+    n = max(n, len(os.listdir(d)))
+    os.remove(marker)
+    return n + 0 * hold[0]
+
+
+def killed_once(arg):
+    """Job 2 is killed (as by the out-of-memory killer) the first time it runs."""
+    d, x = arg
+    flag = os.path.join(d, "killed")
+    if x == 2 and not os.path.exists(flag):
+        open(flag, "w").close()
+        os.kill(os.getpid(), 9)
+    time.sleep(0.2)
+    return x
+
+
+class TestParallelMap(unittest.TestCase):
+    def test_small_jobs_use_the_pool(self):
+        configure(nproc=3)
+        self.assertLess(drv.worker_memory("solve")[0], drv.MEM_FRESH_BYTES)
+        self.assertEqual(sorted(drv.parallel_map(square, range(10), "solve")), [x * x for x in range(10)])
+        self.assertEqual(list(drv.parallel_map(square, range(10), "solve", ordered=True, chunksize=3)),
+                         [x * x for x in range(10)])
+        self.assertIn("solve", drv.G["worker_peak"])
+
+    def test_large_jobs_scheduled(self):
+        configure(nproc=3, nant=200)  # estimate above MEM_FRESH_BYTES: one process per job
+        self.assertGreaterEqual(drv.worker_memory("solve")[0], drv.MEM_FRESH_BYTES)
+        out = list(drv.parallel_map(square, range(7), "solve", ordered=True, chunksize=2))
+        self.assertEqual(out, [x * x for x in range(7)])
+        self.assertEqual(sorted(drv.parallel_map(square, range(7), "solve")), [x * x for x in range(7)])
+        # a measured peak replaces the estimate for later pools of the same kind (any pass)
+        self.assertEqual(drv.worker_memory("solve (update 2)")[1], "measured")
+        with self.assertRaises(RuntimeError) as err:
+            list(drv.parallel_map(fail_on_three, range(6), "other"))
+        self.assertIn("job three", str(err.exception))
+
+    def test_memory_cap_limits_concurrency(self):
+        # jobs of 0.8 GB with a 2 GB cap: one at a time, before (estimate) and after (measured peak)
+        # the first job has finished: two would need more than 80 % of the cap
+        configure(nproc=8, nant=100, maxmem=2.0)
+        with tempfile.TemporaryDirectory() as d:
+            counts = list(drv.parallel_map(concurrent_count, [(d, x, 0.8e9) for x in range(4)], "solve"))
+        self.assertEqual(max(counts), 1)
+        self.assertGreater(drv.G["worker_peak"]["solve"], 0.8e9)
+        configure(nproc=8, nant=100)  # no cap: several at a time on a node with free memory
+        with tempfile.TemporaryDirectory() as d:
+            counts = list(drv.parallel_map(concurrent_count, [(d, x, 1e6) for x in range(8)], "solve"))
+        self.assertGreater(max(counts), 1)
+
+    def test_killed_job_runs_again(self):
+        configure(nproc=3, nant=200)
+        with tempfile.TemporaryDirectory() as d:
+            out = sorted(drv.parallel_map(killed_once, [(d, x) for x in range(5)], "solve"))
+        self.assertEqual(out, list(range(5)))
+
+    def test_pool_size(self):
+        configure(nproc=64, nant=200, maxmem=10.0)
+        n, per = drv.pool_size(100, "solve")
+        self.assertEqual(n, max(1, int(drv.MEM_FRACTION * 10e9 // per)))
+        configure(nproc=4)
+        self.assertEqual(drv.pool_size(2, "solve")[0], 2)
+        self.assertEqual(drv.pool_size(1, "solve")[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

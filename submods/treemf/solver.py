@@ -118,9 +118,65 @@ def phasediff_amplitude(slots):
     return np.sqrt(num / den) if den > 0 and num > 0 else 1e-3
 
 
+NOISE_BLOCK = 8         # noise_var_scaled: channels per block with a fitted complex scale and slope
+NOISE_MIN_DOF = 100     # noise_var_scaled: fewest residual degrees of freedom for an estimate
+
+
+def noise_var_scaled(slots, mvis=None):
+    """
+    sigma^2 per real/imag component of the whitened data d from its residual against model
+    visibilities mvis, after a least-squares fit of mvis (a + b k) per baseline (row, and hand
+    with the RR and LL axis) and block of NOISE_BLOCK channels, k the channel within the block and
+    a, b complex: with n samples in a block the residual power is 2 sigma^2 (n - 2) on average,
+    whatever the model's amplitude and structure. So the estimate does not depend on the amplitude
+    scale of the data relative to the model (data without a bandpass applied, or in correlator
+    units), and a gain that changes nearly linearly over a block (phase offset, delay, TEC; the
+    bandpass) does not enter it. Source structure is taken out by the model, as far as the model
+    is right.
+    mvis: per slot the model visibilities, shaped as d (default: the slot's m, summed over the
+    directions when m has a direction axis). Falls back to noise_var with fewer than
+    NOISE_MIN_DOF degrees of freedom.
+    """
+    if mvis is None:
+        mvis = [None if sl is None else (sl["m"] if sl["m"].ndim == sl["d"].ndim
+                                         else sl["m"].sum(axis=0)) for sl in slots]
+    r2 = dof = 0.0
+    for sl, mv in zip(slots, mvis):
+        if sl is None or mv is None:
+            continue
+        nch = sl["d"].shape[-1]
+        st = np.arange(0, nch, NOISE_BLOCK)
+        k = np.arange(nch) - np.repeat(st, np.diff(np.r_[st, nch])) - (NOISE_BLOCK - 1) / 2
+        ok = sl["w"] > 0
+        d, m = np.where(ok, sl["d"], 0), np.where(ok, mv, 0)
+
+        def bsum(x):
+            return np.add.reduceat(x, st, axis=-1)
+
+        dm, mm = d * np.conj(m), np.abs(m) ** 2
+        # normal equations of (a, b): G = [[g0, g1], [g1, g2]] (real), s = (s0, s1)
+        g0, g1, g2 = bsum(mm), bsum(k * mm), bsum(k ** 2 * mm)
+        s0, s1 = bsum(dm), bsum(k * dm)
+        sdd = bsum(np.abs(d) ** 2)
+        n = np.broadcast_to(bsum(ok.astype(float)), sdd.shape)
+        det = g0 * g2 - g1 ** 2
+        fit = (n >= 3) & (det > 1e-9 * g0 * g2)
+        with np.errstate(all="ignore"):
+            proj = (g2 * np.abs(s0) ** 2 - 2 * g1 * np.real(s0 * np.conj(s1))
+                    + g0 * np.abs(s1) ** 2) / det
+        r2 += float(np.sum(np.maximum((sdd - proj)[fit], 0.0)))
+        dof += float(np.sum(n[fit] - 2))
+    if dof < NOISE_MIN_DOF:
+        return noise_var(slots)
+    s2 = r2 / (2 * dof)
+    return s2 if s2 > 0 else noise_var(slots)
+
+
 def noise_var(slots):
     """sigma^2 per real/imag component from the data alone: |d|^2 = |m|^2 + 2 sigma^2 on
-    average for unit gains (with the RR and LL axis: the mean over both)."""
+    average for unit gains (with the RR and LL axis: the mean over both). Right only where the
+    model amplitude matches the data (phase-difference fits, whose model amplitude is measured
+    from the data); fits against a model column use noise_var_scaled."""
     pd = pm = n = 0.0
     for sl in slots:
         if sl is None:

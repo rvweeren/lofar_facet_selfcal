@@ -29,7 +29,168 @@ def facet_dirs(ncol, dir_id_kept=None, fn="facet_regions/facetdirections.p"):
     return d[:, :2]
 
 
-def treemf_command(cmd, args, dirs=None):
+TREEMF_MODELS = ('tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase', 'delay')
+
+# facetselfcal options of a treemf solve that can be set per --soltype-list entry, with their
+# defaults (an entry None gives the default). --treemf-fr has its own rule (treemf_fr_list).
+TREEMF_PER_SOLVE = {
+    'treemf_model': 'tec+phase+delay', 'treemf_delaymax': 70.0, 'treemf_delaysigma': None,
+    'treemf_tecmax': 4.0, 'treemf_tecprior': 'geometric', 'treemf_tecsig100': 0.25,
+    'treemf_propagate': False, 'treemf_propagate_tecsigma': 0.1, 'treemf_propagate_delaysigma': 5.0,
+    'treemf_delayshare': True, 'treemf_offsetshare': False, 'treemf_delaycentre': 'zero',
+    'treemf_delaytrack_search': 500.0, 'treemf_delaytrack_tecwander': 0.1,
+    'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0, 'treemf_delayadapt': 0,
+    'treemf_tec3': '0', 'treemf_tec3_block': 15.0, 'treemf_tec3_max': 40.0,
+    'treemf_tec3_maxstep': 10.0, 'treemf_tec3_fof2file': None, 'treemf_tec3_ddprofile': 'bright',
+}
+
+
+def per_solve_list(value, nsolve, name):
+    """
+    A facetselfcal option per solve: one value for every solve, or a list with one entry per
+    --soltype-list entry (a list, or a Python list in text, e.g. "['tec+phase+delay',None,'tec']").
+
+    Parameters
+    ----------
+    value : object
+        The option value.
+    nsolve : int
+        Number of entries in --soltype-list.
+    name : str
+        Option name for the error message (e.g. '--treemf-tecmax').
+
+    Returns
+    -------
+    list
+        One entry per solve (None where the list gives None).
+    """
+    import ast
+    if isinstance(value, str) and value.strip().startswith('['):
+        try:
+            value = ast.literal_eval(value.strip())
+        except (ValueError, SyntaxError):
+            raise ValueError(name + ': cannot read the list ' + value)
+    if not isinstance(value, (list, tuple)):
+        return [value] * nsolve
+    if len(value) != nsolve:
+        raise ValueError(name + ' has ' + str(len(value)) + ' entries, --soltype-list has ' + str(nsolve))
+    return list(value)
+
+
+def treemf_model_list(value, nsolve):
+    """--treemf-model per solve (see per_solve_list), as text (None where the list gives None)."""
+    return [None if m is None else str(m).strip() for m in per_solve_list(value, nsolve, '--treemf-model')]
+
+
+def model_fits_delay(model):
+    """True when a --treemf-model fits a delay."""
+    return 'delay' in str(model).split('+')
+
+
+def treemf_solve_settings(args, soltypenumber):
+    """
+    The treemf options of solve soltypenumber: each TREEMF_PER_SOLVE option taken from its list
+    entry (None: the default), and --treemf-fr from treemf_fr_of. A model without a delay does
+    not use the delay centre, the delay adaptation or the delay prior (delaycentre 'zero',
+    delayadapt 0, delaysigma None).
+
+    Parameters
+    ----------
+    args : dict
+        facetselfcal options.
+    soltypenumber : int
+        Index of the solve in --soltype-list.
+
+    Returns
+    -------
+    dict
+        {option dest: value} of this solve.
+    """
+    nsolve = len(args.get('soltype_list') or []) or soltypenumber + 1
+    out = {}
+    for key, default in TREEMF_PER_SOLVE.items():
+        name = '--' + key.replace('_', '-')
+        v = per_solve_list(args.get(key, default), nsolve, name)[soltypenumber]
+        out[key] = default if v is None else v
+    out['treemf_model'] = str(out['treemf_model']).strip()
+    out['treemf_tec3'] = str(out['treemf_tec3']).strip().lower()
+    out['treemf_tecprior'] = str(out['treemf_tecprior']).strip()
+    out['treemf_tec3_ddprofile'] = str(out['treemf_tec3_ddprofile']).strip().lower()
+    if not model_fits_delay(out['treemf_model']):
+        out['treemf_delaycentre'], out['treemf_delayadapt'], out['treemf_delaysigma'] = 'zero', 0, None
+    out['treemf_fr'] = treemf_fr_of(args, soltypenumber)
+    return out
+
+
+TREEMF_FR_MODES = ('none', 'free', 'tied')
+
+
+def treemf_fr_list(value, soltype_list):
+    """
+    --treemf-fr per solve. A single value applies to the first treemf solve in --soltype-list
+    only (a later treemf solve sees the rotation of the first one preapplied); a list (written as
+    a Python list, e.g. "['tied',None,'free']") gives one entry per --soltype-list entry, with None
+    or 'none' for the solves without a Faraday-rotation fit.
+
+    Parameters
+    ----------
+    value : str or list
+        The --treemf-fr value.
+    soltype_list : list of str
+        --soltype-list.
+
+    Returns
+    -------
+    list of str
+        One entry per solve: 'none', 'free' or 'tied' (not validated).
+    """
+    import ast
+    nsolve = len(soltype_list)
+    if isinstance(value, (list, tuple)):
+        modes = list(value)
+    else:
+        v = str(value).strip()
+        if v.startswith('['):
+            try:
+                modes = ast.literal_eval(v)
+            except (ValueError, SyntaxError):
+                raise ValueError('--treemf-fr: cannot read the list ' + v)
+        else:
+            modes = ['none'] * nsolve
+            if 'treemf' in soltype_list:
+                modes[list(soltype_list).index('treemf')] = v.lower()
+            return modes
+    if len(modes) != nsolve:
+        raise ValueError('--treemf-fr has ' + str(len(modes)) + ' entries, --soltype-list has ' + str(nsolve))
+    return ['none' if m is None else str(m).strip().lower() for m in modes]
+
+
+def treemf_fr_of(args, soltypenumber):
+    """--treemf-fr of solve soltypenumber ('none' for solves that are not treemf)."""
+    soltype_list = list(args.get('soltype_list') or [])
+    if soltypenumber >= len(soltype_list) or soltype_list[soltypenumber] != 'treemf':
+        if not soltype_list:  # called without a soltype list: the value itself (one solve)
+            v = args.get('treemf_fr', 'none')
+            return treemf_fr_list(v, ['treemf'])[0]
+        return 'none'
+    return treemf_fr_list(args.get('treemf_fr', 'none'), soltype_list)[soltypenumber]
+
+
+def treemf_fr_any(args):
+    """True when any treemf solve in --soltype-list fits Faraday rotation."""
+    soltype_list = list(args.get('soltype_list') or [])
+    return any(treemf_fr_of(args, i) != 'none' for i in range(len(soltype_list)))
+
+
+def maxmem_key(args):
+    """The solver's memory cap (treemf.maxmem, GB) from --max-memory-GB, or '' without it. The solver
+    also takes the node's available memory and the job's cgroup or SLURM limit into account."""
+    if args.get("max_memory_GB") is None:
+        return ""
+    return "ddecal.treemf.maxmem=" + str(float(args["max_memory_GB"])) + " "
+
+
+def treemf_command(cmd, args, dirs=None, soltypenumber=0):
     """
     Parameters
     ----------
@@ -40,6 +201,8 @@ def treemf_command(cmd, args, dirs=None):
     dirs : array-like or None
         Direction coordinates (ra, dec) in rad, one per model data column of a
         direction-dependent solve; None for a direction-independent solve.
+    soltypenumber : int
+        Index of the solve in --soltype-list (selects the list entries of the per-solve options).
 
     Returns
     -------
@@ -50,44 +213,50 @@ def treemf_command(cmd, args, dirs=None):
     if not stripped.startswith("DP3 "):
         raise ValueError("expected a DP3 command, got: " + cmd[:80])
     new = "python " + TREEMF_SCRIPT + " " + stripped[4:].rstrip() + " "
-    new += "ddecal.treemf.model=" + str(args["treemf_model"]) + " "
-    new += "ddecal.treemf.delaymax=" + str(args["treemf_delaymax"]) + " "
-    new += "ddecal.treemf.tecmax=" + str(args["treemf_tecmax"]) + " "
-    new += "ddecal.treemf.tecprior=" + str(args["treemf_tecprior"]) + " "
-    new += "ddecal.treemf.tecsig100=" + str(args["treemf_tecsig100"]) + " "
-    if args.get("treemf_delaysigma") is not None:
-        new += "ddecal.treemf.delaysigma=" + str(args["treemf_delaysigma"]) + " "
-    new += "ddecal.treemf.propagate=" + str(bool(args["treemf_propagate"])) + " "
-    new += "ddecal.treemf.propagate_tecsigma=" + str(args["treemf_propagate_tecsigma"]) + " "
-    new += "ddecal.treemf.propagate_delaysigma=" + str(args["treemf_propagate_delaysigma"]) + " "
+    a = treemf_solve_settings(args, soltypenumber)
+    model = a["treemf_model"]
+    if model not in TREEMF_MODELS:
+        raise ValueError("--treemf-model for solve " + str(soltypenumber) + " should be one of "
+                         + ", ".join(TREEMF_MODELS) + ", got " + str(model))
+    new += "ddecal.treemf.model=" + model + " "
+    new += "ddecal.treemf.delaymax=" + str(a["treemf_delaymax"]) + " "
+    new += "ddecal.treemf.tecmax=" + str(a["treemf_tecmax"]) + " "
+    new += "ddecal.treemf.tecprior=" + str(a["treemf_tecprior"]) + " "
+    new += "ddecal.treemf.tecsig100=" + str(a["treemf_tecsig100"]) + " "
+    if a["treemf_delaysigma"] is not None:
+        new += "ddecal.treemf.delaysigma=" + str(a["treemf_delaysigma"]) + " "
+    new += "ddecal.treemf.propagate=" + str(bool(a["treemf_propagate"])) + " "
+    new += "ddecal.treemf.propagate_tecsigma=" + str(a["treemf_propagate_tecsigma"]) + " "
+    new += "ddecal.treemf.propagate_delaysigma=" + str(a["treemf_propagate_delaysigma"]) + " "
     new += "ddecal.treemf.tiecore=" + str(bool(args["treemf_tiecore"])) + " "
+    new += maxmem_key(args)
     if dirs is not None:
         new += ("ddecal.treemf.dirs=[" + ",".join("[%.12f,%.12f]" % (float(r), float(d)) for r, d in dirs)
                 + "] ")
-        new += "ddecal.treemf.delayshare=" + str(bool(args.get("treemf_delayshare", True))) + " "
-        new += "ddecal.treemf.offsetshare=" + str(bool(args.get("treemf_offsetshare", False))) + " "
-    if args.get("treemf_delaycentre", "zero") != "zero":
-        new += "ddecal.treemf.delaycentre=" + str(args["treemf_delaycentre"]) + " "
-        new += "ddecal.treemf.delaytrack_search=" + str(args["treemf_delaytrack_search"]) + " "
-        new += "ddecal.treemf.delaytrack_maxstep=" + str(args["treemf_delaytrack_maxstep"]) + " "
-        new += "ddecal.treemf.delaytrack_tecwander=" + str(args["treemf_delaytrack_tecwander"]) + " "
-    if args.get("treemf_delaycentre", "zero") != "zero" or args.get("treemf_delayadapt", 0) > 0:
-        new += "ddecal.treemf.delaytrack_block=" + str(args["treemf_delaytrack_block"]) + " "
-    if args.get("treemf_delayadapt", 0) > 0:
-        new += "ddecal.treemf.delayadapt=" + str(args["treemf_delayadapt"]) + " "
-    tec3 = str(args.get("treemf_tec3", "0")).strip().lower()
+        new += "ddecal.treemf.delayshare=" + str(bool(a["treemf_delayshare"])) + " "
+        new += "ddecal.treemf.offsetshare=" + str(bool(a["treemf_offsetshare"])) + " "
+    if a["treemf_delaycentre"] != "zero":
+        new += "ddecal.treemf.delaycentre=" + str(a["treemf_delaycentre"]) + " "
+        new += "ddecal.treemf.delaytrack_search=" + str(a["treemf_delaytrack_search"]) + " "
+        new += "ddecal.treemf.delaytrack_maxstep=" + str(a["treemf_delaytrack_maxstep"]) + " "
+        new += "ddecal.treemf.delaytrack_tecwander=" + str(a["treemf_delaytrack_tecwander"]) + " "
+    if a["treemf_delaycentre"] != "zero" or int(a["treemf_delayadapt"]) > 0:
+        new += "ddecal.treemf.delaytrack_block=" + str(a["treemf_delaytrack_block"]) + " "
+    if int(a["treemf_delayadapt"]) > 0:
+        new += "ddecal.treemf.delayadapt=" + str(int(a["treemf_delayadapt"])) + " "
+    tec3 = a["treemf_tec3"]
     if tec3 not in ("0", "0.0", ""):
         new += "ddecal.treemf.tec3=" + tec3 + " "
         if tec3 == "auto":
-            new += "ddecal.treemf.tec3_block=" + str(args["treemf_tec3_block"]) + " "
-            new += "ddecal.treemf.tec3_max=" + str(args["treemf_tec3_max"]) + " "
-            new += "ddecal.treemf.tec3_maxstep=" + str(args["treemf_tec3_maxstep"]) + " "
-            if args.get("treemf_tec3_fof2file"):
+            new += "ddecal.treemf.tec3_block=" + str(a["treemf_tec3_block"]) + " "
+            new += "ddecal.treemf.tec3_max=" + str(a["treemf_tec3_max"]) + " "
+            new += "ddecal.treemf.tec3_maxstep=" + str(a["treemf_tec3_maxstep"]) + " "
+            if a["treemf_tec3_fof2file"]:
                 new += ("ddecal.treemf.tec3_fof2file="
-                        + os.path.abspath(str(args["treemf_tec3_fof2file"])) + " ")
+                        + os.path.abspath(str(a["treemf_tec3_fof2file"])) + " ")
             if dirs is not None:
-                new += "ddecal.treemf.tec3_ddprofile=" + str(args.get("treemf_tec3_ddprofile", "bright")) + " "
-    fr = str(args.get("treemf_fr", "none")).strip().lower()
+                new += "ddecal.treemf.tec3_ddprofile=" + a["treemf_tec3_ddprofile"] + " "
+    fr = a["treemf_fr"]
     if fr != "none":
         new += "ddecal.treemf.fr=" + fr + " "
         new += "ddecal.treemf.fr_rmmax=" + str(args.get("treemf_fr_rmmax", 0.5)) + " "
@@ -155,6 +324,7 @@ def treemfphasediff_command(cmd, args, source_column=None):
         source, amp = "column", "unit"
     new = "python " + TREEMF_SCRIPT + " " + body + " "
     new += "ddecal.treemf.model=" + str(args["treemfphasediff_model"]) + " "
+    new += maxmem_key(args)
     new += "ddecal.treemf.rmmax=" + str(args["treemfphasediff_rmmax"]) + " "
     new += "ddecal.treemf.rmprior=" + str(args["treemfphasediff_rmprior"]) + " "
     new += "ddecal.treemf.rmsig100=" + str(args["treemfphasediff_rmsig100"]) + " "

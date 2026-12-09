@@ -356,7 +356,7 @@ from submods.flagging import (aoflagger_column, clip_DATA,
 # Modules
 from facetselfcal.plotting.plot_single_solution import plot_single_solution
 from submods.losoto_helpers import create_losoto_delayparset, create_losoto_fastphaseparset, create_losoto_FRparset, create_losoto_FRparsetplotfit, create_losoto_tecandphaseparset, create_losoto_rotationparset, tecandphaseplotter, create_losoto_tecparset, create_losoto_flag_apgridparset, create_losoto_bandpassparset, create_losoto_mediumsmoothparset, create_losoto_flag_ap_only
-from submods.treemf.command import facet_dirs, treemf_command, treemfphasediff_command
+from submods.treemf.command import facet_dirs, treemf_command, treemf_fr_of, treemfphasediff_command
 
 # Set logger
 os.makedirs('logs', exist_ok=True) 
@@ -3147,8 +3147,9 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     pdiff_needs_full = soltypein == 'treemfphasediff' and solve_msinnchan == 'all' and is_linear_ms(ms)
     # a treemf solve with --treemf-fr writes a rotation (linear data) or different RR and LL
     # phases (circular data): later solves must not reduce the data to dual or single
-    treemf_fr_before = (soltype_list is not None and str(args.get('treemf_fr', 'none')) != 'none'
-                        and 'treemf' in soltype_list[0:soltypenumber])
+    treemf_fr_before = (soltype_list is not None
+                        and any(treemf_fr_of(dict(args, soltype_list=soltype_list), i) != 'none'
+                                for i in range(soltypenumber)))
     if soltype_list is not None:
         terminal_print(f"soltype_list slice: {soltype_list[0:soltypenumber]}")
         terminal_print('Solution type:', soltype, 'Solution type list:', soltype_list)
@@ -3529,7 +3530,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             if treemf_dirs is None:
                 logger.warning('treemf: no facet direction coordinates for the ' + str(ncol)
                                + ' model data columns (facet_regions/facetdirections.p)')
-        cmd = treemf_command(cmd, args, dirs=treemf_dirs)
+        cmd = treemf_command(cmd, args, dirs=treemf_dirs, soltypenumber=soltypenumber)
     if soltypein == 'treemfphasediff':  # RM fit to RR conj(LL) by the Python treeMF solver
         # a temporary MS (solve_msinnchan) only has the phase-difference column
         cmd = treemfphasediff_command(cmd, args, pdiff_source_column if ms_tmp is None else None)
@@ -3572,10 +3573,11 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         shutil.copy(parmdb, parmdb + '.scbackup')
 
     if (len(modeldatacolumns_solve) > 0) and (len(modeldatacolumns) != len(modeldatacolumns_solve)) \
-            and soltypein == 'treemf' and str(args.get('treemf_fr', 'none')) != 'none':
-        # --treemf-fr: copy the closest solved direction into each skipped one on the solver's own
-        # soltabs (a rotationmeasure000 would become fulljones in the merge route below, and
-        # per-direction fulljones tables cannot be merged back into one h5parm)
+            and soltypein == 'treemf':
+        # treemf: copy the closest solved direction into each skipped one on the solver's own
+        # soltabs, which keep their types (tec000, delay000 and phase000 together, or with
+        # --treemf-fr a rotationmeasure000 that would become fulljones in the merge route below,
+        # and per-direction fulljones tables cannot be merged back into one h5parm)
         update_sourcedir_h5_dde(parmdb, 'facet_regions/facetdirections.p', dir_id_kept=dir_id_kept)
         shutil.copy(parmdb, parmdb + '.backup')
         fill_skipped_directions(parmdb, 'facet_regions/facetdirections.p', dir_id_kept)

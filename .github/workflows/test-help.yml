@@ -150,6 +150,16 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
           python -m unittest discover -s .github/scripts -p test_treemf_fr.py
 
+      - name: Test treeMF options per solve
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_per_solve.py
+
+      - name: Test treeMF memory-aware worker processes
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_memory.py
+
       - name: Test treeMF phase-difference weights (pdiffamp snr)
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \

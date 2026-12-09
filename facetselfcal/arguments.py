@@ -22,10 +22,37 @@ def option_parser(argv=None):
         Parsed command-line arguments.
     """
     parser = build_parser()
-    message = flag_value_error(parser, sys.argv[1:] if argv is None else argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    message = flag_value_error(parser, argv) or per_solve_switch_error(argv)
     if message:
         parser.error(message)
-    return parser.parse_args(argv)
+    return parser.parse_args(expand_per_solve_switches(argv))
+
+
+# switches that also take a per-solve list (--treemf-delayshare, or --treemf-delayshare=[True,False])
+PER_SOLVE_SWITCHES = ('--treemf-propagate', '--treemf-delayshare', '--treemf-offsetshare')
+
+
+def per_solve_switch_error(argv):
+    """Why a per-solve switch is given a list without '=' (argparse would read it as a measurement
+    set), or None."""
+    for index, token in enumerate(argv):
+        if token == '--':
+            break
+        if token in PER_SOLVE_SWITCHES and index + 1 < len(argv) and argv[index + 1].lstrip().startswith('['):
+            return '{0} takes a list only with "=": {0}="{1}"'.format(token, argv[index + 1])
+    return None
+
+
+def expand_per_solve_switches(argv):
+    """A per-solve switch given alone (--treemf-delayshare) becomes --treemf-delayshare=True, so
+    that it cannot take the next argument (a measurement set) as its value."""
+    out, done = [], False
+    for token in argv:
+        if token == '--':
+            done = True
+        out.append(token + '=True' if not done and token in PER_SOLVE_SWITCHES else token)
+    return out
 
 
 _FLAG_ACTIONS = (argparse._StoreTrueAction, argparse._StoreFalseAction, argparse.BooleanOptionalAction)
@@ -300,7 +327,7 @@ def build_parser():
                                choices=['auto', 'True', 'False'],
                                default='False')
     imagingparser.add_argument('--max-memory-GB',
-                               help='Memory (GB) facetselfcal may assume it has on the node. Only needed on systems where the job memory limit cannot be detected (it is read from cgroups, SLURM and ulimit). Used by --wsclean-in-memory auto. Default is None (no extra limit).',
+                               help='Memory (GB) facetselfcal may assume it has on the node. Only needed on systems where the job memory limit cannot be detected (it is read from cgroups, SLURM and ulimit). Used by --wsclean-in-memory auto and by the treemf and treemfphasediff solves (the number of processes they run at the same time). Default is None (no extra limit).',
                                type=float,
                                default=None)
     imagingparser.add_argument('--enlarge-safe-FoV-diameter',
@@ -591,104 +618,100 @@ def build_parser():
                                    help='Save h5 file at the highest time and frequency grid based on the solints, instead of the time and frequency resolution of the MS (the default). This option is ignored for tec/tecandphase solves. Enabling this option can potentially reduce the accuracy of the solutions applied. For example if solint 3min and 4min are combined, the 4min solutions cannot be sampled perfectly onto a 3min solution grid.',
                                    action='store_true')
     calibrationparser.add_argument('--treemf-model',
-                                   help="For soltype treemf (experimental, for expert testing; likely to be replaced in a future version): the phase model fitted per station. Parameters not in the model are fixed at zero. The default is 'tec+phase+delay'.",
-                                   type=str,
-                                   choices=['tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase', 'delay'],
+                                   help="For soltype treemf (experimental, for expert testing; likely to be replaced in a future version): the phase model fitted per station, one of 'tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase' or 'delay'. Parameters not in the model are fixed at zero. One model for all treemf solves, or a list with one entry per --soltype-list entry for different models per solve, e.g. \"['tec+phase+delay',None,'tec']\" for --soltype-list \"['treemf','scalarcomplexgain','treemf']\" (entries of solves that are not treemf are ignored). The other --treemf-* options take such a list as well, except --treemf-tiecore and the --treemf-fr-* options; their single values apply to every treemf solve, except --treemf-fr (see there). The delay options (--treemf-delaymax, --treemf-delaysigma, --treemf-delayshare, --treemf-delaycentre, --treemf-delaytrack-*, --treemf-delayadapt) are not used by a solve whose model has no delay. The default is 'tec+phase+delay'.",
+                                   type=per_solve_str,
                                    default='tec+phase+delay')
     calibrationparser.add_argument('--treemf-delaymax',
-                                   help='For soltype treemf: bound on |delay| relative to the reference station in ns. Residual clock delays after the calibrator transfer can reach several tens of ns on international stations; watch the delay bound check in the solver log for stations whose solutions pile up at the edge (raise the bound, or use --treemf-delaycentre track). A wider bound makes the solve slower. The default is 70.',
-                                   type=float,
+                                   help='For soltype treemf: bound on |delay| relative to the reference station in ns. Residual clock delays after the calibrator transfer can reach several tens of ns on international stations; watch the delay bound check in the solver log for stations whose solutions pile up at the edge (raise the bound, or use --treemf-delaycentre track). A wider bound makes the solve slower. The default is 70. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=70.0)
     calibrationparser.add_argument('--treemf-delaysigma',
-                                   help='For soltype treemf: width of an optional Gaussian delay prior in ns, in addition to --treemf-delaymax. The prior is centred on zero delay, or on the per-station centre with --treemf-delaycentre. At very low S/N a wide --treemf-delaymax lets noise peaks at large delays compete with the true delay, and a prior of about 20 ns reduces that. The prior can also pull real residual delays of several tens of ns towards zero, so use it only when the delays are known to be small or together with --treemf-delaycentre track. The default is None (no Gaussian prior).',
-                                   type=float,
+                                   help='For soltype treemf: width of an optional Gaussian delay prior in ns, in addition to --treemf-delaymax. The prior is centred on zero delay, or on the per-station centre with --treemf-delaycentre. At very low S/N a wide --treemf-delaymax lets noise peaks at large delays compete with the true delay, and a prior of about 20 ns reduces that. The prior can also pull real residual delays of several tens of ns towards zero, so use it only when the delays are known to be small or together with --treemf-delaycentre track. The default is None (no Gaussian prior). A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=None)
     calibrationparser.add_argument('--treemf-tecmax',
-                                   help='For soltype treemf: bound on |TEC| relative to the reference station in TECU (the TEC search range). The default is 4.',
-                                   type=float,
+                                   help='For soltype treemf: bound on |TEC| relative to the reference station in TECU (the TEC search range). The default is 4. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=4.0)
     calibrationparser.add_argument('--treemf-tecprior',
-                                   help="For soltype treemf: TEC prior. 'geometric' gives each station a zero-mean prior whose width grows with its ionospheric pierce-point distance from the reference station, 'none' uses only the --treemf-tecmax bound. The default is 'geometric'.",
-                                   type=str,
-                                   choices=['geometric', 'none'],
+                                   help="For soltype treemf: TEC prior. 'geometric' gives each station a zero-mean prior whose width grows with its ionospheric pierce-point distance from the reference station, 'none' uses only the --treemf-tecmax bound. The default is 'geometric'. A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
                                    default='geometric')
     calibrationparser.add_argument('--treemf-tecsig100',
-                                   help='For soltype treemf with --treemf-tecprior geometric: prior width in TECU at 100 km pierce-point separation; it scales with separation^(5/6). The default is 0.25.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-tecprior geometric: prior width in TECU at 100 km pierce-point separation; it scales with separation^(5/6). The default is 0.25. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=0.25)
-    add_bool_arg(calibrationparser, 'treemf-propagate',
-                 help='For soltype treemf: use each solution interval as the prior mean for the next one (with widths --treemf-propagate-tecsigma and --treemf-propagate-delaysigma). Without it every interval is solved independently.',
+    add_per_solve_bool_arg(calibrationparser, 'treemf-propagate',
+                 help='For soltype treemf: use each solution interval as the prior mean for the next one (with widths --treemf-propagate-tecsigma and --treemf-propagate-delaysigma). Without it every interval is solved independently. A list gives one value per --soltype-list entry, with "=" (e.g. --treemf-propagate=\"[True,None,False]\"; see --treemf-model).',
                  default=False)
     calibrationparser.add_argument('--treemf-propagate-tecsigma',
-                                   help='For soltype treemf with --treemf-propagate: TEC prior width around the previous solution in TECU. The default is 0.1.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-propagate: TEC prior width around the previous solution in TECU. The default is 0.1. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=0.1)
     calibrationparser.add_argument('--treemf-propagate-delaysigma',
-                                   help='For soltype treemf with --treemf-propagate: delay prior width around the previous solution in ns. The default is 5.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-propagate: delay prior width around the previous solution in ns. The default is 5. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=5.0)
     add_bool_arg(calibrationparser, 'treemf-tiecore',
                  help='For soltype treemf: solve all core stations (CS*) as one station; they share the clock and see the same ionosphere. The tied core is then the reference station. Core stations in an --antennaconstraint group stay in that group.',
                  default=True)
-    add_bool_arg(calibrationparser, 'treemf-delayshare',
-                 help='For soltype treemf in a direction-dependent solve (several facet directions, WSClean-predicted model columns): one delay per station for all directions, fitted from all directions together, with TEC and phase offset per direction. The delay is instrumental, so the bright directions constrain it for the faint ones.',
+    add_per_solve_bool_arg(calibrationparser, 'treemf-delayshare',
+                 help='For soltype treemf in a direction-dependent solve (several facet directions, WSClean-predicted model columns): one delay per station for all directions, fitted from all directions together, with TEC and phase offset per direction. The delay is instrumental, so the bright directions constrain it for the faint ones. A list gives one value per --soltype-list entry, with "=" (e.g. --treemf-delayshare=\"[True,None,False]\"; see --treemf-model).',
                  default=True)
-    add_bool_arg(calibrationparser, 'treemf-offsetshare',
-                 help='For soltype treemf in a direction-dependent solve: one phase offset per station for all directions, fitted from all directions together. Without it each direction has its own offset.',
+    add_per_solve_bool_arg(calibrationparser, 'treemf-offsetshare',
+                 help='For soltype treemf in a direction-dependent solve: one phase offset per station for all directions, fitted from all directions together. Without it each direction has its own offset. A list gives one value per --soltype-list entry, with "=" (e.g. --treemf-offsetshare=\"[True,None,False]\"; see --treemf-model).',
                  default=False)
     calibrationparser.add_argument('--treemf-delaycentre',
-                                   help="For soltype treemf: centre of each station's delay window (--treemf-delaymax applies around it). 'zero' centres the windows on zero delay; 'track' estimates a slowly varying delay per station from the data first (the delay likelihoods of all solution intervals stacked in --treemf-delaytrack-block minute blocks, with a test per station against shuffled data; stations that fail it keep zero; the core stations are tied for the track also with --no-treemf-tiecore), so that a narrow window can follow large and drifting residual clock delays; or an h5parm with a delay000 soltab (e.g. an earlier treemf solve) whose delays are used as centres. The default is 'zero'.",
-                                   type=str,
+                                   help="For soltype treemf: centre of each station's delay window (--treemf-delaymax applies around it). 'zero' centres the windows on zero delay; 'track' estimates a slowly varying delay per station from the data first (the delay likelihoods of all solution intervals stacked in --treemf-delaytrack-block minute blocks, with a test per station against shuffled data; stations that fail it keep zero; the core stations are tied for the track also with --no-treemf-tiecore), so that a narrow window can follow large and drifting residual clock delays; or an h5parm with a delay000 soltab (e.g. an earlier treemf solve) whose delays are used as centres. The default is 'zero'. A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
                                    default='zero')
     calibrationparser.add_argument('--treemf-delaytrack-search',
-                                   help='For soltype treemf with --treemf-delaycentre track: half-width in ns of the delay range searched for the track. It has to cover the residual clock delays of the stations against the reference, typically 100-250 ns for the international stations. The default is 500.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-delaycentre track: half-width in ns of the delay range searched for the track. It has to cover the residual clock delays of the stations against the reference, typically 100-250 ns for the international stations. The default is 500. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=500.0)
     calibrationparser.add_argument('--treemf-delaytrack-tecwander',
-                                   help='For soltype treemf with --treemf-delaycentre track: how far (TECU) the TEC of a solution interval may wander around that of its block when the delay likelihoods are stacked. The default is 0.1.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-delaycentre track: how far (TECU) the TEC of a solution interval may wander around that of its block when the delay likelihoods are stacked. The default is 0.1. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=0.1)
     calibrationparser.add_argument('--treemf-delaytrack-block',
-                                   help='For soltype treemf with --treemf-delaycentre track or --treemf-delayadapt: block length in minutes over which the delay is taken as constant. The default is 30.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-delaycentre track or --treemf-delayadapt: block length in minutes over which the delay is taken as constant. The default is 30. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=30.0)
     calibrationparser.add_argument('--treemf-delaytrack-maxstep',
-                                   help='For soltype treemf with --treemf-delaycentre track: largest change of the delay track between consecutive blocks in ns. The default is 15.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-delaycentre track: largest change of the delay track between consecutive blocks in ns. The default is 15. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=15.0)
     calibrationparser.add_argument('--treemf-delayadapt',
-                                   help="For soltype treemf: number of rounds of the delay-bound check. Where a station's solutions pile up at one edge of its delay window within a block, the window there is moved by half of --treemf-delaymax towards the pile-up and that block is solved again. The default is 0 (only report pile-ups in the log).",
-                                   type=int,
+                                   help="For soltype treemf: number of rounds of the delay-bound check. Where a station's solutions pile up at one edge of its delay window within a block, the window there is moved by half of --treemf-delaymax towards the pile-up and that block is solved again. The default is 0 (only report pile-ups in the log). A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_int,
                                    default=0)
     calibrationparser.add_argument('--treemf-tec3',
-                                   help="For soltype treemf: third-order ionospheric phase term for decameter data. The TEC phase -K TEC/nu gets a nu^-3 part tied to it, -K TEC C3/nu^3, with one coefficient C3 (MHz^2) for the whole array, so no extra parameter per station. A number fixes C3; 'auto' fits C3 from the data per block of --treemf-tec3-block minutes (whole-array fit quality over a grid of C3 values, summed over the solution intervals of a block, then a track through the blocks). C3 is typically a few MHz^2 at night and tens of MHz^2 by day; the term matters for long baselines at the lowest frequencies, where TEC, phase offset and delay cannot absorb it. With C3 not zero the solutions are written as per-channel phases (scalarphase layout, phase000), with the TEC, offset, delay and C3 per solution in <h5parm>.tec3.npz. The default is 0 (no term).",
-                                   type=str,
+                                   help="For soltype treemf: third-order ionospheric phase term for decameter data. The TEC phase -K TEC/nu gets a nu^-3 part tied to it, -K TEC C3/nu^3, with one coefficient C3 (MHz^2) for the whole array, so no extra parameter per station. A number fixes C3; 'auto' fits C3 from the data per block of --treemf-tec3-block minutes (whole-array fit quality over a grid of C3 values, summed over the solution intervals of a block, then a track through the blocks). C3 is typically a few MHz^2 at night and tens of MHz^2 by day; the term matters for long baselines at the lowest frequencies, where TEC, phase offset and delay cannot absorb it. With C3 not zero the solutions are written as per-channel phases (scalarphase layout, phase000), with the TEC, offset, delay and C3 per solution in <h5parm>.tec3.npz. The default is 0 (no term). A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
                                    default='0')
     calibrationparser.add_argument('--treemf-tec3-block',
-                                   help='For soltype treemf with --treemf-tec3 auto: block length in minutes over which C3 is taken as constant. Shorter blocks follow faster changes (sunrise, sunset) but are noisier. The default is 15.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-tec3 auto: block length in minutes over which C3 is taken as constant. Shorter blocks follow faster changes (sunrise, sunset) but are noisier. The default is 15. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=15.0)
     calibrationparser.add_argument('--treemf-tec3-max',
-                                   help='For soltype treemf with --treemf-tec3 auto: largest C3 of the search grid in MHz^2 (the grid starts at 0). The default is 40.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-tec3 auto: largest C3 of the search grid in MHz^2 (the grid starts at 0). The default is 40. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=40.0)
     calibrationparser.add_argument('--treemf-tec3-maxstep',
-                                   help='For soltype treemf with --treemf-tec3 auto: largest change of C3 between consecutive blocks in MHz^2. The default is 10.',
-                                   type=float,
+                                   help='For soltype treemf with --treemf-tec3 auto: largest change of C3 between consecutive blocks in MHz^2. The default is 10. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
                                    default=10.0)
     calibrationparser.add_argument('--treemf-tec3-fof2file',
-                                   help="For soltype treemf with --treemf-tec3 auto: optional ionosonde foF2 series used as a wide prior on C3. A text file with lines '<time> <foF2 in MHz>', time as ISO 8601 UTC (e.g. 2024-03-01T12:00:00) or MJD in days; '#' starts a comment. The prior mean is 1.5 (0.16 foF2^2 + 1.6) MHz^2 with a width of half of that. The default is None (no prior).",
-                                   type=str,
+                                   help="For soltype treemf with --treemf-tec3 auto: optional ionosonde foF2 series used as a wide prior on C3. A text file with lines '<time> <foF2 in MHz>', time as ISO 8601 UTC (e.g. 2024-03-01T12:00:00) or MJD in days; '#' starts a comment. The prior mean is 1.5 (0.16 foF2^2 + 1.6) MHz^2 with a width of half of that. The default is None (no prior). A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
                                    default=None)
     calibrationparser.add_argument('--treemf-tec3-ddprofile',
-                                   help="For soltype treemf with --treemf-tec3 auto in a direction-dependent solve: which directions the C3 fit uses. 'bright' fits C3 on the brightest direction, with the other directions subtracted at their solutions. 'all' uses all directions together, with a pass over all of them at every C3 grid value. WARNING: 'all' is slow: its passes at every C3 grid value cost about as much as the rest of the solve, so the run takes about twice as long as with 'bright'. The default is 'bright'.",
-                                   type=str,
-                                   choices=['bright', 'all'],
+                                   help="For soltype treemf with --treemf-tec3 auto in a direction-dependent solve: which directions the C3 fit uses. 'bright' fits C3 on the brightest direction, with the other directions subtracted at their solutions. 'all' uses all directions together, with a pass over all of them at every C3 grid value. WARNING: 'all' is slow: its passes at every C3 grid value cost about as much as the rest of the solve, so the run takes about twice as long as with 'bright'. The default is 'bright'. A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
                                    default='bright')
     calibrationparser.add_argument('--treemf-fr',
-                                   help="For soltype treemf: fit differential Faraday rotation together with TEC, on RR and LL against the Stokes I model (linear data are converted with all four correlations, so they need XY-phase calibration first, as for the phase-difference solves). 'none' fits TEC on Stokes I only; 'free' fits one rotation measure per station and solution interval; 'tied' takes the fast part of the rotation measure from the fitted TEC, RM = kappa TEC with kappa from the geomagnetic field (--treemf-fr-kappa), plus a slow rotation measure per station and block (--treemf-fr-slowblock), so the rotation needs no fast parameters of its own. 'tied' replaces the phase-difference solve: it cannot be combined with scalarphasediff, scalarphasediffFR or treemfphasediff in --soltype-list (to use the solutions of an earlier phase-difference solve, preapply its h5parm and pass it in --treemf-fr-applied). An RM correction already in the data (the RMextract correction of the LOFAR pipelines) must be given in --treemf-fr-applied for 'tied'. The rotation is written as a rotationmeasure000 soltab for linear data, and as per-channel RR and LL phases for circular data. The tie holds while the geomagnetic field is quiet; use 'free' during geomagnetic storms. It matters most at LBA and decameter frequencies, where the rotation changes fast. With --DDE the rotation is fitted per facet direction; the facet solutions are then full-Jones on linear data and RR and LL phases on circular data (circular LOFAR data need --disable-primary-beam, as the LOFAR facet beam needs linear correlations). The default is 'none'.",
-                                   type=str,
-                                   choices=['none', 'free', 'tied'],
+                                   help="For soltype treemf: fit differential Faraday rotation together with TEC, on RR and LL against the Stokes I model (linear data are converted with all four correlations, so they need XY-phase calibration first, as for the phase-difference solves). 'none' fits TEC on Stokes I only; 'free' fits one rotation measure per station and solution interval; 'tied' takes the fast part of the rotation measure from the fitted TEC, RM = kappa TEC with kappa from the geomagnetic field (--treemf-fr-kappa), plus a slow rotation measure per station and block (--treemf-fr-slowblock), so the rotation needs no fast parameters of its own. 'tied' replaces the phase-difference solve: it cannot be combined with scalarphasediff, scalarphasediffFR or treemfphasediff in --soltype-list (to use the solutions of an earlier phase-difference solve, preapply its h5parm and pass it in --treemf-fr-applied). An RM correction already in the data (the RMextract correction of the LOFAR pipelines) must be given in --treemf-fr-applied for 'tied'. The rotation is written as a rotationmeasure000 soltab for linear data, and as per-channel RR and LL phases for circular data. The tie holds while the geomagnetic field is quiet; use 'free' during geomagnetic storms. It matters most at LBA and decameter frequencies, where the rotation changes fast. A single value applies to the first treemf solve in --soltype-list only; a later treemf solve gets the rotation of the first one preapplied. For other choices give a list with one entry per --soltype-list entry (None for solves without a rotation fit), e.g. \"['tied',None,'free']\" for --soltype-list \"['treemf','scalarcomplexgain','treemf']\". 'tied' is only possible in the first treemf solve with a rotation fit: after it, the applied rotation (--treemf-fr-applied) and the spinifex term (--treemf-fr-term2) would be added back twice. With --DDE the rotation is fitted per facet direction; the facet solutions are then full-Jones on linear data and RR and LL phases on circular data (circular LOFAR data need --disable-primary-beam, as the LOFAR facet beam needs linear correlations). The default is 'none'.",
+                                   type=per_solve_str,
                                    default='none')
     calibrationparser.add_argument('--treemf-fr-kappa',
                                    help="For soltype treemf with --treemf-fr tied: kappa, the rotation measure per slant TECU (rad/m^2 per TECU), per station and time. 'spinifex' computes it from the geomagnetic field (IGRF) at each station's ionospheric pierce point (needs IONEX downloads, see --treemf-fr-ionexdir); 'auto' fits a factor on the spinifex kappa per block of --treemf-fr-slowblock, one factor for all stations (and directions), with a Gaussian prior around 1 of width --treemf-fr-kappasigma (this makes the solve about three times slower); a number uses one value for all stations. The default is 'spinifex'.",
@@ -1252,6 +1275,81 @@ def add_bool_arg(parser, name, help, default=None, second_name=None):
         group.add_argument('--' + name, dest=name.replace('-', '_'), action='store_true', help=help)
     group.add_argument('--no-' + name, dest=name.replace('-', '_'), action='store_false', help='Disable/set to False ' + name)
     parser.set_defaults(**{name.replace('-', '_'):default})
+
+
+def add_per_solve_bool_arg(parser, name, help, default=None):
+    """
+    A boolean option that can also be set per --soltype-list entry: --name (True), --no-name
+    (False), or --name=[True,False,...]. The value option is added after --no-name, so that it is
+    the action of the option's dest (config files and settings updates check values against it).
+    """
+    dest = name.replace('-', '_')
+    group = parser.add_mutually_exclusive_group(required=False)
+    group.add_argument('--no-' + name, dest=dest, action='store_false', help='Disable/set to False ' + name)
+    group.add_argument('--' + name, dest=dest, nargs='?', const=True, type=per_solve_bool,
+                       metavar='LIST', help=help)
+    parser.set_defaults(**{dest: default})
+
+
+def _per_solve(convert, s, name):
+    """A single value, or a list (a Python list in text) with None allowed per entry."""
+    if isinstance(s, str) and s.strip().startswith('['):
+        try:
+            v = ast.literal_eval(s.strip())
+        except (ValueError, SyntaxError):
+            raise argparse.ArgumentTypeError('"{}" is not a list'.format(s))
+        if not isinstance(v, list):
+            raise argparse.ArgumentTypeError('"{}" is not a list'.format(s))
+        try:
+            return [None if x is None else convert(x) for x in v]
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError('"{}" is not a list of {}'.format(s, name))
+    try:
+        return convert(s)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('"{}" is not {} or a list'.format(s, name))
+
+
+def _as_float(x):
+    if isinstance(x, str) and x.strip().lower() == 'none':
+        return None
+    if isinstance(x, bool):
+        raise ValueError(x)
+    return float(x)
+
+
+def _as_int(x):
+    if isinstance(x, bool) or float(x) != int(float(x)):
+        raise ValueError(x)
+    return int(float(x))
+
+
+def _as_bool(x):
+    if isinstance(x, bool):
+        return x
+    if isinstance(x, str) and x.strip().lower() in ('true', 'false'):
+        return x.strip().lower() == 'true'
+    raise ValueError(x)
+
+
+def per_solve_float(s):
+    """A number (or None), or a list with one per --soltype-list entry."""
+    return _per_solve(_as_float, s, 'a number')
+
+
+def per_solve_int(s):
+    """A whole number, or a list with one per --soltype-list entry."""
+    return _per_solve(_as_int, s, 'a whole number')
+
+
+def per_solve_str(s):
+    """Text, or a list with one per --soltype-list entry."""
+    return _per_solve(str, s, 'text')
+
+
+def per_solve_bool(s):
+    """True/False, or a list with one per --soltype-list entry."""
+    return _per_solve(_as_bool, s, 'True/False')
 
 
 def _tcp_port(value):
