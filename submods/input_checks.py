@@ -792,7 +792,7 @@ def check_treemf_per_solve(args):
         if a['treemf_model'] not in TREEMF_MODELS:
             raise Exception('--treemf-model' + sol + ' (treemf) should be one of ' + ', '.join(TREEMF_MODELS)
                             + ', got ' + a['treemf_model'])
-        for key in ('treemf_propagate', 'treemf_delayshare', 'treemf_offsetshare'):
+        for key in ('treemf_propagate', 'treemf_tiecore', 'treemf_delayshare', 'treemf_offsetshare'):
             if not isinstance(a[key], bool):
                 raise Exception('--' + key.replace('_', '-') + sol + ' should be True or False, got ' + str(a[key]))
         for key in ('treemf_tecmax', 'treemf_tecsig100', 'treemf_propagate_tecsigma', 'treemf_propagate_delaysigma',

@@ -44,10 +44,15 @@ class TestArguments(unittest.TestCase):
         self.assertIs(parse('--no-treemf-delayshare')['treemf_delayshare'], False)
         self.assertEqual(parse('--treemf-offsetshare=[True,None,False]')['treemf_offsetshare'],
                          [True, None, False])
+        self.assertIs(parse('--no-treemf-tiecore')['treemf_tiecore'], False)
+        self.assertEqual(parse('--treemf-tiecore=[True,None,False]')['treemf_tiecore'], [True, None, False])
+        a = vars(option_parser(['--treemf-tiecore', 'x.ms']))
+        self.assertEqual((a['treemf_tiecore'], a['ms']), (True, ['x.ms']))
         for bad in (['--treemf-propagate', '[True,None,False]', 'x.ms'],
                     ['--treemf-tecmax=banana', 'x.ms'],
                     ['--treemf-delayadapt=1.5', 'x.ms'],
                     ['--treemf-propagate=[1,0]', 'x.ms'],
+                    ['--treemf-tiecore', '[True,None,False]', 'x.ms'],
                     ['--treemf-delayshare', '--no-treemf-delayshare', 'x.ms']):
             with self.assertRaises(SystemExit, msg=str(bad)):
                 option_parser(bad)
@@ -59,6 +64,7 @@ class TestArguments(unittest.TestCase):
         flags = flag_values(parser_actions)
         good = {'treemf_tecmax': '[4.0,None,1.0]', 'treemf_tecmax ': '2', 'treemf_model': "['tec',None,'tec']",
                 'treemf_propagate': 'True', 'treemf_delayshare': '[True,None,False]', 'treemf_delayshare ': 'False',
+                'treemf_tiecore': '[True,None,False]', 'treemf_tiecore ': 'False',
                 'treemf_tec3': "'auto'", 'treemf_delayadapt': '[1,None,0]', 'treemf_fr': "['tied',None,'free']"}
         for key, raw in good.items():
             key = key.strip()
@@ -70,7 +76,7 @@ class TestArguments(unittest.TestCase):
 
 class TestSolveSettings(unittest.TestCase):
     def args(self, **kw):
-        a = dict(TREEMF_PER_SOLVE, soltype_list=THREE, treemf_tiecore=True, treemf_fr='none', DDE=False)
+        a = dict(TREEMF_PER_SOLVE, soltype_list=THREE, treemf_fr='none', DDE=False)
         a.update(kw)
         return a
 
@@ -117,6 +123,15 @@ class TestSolveSettings(unittest.TestCase):
                 with self.assertRaises(Exception, msg=str(kw)):
                     check_treemf_per_solve(self.args(**kw))
 
+    def test_tiecore_per_solve(self):
+        for value, want in ((True, ('True', 'True')), (False, ('False', 'False')),
+                            ([True, None, False], ('True', 'False')), ('[False,None,None]', ('False', 'True'))):
+            a = self.args(treemf_tiecore=value)
+            check_treemf_per_solve(a)
+            got = tuple(keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=i))['ddecal.treemf.tiecore']
+                        for i in (0, 2))
+            self.assertEqual(got, want, str(value))
+
     def test_dd_keys_per_solve(self):
         a = self.args(treemf_delayshare=[True, None, False], treemf_offsetshare='[False,None,True]',
                       treemf_tec3="['auto',None,'0']", treemf_tec3_ddprofile=['all', None, None])
@@ -142,6 +157,8 @@ class TestSolveSettings(unittest.TestCase):
                    dict(treemf_tecmax=[4.0, None, 0.0]),
                    dict(treemf_tecprior=['geometric', None, 'wide']),
                    dict(treemf_propagate=[True, None, 'maybe']),
+                   dict(treemf_tiecore=[True, None, 'maybe']),
+                   dict(treemf_tiecore=[True, False]),
                    dict(treemf_delaysigma=[None, None, -1.0], treemf_model='tec+delay'),
                    dict(treemf_delaycentre=['track', None, 'missing.h5']),
                    dict(treemf_delayadapt=[1, None, 0], DDE=True),

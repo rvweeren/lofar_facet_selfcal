@@ -30,7 +30,7 @@ def option_parser(argv=None):
 
 
 # switches that also take a per-solve list (--treemf-delayshare, or --treemf-delayshare=[True,False])
-PER_SOLVE_SWITCHES = ('--treemf-propagate', '--treemf-delayshare', '--treemf-offsetshare')
+PER_SOLVE_SWITCHES = ('--treemf-propagate', '--treemf-tiecore', '--treemf-delayshare', '--treemf-offsetshare')
 
 
 def per_solve_switch_error(argv):
@@ -618,7 +618,7 @@ def build_parser():
                                    help='Save h5 file at the highest time and frequency grid based on the solints, instead of the time and frequency resolution of the MS (the default). This option is ignored for tec/tecandphase solves. Enabling this option can potentially reduce the accuracy of the solutions applied. For example if solint 3min and 4min are combined, the 4min solutions cannot be sampled perfectly onto a 3min solution grid.',
                                    action='store_true')
     calibrationparser.add_argument('--treemf-model',
-                                   help="For soltype treemf (experimental, for expert testing; likely to be replaced in a future version): the phase model fitted per station, one of 'tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase' or 'delay'. Parameters not in the model are fixed at zero. One model for all treemf solves, or a list with one entry per --soltype-list entry for different models per solve, e.g. \"['tec+phase+delay',None,'tec']\" for --soltype-list \"['treemf','scalarcomplexgain','treemf']\" (entries of solves that are not treemf are ignored). The other --treemf-* options take such a list as well, except --treemf-tiecore and the --treemf-fr-* options; their single values apply to every treemf solve, except --treemf-fr (see there). The delay options (--treemf-delaymax, --treemf-delaysigma, --treemf-delayshare, --treemf-delaycentre, --treemf-delaytrack-*, --treemf-delayadapt) are not used by a solve whose model has no delay. The default is 'tec+phase+delay'.",
+                                   help="For soltype treemf (experimental, for expert testing; likely to be replaced in a future version): the phase model fitted per station, one of 'tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase' or 'delay'. Parameters not in the model are fixed at zero. One model for all treemf solves, or a list with one entry per --soltype-list entry for different models per solve, e.g. \"['tec+phase+delay',None,'tec']\" for --soltype-list \"['treemf','scalarcomplexgain','treemf']\" (entries of solves that are not treemf are ignored). The other --treemf-* options take such a list as well, except the --treemf-fr-* options; their single values apply to every treemf solve, except --treemf-fr (see there). The delay options (--treemf-delaymax, --treemf-delaysigma, --treemf-delayshare, --treemf-delaycentre, --treemf-delaytrack-*, --treemf-delayadapt) are not used by a solve whose model has no delay. The default is 'tec+phase+delay'.",
                                    type=per_solve_str,
                                    default='tec+phase+delay')
     calibrationparser.add_argument('--treemf-delaymax',
@@ -660,8 +660,8 @@ def build_parser():
                                    help='For soltype treemf with --treemf-propagate: delay prior width around the previous solution in ns. The default is 5. A list gives one value per --soltype-list entry (see --treemf-model).',
                                    type=per_solve_float,
                                    default=5.0)
-    add_bool_arg(calibrationparser, 'treemf-tiecore',
-                 help='For soltype treemf: solve all core stations (CS*) as one station; they share the clock and see the same ionosphere. The tied core is then the reference station. Core stations in an --antennaconstraint group stay in that group.',
+    add_per_solve_bool_arg(calibrationparser, 'treemf-tiecore',
+                 help='For soltype treemf: solve all core stations (CS*) as one station; they share the clock and see the same ionosphere. The tied core is then the reference station. Core stations in an --antennaconstraint group stay in that group. With --no-treemf-tiecore every core station has its own solution and the most sensitive one is the reference; --antenna-averaging-factors-list can give the core stations a longer solution interval than the other stations. A list gives one value per --soltype-list entry, with "=" (e.g. --treemf-tiecore=\"[True,None,False]\"; see --treemf-model).',
                  default=True)
     add_per_solve_bool_arg(calibrationparser, 'treemf-delayshare',
                  help='For soltype treemf in a direction-dependent solve (several facet directions, WSClean-predicted model columns): one delay per station for all directions, fitted from all directions together, with TEC and phase offset per direction. The delay is instrumental, so the bright directions constrain it for the faint ones. A list gives one value per --soltype-list entry, with "=" (e.g. --treemf-delayshare=\"[True,None,False]\"; see --treemf-model).',
