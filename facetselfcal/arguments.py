@@ -685,6 +685,18 @@ def build_parser():
                                    help='For soltype treemf with --treemf-delaycentre track: largest change of the delay track between consecutive blocks in ns. The default is 15. A list gives one value per --soltype-list entry (see --treemf-model).',
                                    type=per_solve_float,
                                    default=15.0)
+    calibrationparser.add_argument('--treemf-delaytrack-nodetime',
+                                   help='For soltype treemf with --treemf-delaycentre track: shortest time in seconds over which a station\'s data are summed coherently for the track (within a solution interval). Shorter per-station solutions within an interval (--antenna-averaging-factors-list) are joined for the track only: for a weak distant station the coherent sum sets the delay better than the sum over many short sub-solutions each with its own TEC. The default is 16. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
+                                   default=16.0)
+    calibrationparser.add_argument('--treemf-delaytrack-shortblock',
+                                   help='For soltype treemf with --treemf-delaycentre track: short-block length in minutes. A station whose delay the data set within each short block (see --treemf-delaytrack-margin) gets its track through the short blocks, free to move between them, so that it can follow a fast drift of its delay (at low frequencies the delay of a distant station can drift by about 100 ns within 15 minutes). Weak stations keep the track through the --treemf-delaytrack-block blocks. 0 switches this off. The default is 15. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
+                                   default=15.0)
+    calibrationparser.add_argument('--treemf-delaytrack-margin',
+                                   help='For soltype treemf with --treemf-delaycentre track: log-likelihood margin by which the peak of a short block (--treemf-delaytrack-shortblock) has to beat the best delay more than 30 ns away from it for the block to set the delay; a station gets the short-block track if at least 60%% of its short blocks with data do. The default is 30. A list gives one value per --soltype-list entry (see --treemf-model).',
+                                   type=per_solve_float,
+                                   default=30.0)
     calibrationparser.add_argument('--treemf-delayadapt',
                                    help="For soltype treemf: number of rounds of the delay-bound check. Where a station's solutions pile up at one edge of its delay window within a block, the window there is moved by half of --treemf-delaymax towards the pile-up and that block is solved again. The default is 0 (only report pile-ups in the log). A list gives one value per --soltype-list entry (see --treemf-model).",
                                    type=per_solve_int,

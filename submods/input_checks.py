@@ -818,9 +818,12 @@ def check_treemf_per_solve(args):
             raise Exception('--treemf-delayadapt' + sol + ' should be a whole number >= 0')
         if centre != 'zero' or a['treemf_delayadapt'] > 0:
             if number(a, 'treemf_delaytrack_block', i) <= 0 or number(a, 'treemf_delaytrack_search', i) <= 0 \
-                    or number(a, 'treemf_delaytrack_maxstep', i) < 0 or number(a, 'treemf_delaytrack_tecwander', i) < 0:
-                raise Exception('--treemf-delaytrack-block and --treemf-delaytrack-search' + sol + ' should be > 0, '
-                                '--treemf-delaytrack-maxstep and --treemf-delaytrack-tecwander >= 0')
+                    or number(a, 'treemf_delaytrack_maxstep', i) < 0 or number(a, 'treemf_delaytrack_tecwander', i) < 0 \
+                    or number(a, 'treemf_delaytrack_shortblock', i) < 0 or number(a, 'treemf_delaytrack_margin', i) <= 0 \
+                    or number(a, 'treemf_delaytrack_nodetime', i) < 0:
+                raise Exception('--treemf-delaytrack-block, --treemf-delaytrack-search and --treemf-delaytrack-margin' + sol
+                                + ' should be > 0, --treemf-delaytrack-maxstep, --treemf-delaytrack-tecwander and '
+                                '--treemf-delaytrack-shortblock and --treemf-delaytrack-nodetime >= 0')
             if args.get('DDE', False):
                 raise Exception('--treemf-delaycentre and --treemf-delayadapt' + sol + ' are not supported with --DDE')
         elif not model_fits_delay(a['treemf_model']):

@@ -83,6 +83,14 @@ treeMF keys (<step>.treemf.*):
                         width of the smoothing of the maps along TEC; default 0.1)
   delaytrack_block      track and delayadapt: block length (minutes, default 30)
   delaytrack_maxstep    track: largest change of the track between blocks (ns, default 15)
+  delaytrack_nodetime   track: shortest node of the delay-TEC maps (s, default 16; within the
+                        interval): sub-solutions shorter than that are joined for the track
+  delaytrack_shortblock track: short-block length (minutes, default 15; 0: off). A station whose
+                        short blocks set its delay (delaytrack_margin) gets the track through its
+                        short blocks, so that it can follow a fast drift of its delay
+  delaytrack_margin     track: log-likelihood margin of a decisive short block, its peak over the
+                        best delay more than 30 ns away (default 30); a station needs decisive
+                        short blocks in at least 60% of its short blocks with data
   delaytrack_nperm      track: shuffles of the permutation test (default 20; a station's track is
                         used only if it beats them all, else its centre stays 0)
   delayadapt            rounds of the bound check (default 0): where a station's solutions pile up at
@@ -414,7 +422,8 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, dela
                        delaycentre="zero",
                        delaytrack_search=500.0, delaytrack_tecstep=0.02,
                        delaytrack_tecwander=0.1, delaytrack_block=30.0,
-                       delaytrack_maxstep=15.0,
+                       delaytrack_maxstep=15.0, delaytrack_shortblock=15.0, delaytrack_margin=30.0,
+                       delaytrack_nodetime=16.0,
                        delaytrack_nperm=20, delayadapt=0, delayadapt_frac=0.1,
                        tec3=0.0, tec3_max=40.0, tec3_step=2.5, tec3_block=15.0, tec3_maxstep=10.0,
                        tec3_start=10.0, tec3_fof2file=None, tec3_fof2factor=1.5,
@@ -758,7 +767,7 @@ def configure(kv):
               "rmextract_sign", "propagate_rmsigma", "delaytrack_search", "delaytrack_tecstep",
               "delaytrack_tecwander",
               "delaytrack_block",
-              "delaytrack_maxstep", "delayadapt_frac", "tec3_max", "tec3_step", "tec3_block",
+              "delaytrack_maxstep", "delaytrack_shortblock", "delaytrack_margin", "delaytrack_nodetime", "delayadapt_frac", "tec3_max", "tec3_step", "tec3_block",
               "tec3_maxstep", "tec3_start", "tec3_fof2factor", "tec3_fof2width"):
         tm[k] = float(tm[k])
     tm["delaytrack_nperm"] = int(tm["delaytrack_nperm"])
@@ -827,6 +836,9 @@ def configure(kv):
         if tm["delaycentre"] not in ("zero", "track") and not os.path.exists(tm["delaycentre"]):
             raise ValueError(f"treemf.delaycentre must be 'zero', 'track' or an existing h5parm, "
                              f"got {tm['delaycentre']}")
+        if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0:
+            raise ValueError("treemf.delaytrack_shortblock and treemf.delaytrack_nodetime must be >= 0 and "
+                             "treemf.delaytrack_margin > 0")
     tm["bandpass"] = str(tm["bandpass"]).strip().lower()
     if tm["bandpass"] not in ("none", "measure"):
         raise ValueError(f"treemf.bandpass must be 'none' or 'measure', got {tm['bandpass']}")
@@ -1093,6 +1105,10 @@ def setup(c):
                          fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     # time blocks of the delay track and the bound check
     block_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["delaytrack_block"])).astype(int)
+    short_of = None
+    if tm["delaytrack_shortblock"] > 0:
+        short_of = np.floor(np.arange(nint) * solint * info.dt
+                            / (60 * tm["delaytrack_shortblock"])).astype(int)
     c3_block_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["tec3_block"])).astype(int)
     fitter_sh, dirs = None, None
     if c["ndir"] > 1:
@@ -1124,7 +1140,7 @@ def setup(c):
     interval_vis = int(np.bincount(sl // solint).max()) * len(info.nu) if len(sl) else 0
     return dict(info=info, nant=nant, solint=solint, nsub=nsub, blocks=blocks, nu_blk=nu_blk,
                 factors=factors, group_of=group_of, fitter=fitter, wide=wide, block_of=block_of,
-                nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
+                short_of=short_of, nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
                 interval_vis=interval_vis)
 
 
@@ -1784,44 +1800,55 @@ def c3_select(prof, t_start, verbose=True):
                         prior_mean=pmean, prior_sigma=psig)
 
 
-def track_core_prob(P):
+def track_prob(P):
     """
-    Nodes of interval P for the delay track with the core stations tied (as tiecore) when they are
-    solved separately: each station's track then uses its baselines to the whole core, not to one
-    core station, and the reference is the same core station in every interval. Returns
-    (prob, ref), or None when the core is tied already or the reference is not a core station.
+    Nodes of interval P for the delay track, when they differ from the solve's: (prob, ref), or
+    None.
+    - The core stations tied (as tiecore) when they are solved separately and the reference is a
+      core station: each station's track then uses its baselines to the whole core, not to one
+      core station, and the reference is the same core station in every interval.
+    - Each station's node at least delaytrack_nodetime long (within the interval): at low S/N a
+      station's coherent sum over a longer node sets the delay better than the sum of the maps of
+      shorter nodes, each with its own TEC (sub-solutions shorter than that, e.g. with
+      solutions_per_direction).
     """
     S, tm = G["S"], G["c"]["treemf"]
     nant, names, group_of = S["nant"], S["info"].names, S["group_of"]
+    g, f, ref = group_of.copy(), S["factors"].copy(), P["ref"]
     core = [a for a in range(nant) if names[a].startswith("CS") and group_of[a] == a]
-    if tm["tiecore"] or len(core) < 2 or P["ref"] not in core:
+    tie = not tm["tiecore"] and len(core) >= 2 and P["ref"] in core
+    if tie:
+        sens_ant = np.zeros(nant)
+        for nd in P["prob"]["nodes"]:
+            sens_ant[nd["ant"]] += nd["sens"]
+        g[core] = 2 * nant
+        f[core] = f[core].min()
+        ref = min(a for a in core if sens_ant[a] > 0)
+    sub = S["info"].dt * S["solint"] / S["nsub"]
+    fmin = int(min(S["nsub"], max(1, np.floor(tm["delaytrack_nodetime"] / sub + 1e-6))))
+    coarse = np.any(f < fmin)
+    f = np.maximum(f, fmin)
+    if not tie and not coarse:
         return None
-    sens_ant = np.zeros(nant)
-    for nd in P["prob"]["nodes"]:
-        sens_ant[nd["ant"]] += nd["sens"]
-    g = group_of.copy()
-    g[core] = 2 * nant
-    f = S["factors"].copy()
-    f[core] = f[core].min()
     prob = build_nodes(P["slots"], nant, S["solint"], S["nsub"], f, g, S["blocks"])
     nfree = sum(S["fitter"].free) + int(G.get("fr_mode") == "free")
     for nd in prob["nodes"]:
         if 0 < nd["nblk"] < nfree:
             nd["sens"] = 0.0
-    return prob, min(a for a in core if sens_ant[a] > 0)
+    return prob, ref
 
 
 def profile_interval(i):
-    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference.
-    The core stations are tied for the track (track_core_prob)."""
+    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference,
+    on the nodes of track_prob."""
     S = G["S"]
     P = prepare(i)
     if P["ref"] < 0:
         return i, -1, None, None
     ref, wide, prob = P["ref"], S["wide"], P["prob"]
-    tied = track_core_prob(P)
-    if tied is not None:
-        prob, ref = tied
+    tp = track_prob(P)
+    if tp is not None:
+        prob, ref = tp
     prior = Prior(S["nant"], ref, P["sig2"], S["nu_blk"][0], P["tec_mu"], P["tec_sig"],
                   scale=wide.scale)
     ref_nodes = sorted(set(prob["node_of"][:, ref]))
@@ -2421,9 +2448,9 @@ def delay_track(t_start):
     """
     c, S = G["c"], G["S"]
     tm, nint, nant, names = c["treemf"], S["nint"], S["nant"], S["info"].names
-    wide, block_of = S["wide"], S["block_of"]
+    wide, block_of, short_of = S["wide"], S["block_of"], S["short_of"]
     stack = BlockStack(int(block_of.max()) + 1, nant, len(wide.tecs), len(wide.taus),
-                       tm["delaytrack_nperm"])
+                       tm["delaytrack_nperm"], nshort=0 if short_of is None else int(short_of.max()) + 1)
     # in the order of the intervals: the reference kept and the shifts of the permutation test
     # then do not depend on which process finishes first
     res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2)
@@ -2436,23 +2463,33 @@ def delay_track(t_start):
         if ref != ref0:
             nskip += 1
             continue
-        stack.add(block_of[i], maps, lp)
+        stack.add(block_of[i], maps, lp, None if short_of is None else short_of[i])
     if ref0 is None:
         return np.zeros((nint, nant)), None, None
-    blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9)
+    blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9,
+                           tm["delaytrack_shortblock"] / tm["delaytrack_block"], tm["delaytrack_margin"])
     centre = to_intervals(blk, block_of, nint)
+    for a in np.flatnonzero(inf["short"]):
+        centre[:, a] = to_intervals(inf["short_track"][:, [a]], short_of, nint)[:, 0]
     binw = abs(wide.taus[1] - wide.taus[0]) * 1e9 if len(wide.taus) > 1 else 0.0
     print(f"delay track ({time.time() - t_start:.0f} s): reference {names[ref0]}"
           f"{f' ({nskip} intervals with another reference left out)' if nskip else ''}, search "
           f"+-{tm['delaytrack_search']:g} ns (bins {binw:.3g} ns), "
-          f"TEC wander {tm['delaytrack_tecwander']:g} TECU, "
+          f"TEC wander {tm['delaytrack_tecwander']:g} TECU, nodes >= {tm['delaytrack_nodetime']:g} s, "
           f"{blk.shape[0]} blocks of {tm['delaytrack_block']:g} min, "
           f"max step {tm['delaytrack_maxstep']:g} ns; score vs largest of {tm['delaytrack_nperm']} "
-          f"shuffled; track per block (ns)")
+          f"shuffled; track per block (ns)"
+          + (f"; decisive short blocks of {tm['delaytrack_shortblock']:g} min (margin "
+             f"{tm['delaytrack_margin']:g}): fraction, and the short-block track where it is used"
+             if short_of is not None else ""))
     for a in range(nant):
         if inf["nint"][a] == 0:
             continue
         trk = " ".join(f"{1e9 * v:6.1f}" for v in blk[:, a]) if inf["used"][a] else "not used (centre 0)"
+        if inf["used"][a] and short_of is not None:
+            trk += f"  short {inf['decisive'][a]:.2f}"
+            if inf["short"][a]:
+                trk += ": " + " ".join(f"{1e9 * v:6.1f}" for v in inf["short_track"][:, a])
         print(f"  {names[a]:10} {inf['nint'][a]:5d} int  score {inf['score'][a]:9.1f} / "
               f"{inf['null'][a]:9.1f}  {trk}")
     return centre, blk, inf
@@ -2939,6 +2976,9 @@ def main(argv=None):
                  track_used=np.zeros(0) if trk_info is None else trk_info["used"],
                  track_score=np.zeros(0) if trk_info is None else trk_info["score"],
                  track_null=np.zeros(0) if trk_info is None else trk_info["null"],
+                 track_short=np.zeros(0) if trk_info is None else trk_info["short_track"],
+                 track_short_used=np.zeros(0) if trk_info is None else trk_info["short"],
+                 short_of=np.zeros(0) if S["short_of"] is None else S["short_of"],
                  piles=np.array([(r, b, a, sd, f) for r, fl in enumerate(piles) for b, a, sd, f in fl]))
     print(f"Wrote {c['h5parm']}: {n} solution times x {len(u)} antennas. "
           f"Total time {time.time() - t_start:.1f} s")

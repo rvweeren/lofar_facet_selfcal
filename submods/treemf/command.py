@@ -39,7 +39,9 @@ TREEMF_PER_SOLVE = {
     'treemf_propagate': False, 'treemf_propagate_tecsigma': 0.1, 'treemf_propagate_delaysigma': 5.0,
     'treemf_delayshare': True, 'treemf_offsetshare': False, 'treemf_delaycentre': 'zero',
     'treemf_delaytrack_search': 500.0, 'treemf_delaytrack_tecwander': 0.1,
-    'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0, 'treemf_delayadapt': 0,
+    'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0,
+    'treemf_delaytrack_shortblock': 15.0, 'treemf_delaytrack_margin': 30.0,
+    'treemf_delaytrack_nodetime': 16.0, 'treemf_delayadapt': 0,
     'treemf_tec3': '0', 'treemf_tec3_block': 15.0, 'treemf_tec3_max': 40.0,
     'treemf_tec3_maxstep': 10.0, 'treemf_tec3_fof2file': None, 'treemf_tec3_ddprofile': 'bright',
     'treemf_bandpass': 'none',
@@ -243,6 +245,9 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
         new += "ddecal.treemf.delaycentre=" + str(a["treemf_delaycentre"]) + " "
         new += "ddecal.treemf.delaytrack_search=" + str(a["treemf_delaytrack_search"]) + " "
         new += "ddecal.treemf.delaytrack_maxstep=" + str(a["treemf_delaytrack_maxstep"]) + " "
+        new += "ddecal.treemf.delaytrack_shortblock=" + str(a["treemf_delaytrack_shortblock"]) + " "
+        new += "ddecal.treemf.delaytrack_margin=" + str(a["treemf_delaytrack_margin"]) + " "
+        new += "ddecal.treemf.delaytrack_nodetime=" + str(a["treemf_delaytrack_nodetime"]) + " "
         new += "ddecal.treemf.delaytrack_tecwander=" + str(a["treemf_delaytrack_tecwander"]) + " "
     if a["treemf_delaycentre"] != "zero" or int(a["treemf_delayadapt"]) > 0:
         new += "ddecal.treemf.delaytrack_block=" + str(a["treemf_delaytrack_block"]) + " "
