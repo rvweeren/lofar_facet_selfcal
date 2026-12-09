@@ -64,6 +64,18 @@ jobs:
           ls -lh flocs.sif
           df -h
 
+      - name: Unpack flocs SIF into a sandbox once
+        # without squashfuse the runner cannot mount a SIF, so every singularity exec would
+        # unpack the whole image to a temporary sandbox again (~100 s per step)
+        run: |
+          set -euo pipefail
+          sandbox="$RUNNER_TEMP/flocs_sandbox"
+          singularity build --sandbox "$sandbox" flocs.sif
+          rm -f flocs.sif
+          echo "FLOCS_IMAGE=$sandbox" >> $GITHUB_ENV
+          singularity exec "$sandbox" python --version
+          df -h
+
       - name: Run --help on facetselfcal.py
         run: |
           run_directory="$(mktemp -d "$RUNNER_TEMP/facetselfcal.XXXXXX")"
@@ -72,155 +84,155 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py --help
 
       - name: Test HTML report viewer
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_report_server.py
 
       - name: Test HTML report mirror
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_report_mirror.py
 
       - name: Test column removal without leftover data manager files
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_table_columns.py
 
       - name: Test selfcal cycle difference images
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_cycle_differences.py
 
       - name: Test WR-NNLS summary, region plot and report section
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_wrnnls_report.py
 
       - name: Test WR-NNLS fit operators, stopping rule and restore
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_wrnnls_fit.py
 
       - name: Test WR-NNLS model subtraction over several Measurement Sets
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_wrnnls_driver.py
 
       - name: Test stop requests and restart values
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_run_control.py
 
       - name: Test resource-monitor phases and step labels
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_resource_phases.py
 
       - name: Test WSClean log parser and niter check
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_auto_niter.py
 
       - name: Test WSClean -in-memory decision
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_wsclean_memory.py
 
       - name: Test choice of WSClean or manual primary beam correction
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_everybeam_telescopes.py
 
       - name: Test treeMF with several directions
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_directions.py
 
       - name: Test treeMF polalign fit
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_polalign.py
 
       - name: Test treeMF joint TEC and Faraday rotation fit
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_fr.py
 
       - name: Test treeMF options per solve
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_per_solve.py
 
       - name: Test treeMF delay-bound check
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_delaytrack.py
 
       - name: Test treeMF memory-aware worker processes
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_memory.py
 
       - name: Test treeMF phase-difference weights (pdiffamp snr)
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_pdiff_snr.py
 
       - name: Test treeMF amplitude template (treemf.bandpass)
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_bandpass.py
 
       - name: Test merging of rotationmeasure solutions and full-Jones facet solutions
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_h5_merger_rotation.py
 
       - name: Run --help on h5_merger
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo "$FLOCS_IMAGE" \
           python /repo/submods/h5_merger.py --help
 
       - name: Run --help on ds9facetgenerator
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo "$FLOCS_IMAGE" \
           python /repo/submods/ds9facetgenerator.py --help
 
       - name: Run --help on dysco_ms
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo "$FLOCS_IMAGE" \
           python /repo/submods/dysco_ms.py --help
 
       - name: Run --help on fits_compression
         run: |
-          singularity exec --bind "$(pwd)":/repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo "$FLOCS_IMAGE" \
           python /repo/submods/fits_compression.py --help
 
       - name: Test h5_merger merges and their output
         run: |
-          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_h5_merger_output.py'
 
       - name: Test polconv DP3 step (lin2circ, circ2lin, swapxy)
         run: |
-          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polconv.py'
 
       - name: Test h5parm polarisation conversion (h5_helpers/polchange)
         run: |
-          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polchange.py'
 
       - name: Test polarization basis names of solutions (h5_helpers/pol_basis, h5_merger --pol_basis)
         run: |
-          singularity exec --bind "$(pwd)":/repo --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_pol_basis.py'
 
@@ -232,7 +244,7 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py --auto --testing --stop 2 --channelsout 2 --fitspectralpol 1 /repo/.github/data/test.ms
 
       - name: Run self-calibration with config file
@@ -243,7 +255,7 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py --configpath /repo/.github/data/config_dd.txt /repo/.github/data/test.ms
 
       - name: Run calibration with skymodel
@@ -254,7 +266,7 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py \
           --imsize=1600 \
           -i testdi \
@@ -293,7 +305,7 @@ jobs:
           --bind "$(pwd)":/repo \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py \
           --imsize=256 \
           -i testdi2 \
@@ -330,7 +342,7 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py \
           -i image_A1775_DD \
           --forwidefield \
@@ -365,7 +377,7 @@ jobs:
           --bind "$(pwd):/repo" \
           --bind "$run_directory:/work" \
           --pwd /work \
-          flocs.sif \
+          "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py \
           -i 3C147_bandpass \
           --testing \
