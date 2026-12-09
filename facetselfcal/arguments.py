@@ -701,6 +701,10 @@ def build_parser():
                                    help='For soltype treemf with --treemf-delaycentre track: log-likelihood margin by which the peak of a short block (--treemf-delaytrack-shortblock) has to beat the best delay more than 30 ns away from it for the block to set the delay; a station gets the short-block track if at least 60%% of its short blocks with data do. The default is 30. A list gives one value per --soltype-list entry (see --treemf-model).',
                                    type=per_solve_float,
                                    default=30.0)
+    calibrationparser.add_argument('--treemf-delaytrack-fallback',
+                                   help="For soltype treemf with --treemf-delaycentre track: rounds of the delay-bound check (see --treemf-delayadapt) for the stations whose track was rejected. Their delay window is centred at 0; at low S/N their delay can lie beyond --treemf-delaymax, so that their solutions pile up at the edge of the window. Where at least 5 solutions of such a station pile up at one edge within a block, its window there is moved by half of --treemf-delaymax towards them and the block is solved again. 0 switches this off. The default is 2. A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_int,
+                                   default=2)
     calibrationparser.add_argument('--treemf-delayadapt',
                                    help="For soltype treemf: number of rounds of the delay-bound check. Where a station's solutions pile up at one edge of its delay window within a block, the window there is moved by half of --treemf-delaymax towards the pile-up and that block is solved again. The default is 0 (only report pile-ups in the log). A list gives one value per --soltype-list entry (see --treemf-model).",
                                    type=per_solve_int,

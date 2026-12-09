@@ -145,6 +145,8 @@ class TestSolveSettings(unittest.TestCase):
                    dict(treemf_delaysigma=[None, None, -1.0], treemf_model='tec+delay'),
                    dict(treemf_delaycentre=['track', None, 'missing.h5']),
                    dict(treemf_delayadapt=[1, None, 0], DDE=True),
+                   dict(treemf_delaytrack_fallback=[1.5, None, 0], treemf_delaycentre='track'),
+                   dict(treemf_delaytrack_fallback=[-1, None, 0], treemf_delaycentre='track'),
                    dict(treemf_tec3=['auto', None, 'x']),
                    dict(treemf_tec3_fof2file=[fof2, None, None]),
                    dict(treemf_tec3_ddprofile=['bright', None, 'some']),
@@ -152,6 +154,16 @@ class TestSolveSettings(unittest.TestCase):
             for kw in bad:
                 with self.assertRaises(Exception, msg=str(kw)):
                     check_treemf_per_solve(self.args(**kw))
+
+    def test_delaytrack_fallback(self):
+        a = self.args(treemf_delaycentre='track', treemf_delaytrack_fallback=[0, None, None])
+        k0 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=0))
+        k2 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=2))
+        self.assertEqual(k0['ddecal.treemf.delaytrack_fallback'], '0')
+        self.assertEqual(k2['ddecal.treemf.delaytrack_fallback'], '2')
+        self.assertNotIn('ddecal.treemf.delaytrack_fallback',
+                         keys(treemf_command('DP3 msin=x.ms', self.args(), soltypenumber=0)))
+        self.assertEqual(parse('--treemf-delaytrack-fallback=[1,None,0]')['treemf_delaytrack_fallback'], [1, None, 0])
 
     def test_fr_list_from_the_parser(self):
         """--treemf-fr as the parser gives it (a list object) goes through the Faraday-rotation checks."""

@@ -155,6 +155,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
           python -m unittest discover -s .github/scripts -p test_treemf_per_solve.py
 
+      - name: Test treeMF delay-bound check
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          python -m unittest discover -s .github/scripts -p test_treemf_delaytrack.py
+
       - name: Test treeMF memory-aware worker processes
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \

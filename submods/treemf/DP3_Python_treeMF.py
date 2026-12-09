@@ -101,6 +101,10 @@ treeMF keys (<step>.treemf.*):
                         short blocks in at least 60% of its short blocks with data
   delaytrack_nperm      track: shuffles of the permutation test (default 20; a station's track is
                         used only if it beats them all, else its centre stays 0)
+  delaytrack_fallback   track: rounds of the bound check (see delayadapt) for the stations whose
+                        track was rejected (default 2; 0: off), with at least 5 solutions at the
+                        window edge: at low S/N their delay can lie beyond the bound of a window
+                        centred at 0
   delayadapt            rounds of the bound check (default 0): where a station's solutions pile up at
                         one edge of its delay window within a block (at least delayadapt_frac of
                         them, default 0.1), the window there is moved by delaymax / 2 towards the
@@ -432,7 +436,7 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, dela
                        delaytrack_tecwander=0.1, delaytrack_block=30.0,
                        delaytrack_maxstep=15.0, delaytrack_shortblock=15.0, delaytrack_margin=30.0,
                        delaytrack_nodetime=16.0,
-                       delaytrack_nperm=20, delayadapt=0, delayadapt_frac=0.1,
+                       delaytrack_nperm=20, delaytrack_fallback=2, delayadapt=0, delayadapt_frac=0.1,
                        tec3=0.0, tec3_max=40.0, tec3_step=2.5, tec3_block=15.0, tec3_maxstep=10.0,
                        tec3_start=10.0, tec3_fof2file=None, tec3_fof2factor=1.5,
                        tec3_fof2width=0.5, dirs=None, delayshare=True, offsetshare=False,
@@ -779,6 +783,7 @@ def configure(kv):
               "tec3_maxstep", "tec3_start", "tec3_fof2factor", "tec3_fof2width"):
         tm[k] = float(tm[k])
     tm["delaytrack_nperm"] = int(tm["delaytrack_nperm"])
+    tm["delaytrack_fallback"] = int(tm["delaytrack_fallback"])
     tm["delayshare"] = as_bool(tm["delayshare"])
     tm["offsetshare"] = as_bool(tm["offsetshare"])
     tm["ddpasses"] = int(tm["ddpasses"])
@@ -844,9 +849,10 @@ def configure(kv):
         if tm["delaycentre"] not in ("zero", "track") and not os.path.exists(tm["delaycentre"]):
             raise ValueError(f"treemf.delaycentre must be 'zero', 'track' or an existing h5parm, "
                              f"got {tm['delaycentre']}")
-        if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0:
-            raise ValueError("treemf.delaytrack_shortblock and treemf.delaytrack_nodetime must be >= 0 and "
-                             "treemf.delaytrack_margin > 0")
+        if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0 \
+                or tm["delaytrack_fallback"] < 0:
+            raise ValueError("treemf.delaytrack_shortblock, treemf.delaytrack_nodetime and "
+                             "treemf.delaytrack_fallback must be >= 0 and treemf.delaytrack_margin > 0")
     tm["bandpass"] = str(tm["bandpass"]).strip()
     if tm["bandpass"].lower() in ("none", "measure"):
         tm["bandpass"] = tm["bandpass"].lower()
@@ -2918,18 +2924,26 @@ def main(argv=None):
         return
     if tm["kind"] != "rm":
         bound = tm["delaymax"] * 1e-9
-        for rnd in range(tm["delayadapt"] + 1):
-            shift, found = check_bound(per_interval(results, "delay", nint, nant),
-                                       per_interval(results, "weight", nint, nant),
-                                       per_interval(results, "centre", nint, nant), bound,
-                                       S["block_of"], tm["delayadapt_frac"])
+        # stations whose delay track was rejected (window centred at 0): the fallback rounds
+        rej = [] if trk_info is None else \
+            [a for a in range(nant) if trk_info["nint"][a] > 0 and not trk_info["used"][a]]
+        nround = max(tm["delayadapt"], tm["delaytrack_fallback"] if rej else 0)
+        for rnd in range(nround + 1):
+            dly, wgt, cen = (per_interval(results, k, nint, nant) for k in ("delay", "weight", "centre"))
+            shift, found = check_bound(dly, wgt, cen, bound, S["block_of"], tm["delayadapt_frac"])
             if found:
-                print(f"delay bound check{'' if rnd == tm['delayadapt'] else f' (round {rnd + 1})'}: "
+                print(f"delay bound check{'' if rnd == nround else f' (round {rnd + 1})'}: "
                       "pile-ups at the window edge (station block side fraction): "
                       + ", ".join(f"{info.names[a]} {b} {'+' if sd > 0 else '-'} {f:.0%}"
                                   for b, a, sd, f in found))
-            if not found or rnd == tm["delayadapt"]:
+            if not found or rnd == nround:
                 break
+            fallback = rnd >= tm["delayadapt"]
+            if fallback:
+                shift, found = check_bound(dly, wgt, cen, bound, S["block_of"], tm["delayadapt_frac"],
+                                           ants=rej, minpile=5)
+                if not found:
+                    break
             base = np.zeros((nint, nant)) if G.get("centre") is None else G["centre"]
             # never back to a centre a station had in that block (no oscillation)
             for b, a, sd, f in found:
@@ -2946,7 +2960,9 @@ def main(argv=None):
             G["centre"] = base + shift
             redo = list(range(nint)) if tm["propagate"] else \
                 [int(i) for i in np.flatnonzero(np.any(shift != 0, axis=1))]
-            print(f"  moving those windows by {tm['delaymax'] / 2:g} ns and solving {len(redo)} intervals again")
+            what = ("the windows of " + ", ".join(sorted({info.names[a] for _, a, _, _ in found}))
+                    + " (no delay track)") if fallback else "those windows"
+            print(f"  moving {what} by {tm['delaymax'] / 2:g} ns and solving {len(redo)} intervals again")
             results.update(run_intervals(redo, t_start, f"intervals (round {rnd + 1})"))
     tec = np.zeros((nint * nsub, nant))
     phase, delay, weight = np.zeros_like(tec), np.zeros_like(tec), np.zeros_like(tec)

@@ -47,7 +47,11 @@ The bound check (treemf.delayadapt): after a solve, the solutions of a station t
 one edge of its delay window within a block mean the window is in the wrong place there; the
 window of that station and block is then moved by half the bound towards the pile-up (half, so
 that a delay inside the window but near its edge ends up inside, not beyond the other edge) and
-the intervals of the block are solved again.
+the intervals of the block are solved again. The same check also runs, in up to
+delaytrack_fallback rounds, for the stations whose track was rejected. Their window is centred at
+0, and at low S/N their delay can lie beyond the bound: the track does not detect them, but the
+solutions pile up at the window edge nearest the delay. For these stations a pile-up needs at
+least 5 solutions at the edge, so that a few solutions of a short run do not move a window.
 """
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -295,7 +299,7 @@ def to_intervals(block_track, block_of, nint):
                      for a in range(block_track.shape[1])], axis=1)
 
 
-def check_bound(delay, weight, centre, bound, block_of, frac=0.1, tol=1e-9):
+def check_bound(delay, weight, centre, bound, block_of, frac=0.1, tol=1e-9, ants=None, minpile=0):
     """
     The at-bound check: per block and antenna, the fraction of solutions within tol of each edge of
     the window centre +- bound.
@@ -312,6 +316,10 @@ def check_bound(delay, weight, centre, bound, block_of, frac=0.1, tol=1e-9):
     frac : float
         Pile-up threshold: at least this fraction at one edge (and at least 3x what a uniform spread
         gives, and 3x the other edge).
+    ants : iterable of int or None
+        Check only these antennas (None: all).
+    minpile : int
+        Least number of solutions at the edge for a pile-up.
 
     Returns
     -------
@@ -325,14 +333,14 @@ def check_bound(delay, weight, centre, bound, block_of, frac=0.1, tol=1e-9):
     expect = tol / (2 * bound)
     for b in np.unique(block_of):
         rows = block_of == b
-        for a in range(delay.shape[1]):
+        for a in range(delay.shape[1]) if ants is None else ants:
             ok = weight[rows, a] > 0
             if ok.sum() < 5:
                 continue
             d = dev[rows, a][ok]
             hi, lo = np.mean(d > bound - tol), np.mean(d < -bound + tol)
             f, other, side = (hi, lo, 1) if hi >= lo else (lo, hi, -1)
-            if f >= max(frac, 3 * expect) and f > 3 * other:
+            if f >= max(frac, 3 * expect) and f > 3 * other and f * ok.sum() >= minpile - 1e-9:
                 shift[rows, a] = side * bound / 2
                 found.append((int(b), a, side, float(f)))
     return shift, found

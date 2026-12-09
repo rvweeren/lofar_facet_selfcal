@@ -822,6 +822,9 @@ def check_treemf_per_solve(args):
         if isinstance(a['treemf_delayadapt'], bool) or number(a, 'treemf_delayadapt', i) < 0 \
                 or number(a, 'treemf_delayadapt', i) != int(number(a, 'treemf_delayadapt', i)):
             raise Exception('--treemf-delayadapt' + sol + ' should be a whole number >= 0')
+        if isinstance(a['treemf_delaytrack_fallback'], bool) or number(a, 'treemf_delaytrack_fallback', i) < 0 \
+                or number(a, 'treemf_delaytrack_fallback', i) != int(number(a, 'treemf_delaytrack_fallback', i)):
+            raise Exception('--treemf-delaytrack-fallback' + sol + ' should be a whole number >= 0')
         if centre != 'zero' or a['treemf_delayadapt'] > 0:
             if number(a, 'treemf_delaytrack_block', i) <= 0 or number(a, 'treemf_delaytrack_search', i) <= 0 \
                     or number(a, 'treemf_delaytrack_maxstep', i) < 0 or number(a, 'treemf_delaytrack_tecwander', i) < 0 \
