@@ -28,19 +28,21 @@ in float64.
 from collections import OrderedDict
 
 import numpy as np
-from scipy.special import i0e, i1e
-
-from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter, basis, refine_batch
+from submods.treemf.fitter import (C_LIGHT, K_TEC, FftFitter, TecKernel, _coh, _synth, basis,
+                                   bound_refine, fit_rows, fit_store, grid_kernel, refine_batch,
+                                   soft_weights, top_rows)
 
 KAPPA_PER_NT = -2.62e-6  # RM (rad/m^2) per slant TECU and nT of B parallel (spinifex sign)
 
 _RM_KERNELS = {}
 
 
-def rm_grid_fit(uR, uL, lam2, rmax=0.5, step=0.002, r0=None, halfwidth=0.05):
+def rm_grid_fit(uR, uL, lam2, rmax=0.5, step=0.002, r0=None, halfwidth=0.05, prec=0.0,
+                curv=False):
     """
-    argmax_r Re sum_n (uR_n e^{-i r lam2_n} + uL_n e^{+i r lam2_n}): a grid over +-rmax (or
-    r0 +- halfwidth), then Newton steps.
+    argmax_r Re sum_n (uR_n e^{-i r lam2_n} + uL_n e^{+i r lam2_n}) - prec r^2 / 2: a grid over
+    +-rmax (or r0 +- halfwidth), then Newton steps. With curv, also the curvature -d^2/dr^2 of the
+    first term at r (<= 0: no maximum there).
     """
     if r0 is None:
         key = (rmax, step, lam2.tobytes())
@@ -53,19 +55,22 @@ def rm_grid_fit(uR, uL, lam2, rmax=0.5, step=0.002, r0=None, halfwidth=0.05):
     else:
         rs = r0 + np.arange(-halfwidth, halfwidth + step / 2, 2 * step)
         E = np.exp(-1j * rs[:, None] * lam2[None, :])
-    J = np.real(E @ uR + np.conj(E) @ uL)
+    J = np.real(E @ (uR + np.conj(uL)))  # Re(E uR + conj(E) uL)
+    if prec > 0:
+        J = J - 0.5 * prec * rs ** 2
     r = float(rs[np.argmax(J)])
+    h = 0.0
     for _ in range(20):
         eR, eL = uR * np.exp(-1j * r * lam2), uL * np.exp(1j * r * lam2)
-        g = np.sum(lam2 * (np.imag(eR) - np.imag(eL)))
-        h = -np.sum(lam2 ** 2 * (np.real(eR) + np.real(eL)))
+        g = np.sum(lam2 * (np.imag(eR) - np.imag(eL))) - prec * r
+        h = -np.sum(lam2 ** 2 * (np.real(eR) + np.real(eL))) - prec
         if h >= 0:
             break
         dr = -g / h
         r += dr
         if abs(dr) < 1e-9:
             break
-    return r
+    return (r, -(h + prec)) if curv else r
 
 
 def rrll_coherent(zR, zL, lam2, rmax=0.5, step=0.002):
@@ -128,13 +133,14 @@ class FrFitter(FftFitter):
         self.rmstep = float(rmstep) if rmstep else (min(0.002, 0.1 / span) if span > 0 else 0.002)
         self.eta, self.rmc = None, None
         self.kern = OrderedDict()
-        self.kmax = max(4, int(kernel_mb * 2 ** 20 / (2 * self.E.size * 8)))
+        self.live = {0.0}
+        self.kmax = max(4, int(kernel_mb * 2 ** 20 / (2 * self.E64.size * 8)))
         self.set_mode(mode)
 
     def reserve_kernels(self, n, max_mb=1024.0):
         """Room in the kernel cache for n kernel pairs (one per antenna and direction of a tied
         solve), within max_mb."""
-        self.kmax = max(self.kmax, min(int(n), int(max_mb * 2 ** 20 / (2 * self.E.size * 8))))
+        self.kmax = max(self.kmax, min(int(n), int(max_mb * 2 ** 20 / (2 * self.E64.size * 8))))
 
     @property
     def gshape(self):
@@ -155,6 +161,7 @@ class FrFitter(FftFitter):
         """Per-antenna eta of the tie (None: no tie) and RM centre (rad/m^2; None: 0)."""
         self.eta = None if eta is None or not np.any(eta) else np.asarray(eta, float)
         self.rmc = None if rmcentre is None or not np.any(rmcentre) else np.asarray(rmcentre, float)
+        self.live = {0.0} if self.eta is None else set(self.eta.tolist()) | {0.0}
 
     def eta_from_kappa(self, kappa):
         """eta of the tie for kappa (rad/m^2 per TECU)."""
@@ -175,35 +182,48 @@ class FrFitter(FftFitter):
         return b + e / self.x ** 2, b - e / self.x ** 2
 
     def kernels(self, a):
-        """complex64 TEC-grid kernels (E_R, E_L) of antenna a."""
+        """
+        TEC-grid kernels (E_R, E_L) of antenna a (fitter.TecKernel), cached per eta. The kernels of
+        the tie are kept as they are (not as thin factors: there is one pair per antenna and
+        interval). When the cache is full, a kernel of an eta no longer set (set_fr) goes first,
+        else the most recently used one: the sweeps visit the antennas in a fixed order, so with
+        fewer places than antennas a least-recently-used rule would miss on every call.
+        """
         e = self.eta_of(a)
         if e in self.kern:
             self.kern.move_to_end(e)
             return self.kern[e]
         if e == 0.0:
-            k = (self.E64, self.E64)
+            k = (self.K, self.K)
         else:
             bR, bL = self.basis2(a)
-            k = (np.exp(-1j * self.a[:, None] * bR[None, :]).astype(np.complex64),
-                 np.exp(-1j * self.a[:, None] * bL[None, :]).astype(np.complex64))
+            k = (TecKernel(grid_kernel(self.a, bR), np.inf),
+                 TecKernel(grid_kernel(self.a, bL), np.inf))
+        while len(self.kern) >= self.kmax:
+            stale = next((q for q in self.kern if q not in self.live), None)
+            self.kern.pop(stale if stale is not None else next(reversed(self.kern)))
         self.kern[e] = k
-        while len(self.kern) > self.kmax:
-            self.kern.popitem(last=False)
         return k
 
-    def coherence2(self, zR, zL, a):
-        """F[i, k]: coherence of both polarisations over the (TEC, delay) grid."""
+    def coherence2(self, zR, zL, a, single=False, rows=None):
+        """F[i, k]: coherence of both polarisations over the (TEC, delay) grid (single: as the
+        single-precision product itself, complex64), for the grid rows `rows` (None: all)."""
         ER, EL = self.kernels(a)
-        F = ER @ (zR[:, None] * self.Wk).astype(np.complex64)
-        F = F + EL @ (zL[:, None] * self.Wk).astype(np.complex64)
-        return F.astype(complex)
+        if EL is ER:
+            # no tie: one kernel for both polarisations, so one product of the summed data
+            F = _coh(ER, self, zR + zL, rows)
+        else:
+            F = _coh(ER, self, zR, rows)
+            F += _coh(EL, self, zL, rows)
+        return F if single else F.astype(complex)
 
-    def synth2(self, W, a):
-        """Adjoint of coherence2: (h_R, h_L) per channel block."""
+    def synth2(self, Wc, a, rows=None):
+        """Adjoint of coherence2: (h_R, h_L) per channel block. Wc: the conjugate weights in
+        single precision; rows: the TEC grid rows that it holds (fitter.cell_weights); None:
+        all."""
         ER, EL = self.kernels(a)
-        cW, cWk = np.conj(W).astype(np.complex64), np.conj(self.Wk)
-        hR = np.sum(cWk * np.conj(ER.T @ cW), axis=1)
-        hL = hR if EL is ER else np.sum(cWk * np.conj(EL.T @ cW), axis=1)
+        hR = _synth(ER, self, Wc, rows)
+        hL = hR if EL is ER else _synth(EL, self, Wc, rows)
         return hR, hL
 
     def coherence(self, z, a=None):
@@ -239,26 +259,20 @@ class FrFitter(FftFitter):
         q = z[0] * np.conj(z[1])
         return rm_grid_fit(q, np.zeros_like(q), 2 * self.lam2, self.rmmax, self.rmstep) - self.rmc_of(a)
 
-    def meanfield(self, z, sig2, T, a=None, prior=None):
+    def _key(self, a, cs, b0, prior):
+        """What the state of a node between its fits (fitter.fit_rows, mf_rows) depends on."""
+        return (self.c3, self.eta_of(a), cs, b0, id(prior))
+
+    def meanfield(self, z, sig2, T, a=None, prior=None, st=None):
         """Posterior-mean gains (2, nblk) of a node (fitter.meanfield_update for both
         polarisations; in mode 'free' at the RM of rm_start)."""
         rm = self.rm_start(z, a) if self.mode == "free" else 0.0
         zR, zL, th, cs, b0 = self._demod(z, a, rm)
-        F = self.coherence2(zR, zL, a)
-        if self.fit_offset:
-            kap = np.abs(F) / (sig2 * T)
-            L = np.log(i0e(kap)) + kap
-        else:
-            L = np.real(F * np.exp(-1j * self.cks)[None, :]) / (sig2 * T)
-        if prior is not None:
-            L = L + prior.lp(a, self.tecs, self.taus, self.centre_of(a))
-        P = np.exp(L - L.max())
-        P /= P.sum()
-        if self.fit_offset:
-            W = P * (i1e(kap) / i0e(kap)) * np.exp(1j * np.angle(F))
-        else:
-            W = P * np.exp(1j * self.cks)[None, :]
-        hR, hL = self.synth2(W, a)
+        lp = None if prior is None else prior.lp(a, self.tecs, self.taus, self.centre_of(a))
+        rows, Wc = soft_weights(st, np.stack([zR, zL]), sig2 * T, lp, self._key(a, cs, b0, prior),
+                                lambda r: self.coherence2(zR, zL, a, True, r), len(self.a),
+                                None if self.fit_offset else self.cks)
+        hR, hL = self.synth2(Wc, a, rows)
         com = np.exp(1j * (cs * self.x + b0)) if (cs or b0) else 1.0
         return np.stack([hR * np.exp(1j * th), hL * np.exp(-1j * th)]) * com
 
@@ -270,31 +284,37 @@ class FrFitter(FftFitter):
             cols.append(np.concatenate([self.lam2, -self.lam2]))
         return np.column_stack(cols)
 
-    def _fit3(self, z, a, rm, prior):
+    def _fit3(self, z, a, rm, prior, st=None):
         """Best (a, b, c) with the polarisation phase (rmcentre + rm) lambda^2 fixed: the global
         search over the (TEC, delay) grid and refinement of the best candidates, as
         FftFitter.fit."""
         zR, zL, th, cs, b0 = self._demod(z, a, rm)
-        F = self.coherence2(zR, zL, a)
+        zd, key, rows = np.stack([zR, zL]), self._key(a, cs, b0, prior), None
+        if st is not None:
+            rows = fit_rows(st, zd, key, self.topk)
+        F = self.coherence2(zR, zL, a, True, rows)
         S = np.abs(F) if self.fit_offset else np.real(F * np.exp(-1j * self.cks)[None, :])
         pen = None
         if prior is not None:
-            S = S + prior.sig2 * prior.lp(a, self.tecs, self.taus, self.centre_of(a))
+            lp = prior.lp(a, self.tecs, self.taus, self.centre_of(a))
+            S = S + prior.sig2 * (lp if rows is None else lp[rows])
             pen = prior.penalty(a)
             pen[0][2] -= cs
-        kbest = np.argmax(S, axis=1)
-        sbest = S[np.arange(len(self.a)), kbest]
+        sbest = S.max(axis=1).astype(float)
+        if st is not None and rows is None:
+            fit_store(st, zd, sbest, key, self.topk)
         J = self._design(a, False)
         y = np.concatenate([np.angle(zR), np.angle(zL)])
         w = np.concatenate([np.abs(zR), np.abs(zL)])
         starts = []
-        for i in np.argsort(-sbest)[:self.topk]:
-            c = self.cks[kbest[i]]
-            starts.append([self.a[i], np.angle(F[i, kbest[i]]) - c if self.fit_offset else 0.0, c])
+        for i in top_rows(sbest, self.topk):
+            k = int(np.argmax(S[i]))
+            c = self.cks[k]
+            starts.append([self.a[i if rows is None else rows[i]],
+                           np.angle(complex(F[i, k])) - c if self.fit_offset else 0.0, c])
         best, bc = None, np.inf
-        for p, st in zip(refine_batch(J, y, w, starts, pen, self.free), starts):
-            if abs(p[0]) > self.a_bound or abs(p[2]) > self.c_bound:
-                p = np.array(st)
+        refined = refine_batch(J, y, w, starts, pen, self.free)
+        for p in bound_refine(J, y, w, starts, refined, pen, self.free, self.a_bound, self.c_bound):
             cost = -np.sum(w * np.cos(y - J @ p))
             if pen is not None:
                 cost += 0.5 * np.sum(pen[1] * (p - pen[0]) ** 2)
@@ -304,7 +324,7 @@ class FrFitter(FftFitter):
         best[1] += b0
         return best
 
-    def fit(self, z, a=None, prior=None, p0=None):
+    def fit(self, z, a=None, prior=None, p0=None, st=None):
         """
         Best (a, b, c, r) for coherent sums z (2, nblk); None without data. Mode 'tied': r = 0.
         Mode 'free': the RM starts from p0 (the node's current parameters) or from rm_start, and
@@ -313,7 +333,7 @@ class FrFitter(FftFitter):
         if not np.any(np.abs(z) > 0):
             return None
         if self.mode == "tied":
-            p = self._fit3(z, a, 0.0, prior)
+            p = self._fit3(z, a, 0.0, prior, st)
             return None if p is None else np.append(p, 0.0)
         if p0 is not None and len(p0) > 3 and p0[3] != 0:
             rm = float(p0[3])
@@ -321,7 +341,7 @@ class FrFitter(FftFitter):
             rm = self.rm_start(z, a)
         p = None
         for _ in range(3):
-            p = self._fit3(z, a, rm, prior)
+            p = self._fit3(z, a, rm, prior, st)
             if p is None:
                 return None
             g = self.gains(np.append(p, 0.0)[None, :], [a])[0]
@@ -387,7 +407,8 @@ class FrFitter(FftFitter):
         return z[0] * np.conj(g[0]), z[1] * np.conj(g[1])
 
 
-def slow_rm_blocks(sums, block_of, refs, nant, lam2, rmax=0.5, step=0.002, S_cur=None):
+def slow_rm_blocks(sums, block_of, refs, nant, lam2, rmax=0.5, step=0.002, S_cur=None, prec=0.0,
+                   sig2=None):
     """
     Slow RM per block and antenna from the per-interval residual sums.
 
@@ -420,6 +441,12 @@ def slow_rm_blocks(sums, block_of, refs, nant, lam2, rmax=0.5, step=0.002, S_cur
     S_cur : numpy.ndarray or None
         (nblock, nant) slow RM the intervals were solved with, relative to the block reference
         (None: zeros).
+    prec : float
+        Precision 1 / sigma^2 (m^4 / rad^2) of a Gaussian prior on the slow RM of each antenna
+        relative to the reference, centred on zero (0: none). The sums of interval i are then
+        divided by its noise variance sig2[i], so that they are log likelihoods (fitter.py).
+    sig2 : list or None
+        Noise variance per interval (needed with prec > 0).
 
     Returns
     -------
@@ -437,15 +464,23 @@ def slow_rm_blocks(sums, block_of, refs, nant, lam2, rmax=0.5, step=0.002, S_cur
         ref = int(vals[np.argmax(cnt)])
         bref[b] = ref
         sel = [i for i in ints if refs[i] == ref]
-        S[b] = joint_rm_step(sum(sums[i][0] for i in sel), sum(sums[i][1] for i in sel),
-                             sum(sums[i][2] for i in sel), S[b] - S[b, ref], ref, lam2, rmax, step)
+        sc = {i: (1.0 / sig2[i] if prec > 0 else 1.0) for i in sel}
+        S[b] = joint_rm_step(sum(sc[i] * sums[i][0] for i in sel), sum(sc[i] * sums[i][1] for i in sel),
+                             sum(sc[i] * sums[i][2] for i in sel), S[b] - S[b, ref], ref, lam2, rmax,
+                             step, prec)
     return S, bref
 
 
-def joint_rm_step(uR, uL, W, s, ref, lam2, rmax=0.5, step=0.002):
+def joint_rm_step(uR, uL, W, s, ref, lam2, rmax=0.5, step=0.002, prec=0.0):
     """
     New per-antenna RM centre from residual sums without the antennas' own centres (see
     slow_rm_blocks): m_a per antenna, then the joint step e = (I - P)^-1 (m - s).
+
+    With a Gaussian prior of precision prec around zero (sums in log-likelihood units): m_a is the
+    maximum of the likelihood nearest to the maximum of the posterior (the prior selects the
+    peak), H_a the likelihood curvature there, and the joint step solves
+    (I - P + D) e = (m - s) - D s with D = diag(prec / H_a): for one antenna without partners the
+    new centre is H m / (H + prec). An antenna without a likelihood maximum moves to zero.
 
     Parameters
     ----------
@@ -457,7 +492,7 @@ def joint_rm_step(uR, uL, W, s, ref, lam2, rmax=0.5, step=0.002):
         Current centres (nant) relative to ref.
     ref : int
         Reference antenna (centre 0).
-    lam2, rmax, step
+    lam2, rmax, step, prec
         As slow_rm_blocks.
 
     Returns
@@ -469,7 +504,24 @@ def joint_rm_step(uR, uL, W, s, ref, lam2, rmax=0.5, step=0.002):
     out = np.array(s, float)
     act = [a for a in range(nant) if a != ref and np.any(np.abs(uR[a]) + np.abs(uL[a]) > 0)
            and W[a].sum() > 0]
-    if act:
+    if act and prec > 0:
+        m, D = np.zeros(len(act)), np.zeros(len(act))
+        for k, a in enumerate(act):
+            mp = rm_grid_fit(uR[a], uL[a], lam2, rmax, step, prec=prec)
+            m[k], H = rm_grid_fit(uR[a], uL[a], lam2, rmax, step, r0=mp, halfwidth=step, curv=True)
+            if not (H > 0 and np.isfinite(m[k])):
+                m[k], H = 0.0, prec * 1e6
+            D[k] = prec / H
+        delta = m - s[act]
+        P = W[act][:, act] / W[act].sum(axis=1)[:, None]
+        try:
+            e = np.linalg.solve(np.eye(len(act)) - P + np.diag(D), delta - D * s[act])
+        except np.linalg.LinAlgError:
+            e = (delta - D * s[act]) / (1 + D)
+        if not np.all(np.isfinite(e)):
+            e = (delta - D * s[act]) / (1 + D)
+        out[act] = out[act] + e
+    elif act:
         delta = np.array([rm_grid_fit(uR[a], uL[a], lam2, rmax, step) - s[a] for a in act])
         P = W[act][:, act] / W[act].sum(axis=1)[:, None]
         try:

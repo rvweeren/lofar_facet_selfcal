@@ -17,6 +17,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 try:
     from .h5_helpers.polchange import PolChange, overwrite_table
+    from .h5_helpers.pol_basis import merge_pol_basis, set_h5_pol_basis
     from .h5_helpers.slicing import get_slices, get_double_slice
     from .h5_helpers.general_utils import remove_numbers, make_utf8, find_closest_indices, repack, running_mean, _degree_to_radian
     from .h5_helpers.make_template_h5 import Template
@@ -24,6 +25,7 @@ try:
     from .fair_log.config import add_config_to_h5, add_version_to_h5, get_config_from_h5, get_facetselfcal_version_from_h5
 except ImportError:
     from h5_helpers.polchange import PolChange, overwrite_table
+    from h5_helpers.pol_basis import merge_pol_basis, set_h5_pol_basis
     from h5_helpers.slicing import get_slices, get_double_slice
     from h5_helpers.general_utils import remove_numbers, make_utf8, find_closest_indices, repack, running_mean, _degree_to_radian
     from h5_helpers.make_template_h5 import Template
@@ -2315,7 +2317,7 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
              lin2circ=False, circ2lin=False, add_directions=None, single_pol=None, no_pol=None, use_solset='sol000',
              filtered_dir=None, add_cs=None, add_ms_stations=None, check_output=None, freq_av=None, time_av=None,
              propagate_weights=True, freq_concat=None, time_concat=None, no_antenna_crash=None,
-             output_summary=None, min_distance=0., ncpu=None, max_memory=None):
+             output_summary=None, min_distance=0., ncpu=None, max_memory=None, pol_basis=None):
     """
     Merge h5 tables.
 
@@ -2347,6 +2349,10 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     :param min_distance: Minimal coordinate distance between sources for merging directions (in degrees). If smaller, directions will be merged together.
     :param ncpu: number of threads (default: all CPUs available to the job, see h5_helpers/resources.py)
     :param max_memory: memory budget in GB (default: memory available to the job)
+    :param pol_basis: polarization basis of the inputs, 'linear' or 'circular' (default: from the polarization
+                      names). Needed to merge inputs named XX, YY with inputs named RR, LL: XX, YY solutions of
+                      circular data (from solvers that always write XX, YY) are merged as circular with 'circular'.
+                      The output polarizations are named in this basis.
     """
 
     tables.file._open_files.close_all()
@@ -2379,6 +2385,11 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
             shutil.copy(h5, temph5)
             _change_solset(temph5, use_solset, 'sol000')
             h5_tables[h5_ind] = temph5
+
+    # polarization basis of the inputs (stops on inconsistent names or conversions)
+    out_basis = merge_pol_basis(h5_tables, pol_basis=pol_basis, lin2circ=lin2circ, circ2lin=circ2lin)
+    if out_basis is not None:
+        print(f'Polarization basis of the solutions: {out_basis}')
 
     # rotation tables are split off and converted to full-Jones tables
     if any(has_rotation(h) for h in h5_tables):
@@ -2482,6 +2493,10 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     merge.add_template()
     merge.reduce_memory_source()
 
+    # name the output polarizations in the basis of the inputs
+    if out_basis is not None:
+        set_h5_pol_basis(h5_out, out_basis)
+
     if no_pol:
         print('Remove polarization')
         merge.change_pol(nopol=True)
@@ -2555,6 +2570,12 @@ def parse_input():
     parser.add_argument('--merge_all_in_one', action='store_true', help='Merge all solutions into one direction.')
     parser.add_argument('--lin2circ', action='store_true', help='Transform linear polarization to circular.')
     parser.add_argument('--circ2lin', action='store_true', help='Transform circular polarization to linear.')
+    parser.add_argument('--pol_basis', type=str, default=None, choices=['linear', 'circular'],
+                        help='Polarization basis of the input solutions (default: from their polarization names). '
+                             'Needed to merge solutions named XX, YY with solutions named RR, LL: solvers that '
+                             'always name the polarizations XX, YY also do so for circular data, give circular '
+                             'if the XX, YY solutions were solved on circular data. The output polarizations '
+                             'are named in this basis.')
     parser.add_argument('--add_directions', default=None, help='Add direction with amplitude 1 and phase 0 (example: --add_directions [0.73,0.12]).')
     parser.add_argument('--single_pol', action='store_true', default=None, help='Return only a single polarization axis if both polarizations are the same.')
     parser.add_argument('--no_pol', action='store_true', default=None, help='Remove polarization axis if both polarizations are the same.')
@@ -2648,7 +2669,8 @@ def main():
              output_summary=args.output_summary,
              min_distance=args.min_distance,
              ncpu=args.ncpu,
-             max_memory=args.max_memory)
+             max_memory=args.max_memory,
+             pol_basis=args.pol_basis)
 
 
 if __name__ == '__main__':

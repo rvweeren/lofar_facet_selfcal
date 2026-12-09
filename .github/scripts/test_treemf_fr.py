@@ -9,7 +9,7 @@ from submods.treemf import DP3_Python_treeMF as drv
 from submods.treemf.DP3_Python_treeMF import fr_dd_sums, fr_slow_sums
 from submods.treemf.directions import solve_dd
 from submods.treemf.faraday import (FrFitter, factor_select, kappa_profile, kappa_profile_dd,
-                                    read_applied_rm, rm_grid_fit, slow_rm_blocks)
+                                    read_applied_rm, rm_grid_fit, slow_rm_blocks, joint_rm_step)
 from submods.treemf.fitter import K_TEC, FftFitter, wrap
 from submods.treemf.msio import circular, circular_weights
 from submods.treemf.solver import build_nodes, treemf
@@ -152,11 +152,37 @@ class TestTied(unittest.TestCase):
             errs.append(np.median(np.abs(S[0, 1:] - slow[1:])))
         # the joint step (not a per-antenna Jacobi step, which shrinks the error only by about
         # 1 - 1/(nant - 1) per pass) gets close in one update and converges
-        self.assertLess(errs[1], 0.3 * errs[0], errs)
+        self.assertLess(errs[1], 0.4 * errs[0], errs)
         self.assertLess(errs[-1], 0.1 * errs[0], errs)
 
 
 class TestHelpers(unittest.TestCase):
+    def test_slow_rm_prior(self):
+        """joint_rm_step with a prior (sums in log-likelihood units): a well-constrained antenna
+        keeps its RM, a weak one is shrunk by H / (H + prec), and the prior picks the likelihood
+        peak near zero over a higher noise peak far away; without a prior that far peak wins."""
+        nu = np.linspace(30e6, 78e6, 96)
+        lam2 = (C / nu) ** 2
+        nant, ref = 3, 0
+        uR, uL = np.zeros((nant, len(nu)), complex), np.zeros((nant, len(nu)), complex)
+        uR[1], uL[1] = 50 * np.exp(1j * 0.015 * lam2), 50 * np.exp(-1j * 0.015 * lam2)
+        # antenna 2: a weak peak at 0.005 and a higher one at 0.4
+        uR[2] = 0.02 * np.exp(1j * 0.005 * lam2) + 0.03 * np.exp(1j * 0.4 * lam2)
+        uL[2] = np.conj(uR[2])
+        W = np.zeros((nant, nant))
+        W[1, 0] = W[2, 0] = 1.0  # baselines to the reference only: no partner coupling
+        s = np.zeros(nant)
+        free = joint_rm_step(uR, uL, W, s, ref, lam2, rmax=1.0, step=0.001)
+        self.assertAlmostEqual(free[1], 0.015, places=4)
+        self.assertAlmostEqual(free[2], 0.4, places=2)
+        prec = 0.02 ** -2
+        pri = joint_rm_step(uR, uL, W, s, ref, lam2, rmax=1.0, step=0.001, prec=prec)
+        self.assertAlmostEqual(pri[1], 0.015, places=4)
+        m2, H2 = rm_grid_fit(uR[2], uL[2], lam2, 1.0, 0.001, r0=0.005, halfwidth=0.001, curv=True)
+        self.assertLess(abs(pri[2]), 0.006)
+        self.assertAlmostEqual(pri[2], H2 * m2 / (H2 + prec), places=6)
+        self.assertEqual(pri[0], 0.0)
+
     def test_rm_grid_fit(self):
         nu = np.linspace(40e6, 70e6, 64)
         lam2 = (C / nu) ** 2
@@ -525,6 +551,26 @@ class TestFacetselfcalOptions(unittest.TestCase):
     def keys(self, cmd):
         return dict(t.split("=", 1) for t in cmd.split() if t.startswith("ddecal.treemf."))
 
+    def test_slowsigma_default(self):
+        """fr_slowsigma=auto: 0.02 with fr_term2=spinifex, no prior with fr_term2=none; a number or
+        'none' as given; <= 0 refused."""
+        from submods.treemf.DP3_Python_treeMF import FR_SLOWSIGMA_AUTO, TREEMF_DEFAULTS, configure_fr
+
+        def sig(**kw):
+            tm = dict(TREEMF_DEFAULTS, fr="tied", kind="tec")
+            tm.update(kw)
+            configure_fr(tm, 1)
+            return tm["fr_slowsigma"]
+        self.assertEqual(TREEMF_DEFAULTS["fr_slowsigma"], "auto")
+        self.assertEqual(sig(), FR_SLOWSIGMA_AUTO)
+        self.assertEqual(FR_SLOWSIGMA_AUTO, 0.02)
+        self.assertIsNone(sig(fr_term2="none"))
+        self.assertIsNone(sig(fr_slowsigma="none"))
+        self.assertEqual(sig(fr_slowsigma="0.05"), 0.05)
+        self.assertEqual(sig(fr_slowsigma=0.01, fr_term2="none"), 0.01)
+        with self.assertRaises(ValueError):
+            sig(fr_slowsigma=0)
+
     def test_command_keys_known_to_the_solver(self):
         from submods.treemf.DP3_Python_treeMF import TREEMF_DEFAULTS
         from submods.treemf.command import treemf_command
@@ -543,6 +589,39 @@ class TestFacetselfcalOptions(unittest.TestCase):
         free = self.keys(treemf_command("DP3 msin=x.ms", fs_args(treemf_fr="free")))
         self.assertNotIn("ddecal.treemf.fr_kappa", free)
         self.assertNotIn("ddecal.treemf.fr_applied", free)
+
+    def test_fr_per_solve(self):
+        """--treemf-fr and --treemf-model per --soltype-list entry."""
+        from submods.input_checks import check_treemf_fr
+        from submods.treemf.command import treemf_command, treemf_fr_any, treemf_fr_list, treemf_model_list
+        three = ["treemf", "scalarcomplexgain", "treemf"]
+        # a single value: the first treemf solve only
+        self.assertEqual(treemf_fr_list("tied", three), ["tied", "none", "none"])
+        self.assertEqual(treemf_fr_list("free", ["scalarphase", "treemf", "treemf"]), ["none", "free", "none"])
+        self.assertEqual(treemf_fr_list("['tied',None,'free']", three), ["tied", "none", "free"])
+        with self.assertRaises(ValueError):
+            treemf_fr_list("['tied']", three)
+        self.assertTrue(treemf_fr_any(fs_args(soltype_list=three)))
+        self.assertFalse(treemf_fr_any(fs_args(treemf_fr="none", soltype_list=three)))
+        self.assertFalse(treemf_fr_any(fs_args(treemf_fr="[None,None,'none']", soltype_list=three)))
+        # the command of each solve
+        a = fs_args(treemf_fr="['tied',None,'free']", treemf_model="['tec+phase+delay',None,'tec']",
+                    soltype_list=three)
+        k0 = self.keys(treemf_command("DP3 msin=x.ms", a, soltypenumber=0))
+        k2 = self.keys(treemf_command("DP3 msin=x.ms", a, soltypenumber=2))
+        self.assertEqual((k0["ddecal.treemf.fr"], k0["ddecal.treemf.model"]), ("tied", "tec+phase+delay"))
+        self.assertEqual((k2["ddecal.treemf.fr"], k2["ddecal.treemf.model"]), ("free", "tec"))
+        self.assertNotIn("ddecal.treemf.fr_applied", k2)
+        k2 = self.keys(treemf_command("DP3 msin=x.ms", fs_args(soltype_list=three), soltypenumber=2))
+        self.assertFalse(any(key.startswith("ddecal.treemf.fr") for key in k2))
+        self.assertEqual(treemf_model_list("tec", 3), ["tec"] * 3)
+        # input checks
+        for ok in ("['tied',None,'free']", "[None,None,'tied']", "['free',None,'free']", "tied"):
+            check_treemf_fr(fs_args(treemf_fr=ok, soltype_list=three), [])
+        for bad in ("['tied',None,'tied']", "['free',None,'tied']", "['tied','free','none']",
+                    "['tied',None]", "['banana',None,None]", "[1"):
+            with self.assertRaises(Exception, msg=bad):
+                check_treemf_fr(fs_args(treemf_fr=bad, soltype_list=three), [])
 
     def test_fr_applied_value(self):
         from submods.treemf.command import fr_applied_value

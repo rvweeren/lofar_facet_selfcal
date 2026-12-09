@@ -6,6 +6,7 @@ import numpy as np
 from submods.treemf.directions import (DDSolve, c3_profile_all, c3_profile_bright, model_power,
                                        noise_var_resid, solve_dd)
 from submods.treemf.fitter import K_TEC, FftFitter, wrap
+from submods.treemf.solver import noise_var, noise_var_scaled
 
 C = 299792458.0
 
@@ -121,6 +122,20 @@ class TestDirections(unittest.TestCase):
         self.assertLess(abs(res["sig2"][-1] / 0.09 - 1), 0.15)
         resid = [sl["d"] for sl in slots]
         self.assertGreater(noise_var_resid(slots, resid), 0.09)  # unsubtracted: signal + noise
+
+    def test_noise_independent_of_model_scale(self):
+        # data in other units than the model, or without a bandpass applied: the noise from the
+        # residual after a fitted scale and slope per baseline and channel block stays the true 0.09
+        slots, nu, phase, dl = simulate(sigma=0.3)
+        g = np.exp(1j * phase)
+        mvis = [np.sum(g[:, sl["a1"]] * np.conj(g[:, sl["a2"]]) * sl["m"], axis=0) for sl in slots]
+        bp = 0.2 + np.linspace(0, 1, len(nu)) ** 2  # a bandpass-like amplitude across the band
+        for scale in (0.1, 1.0, 10.0):
+            sc = [dict(sl, d=(sl["d"] - mv) + scale * bp * mv) for sl, mv in zip(slots, mvis)]
+            self.assertLess(abs(noise_var_scaled(sc, mvis) / 0.09 - 1), 0.05, scale)
+        # the |d|^2 - |m|^2 estimate is not
+        sc = [dict(sl, d=(sl["d"] - mv) + 0.1 * mv, m=mv) for sl, mv in zip(slots, mvis)]
+        self.assertLess(noise_var(sc) / 0.09, 0.5)  # here it underestimates
 
 
 

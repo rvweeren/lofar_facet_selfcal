@@ -15,6 +15,8 @@ import casacore.quanta as qa
 from casacore.tables import table  # type: ignore
 from losoto.h5parm import h5parm
 
+from submods.h5_helpers.pol_basis import pol_names
+from submods.ms_info import ms_pol_basis
 from submods.runtime_utils import terminal_print
 
 GAINCURVES_JSON = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -118,7 +120,8 @@ def write_gaincurve_h5(ms, h5out, freqs=None, step=30.):
     ss.obj.antenna.append(list(zip(names, positions)))
     ss.obj.source.append([('pointing', list(direction))])
     ss.makeSoltab('amplitude', 'amplitude000', axesNames=['time', 'freq', 'ant', 'dir', 'pol'],
-                  axesVals=[samples, np.asarray(freqs, dtype=float), names, ['pointing'], ['XX', 'YY']],
+                  axesVals=[samples, np.asarray(freqs, dtype=float), names, ['pointing'],
+                            pol_names(['XX', 'YY'], ms_pol_basis(ms) or 'linear')],
                   vals=vals, weights=np.ones_like(vals))
     H.close()
     terminal_print(f'{h5out}: VLA gain curve, zenith angle {za.min():.0f}-{za.max():.0f} deg, gain '

@@ -57,6 +57,24 @@ def _compound_dataset(group, name, strings, ssize, values, vtype, vshape):
     ds.write(h5py.h5s.ALL, h5py.h5s.ALL, arr, mtype=tid)
 
 
+def diagonal_pols(corr_type):
+    """
+    Names of the diagonal correlations (0 and 3) of data with these correlation types: RR, LL for
+    circular data (CORR_TYPE 5-8), XX, YY for linear data.
+
+    Parameters
+    ----------
+    corr_type : list of int
+        CORR_TYPE of the measurement set.
+
+    Returns
+    -------
+    list of str
+        The pol axis names of a diagonal solution table of these data.
+    """
+    return ["RR", "LL"] if set(int(c) for c in corr_type) <= {5, 6, 7, 8} else ["XX", "YY"]
+
+
 def solution_times(t_first, dt, nslot, step):
     """
     Solution time centres as DP3 writes them: start + (k + 0.5) step, start the beginning of
@@ -204,11 +222,11 @@ def write_h5parm_phasediff(fn, names, positions, used, dir_names, dir_radec, tim
     freqs : numpy.ndarray
         Channel frequencies (Hz) of the freq axis.
     phase, weight : numpy.ndarray
-        (ntime, nfreq, nused, ndir) RR - LL phase (rad) and weights; written to pol XX, with
-        pol YY 0.
+        (ntime, nfreq, nused, ndir) RR - LL phase (rad) and weights; written to pol RR, with
+        pol LL 0 (circular solutions, also when solved on linear data).
     """
     val = np.zeros(np.shape(phase) + (2,))
     val[..., 0] = phase
     wgt = np.repeat(np.asarray(weight, np.float32)[..., None], 2, axis=-1)
     write_h5parm_phase(fn, names, positions, used, dir_names, dir_radec, times, freqs, val, wgt,
-                       parset_text, pols=["XX", "YY"])
+                       parset_text, pols=["RR", "LL"])

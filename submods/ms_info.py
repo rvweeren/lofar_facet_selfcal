@@ -209,6 +209,30 @@ def is_linear_ms(ms):
     return np.array_equal(corr_type, [[9, 10, 11, 12]])
 
 
+def ms_pol_basis(ms):
+    """
+    Polarization basis of the correlations of a Measurement Set.
+
+    Parameters
+    ----------
+    ms : str
+        path to the Measurement Set.
+
+    Returns
+    -------
+    str or None
+        'circular' for RR, RL, LR, LL correlations (CORR_TYPE 5-8), 'linear' for XX, XY, YX, YY
+        (CORR_TYPE 9-12), None for other correlations (such as Stokes).
+    """
+    with table(ms + '::POLARIZATION', ack=False) as t:
+        corr_type = set(np.asarray(t.getcol('CORR_TYPE')).ravel().tolist())
+    if corr_type and corr_type <= {5, 6, 7, 8}:
+        return 'circular'
+    if corr_type and corr_type <= {9, 10, 11, 12}:
+        return 'linear'
+    return None
+
+
 def checklongbaseline(ms):
     """
     Check if the Measurement Set contains international stations.
