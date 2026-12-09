@@ -803,8 +803,14 @@ def check_treemf_per_solve(args):
             raise Exception('--treemf-delaysigma' + sol + ' should be > 0 or None')
         if a['treemf_tecprior'] not in ('geometric', 'none'):
             raise Exception("--treemf-tecprior" + sol + " should be 'geometric' or 'none', got " + a['treemf_tecprior'])
-        if a['treemf_bandpass'] not in ('none', 'measure'):
-            raise Exception("--treemf-bandpass" + sol + " should be 'none' or 'measure', got " + a['treemf_bandpass'])
+        if a['treemf_bandpass'] not in ('none', 'measure') and not os.path.isfile(a['treemf_bandpass']):
+            raise Exception("--treemf-bandpass" + sol + " should be 'none', 'measure' or an existing file, got "
+                            + a['treemf_bandpass'])
+        if number(a, 'treemf_bandpass_intl', i) <= 0:
+            raise Exception('--treemf-bandpass-intl' + sol + ' should be > 0')
+        if number(a, 'treemf_bandpass_intl', i) != 1.0 and (a['treemf_bandpass'] in ('none', 'measure')
+                                                            or a['treemf_bandpass'].lower().endswith('.npz')):
+            raise Exception('--treemf-bandpass-intl' + sol + ' applies only to a text file in --treemf-bandpass')
         if a['treemf_tec3_ddprofile'] not in ('bright', 'all'):
             raise Exception("--treemf-tec3-ddprofile" + sol + " should be 'bright' or 'all', got "
                             + a['treemf_tec3_ddprofile'])

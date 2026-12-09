@@ -1,4 +1,7 @@
-"""Tests for the treeMF amplitude template (submods/treemf/bandpass.py, treemf.bandpass=measure)."""
+"""Tests for the treeMF amplitude template (submods/treemf/bandpass.py, treemf.bandpass=measure
+or a template file)."""
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -109,6 +112,53 @@ class TestBandpass(unittest.TestCase):
         m0 = slots[0]["m"].copy()
         bp.apply(slots, g)
         np.testing.assert_allclose(slots[0]["m"], m0 * (g[:, slots[0]["a1"]] * g[:, slots[0]["a2"]]).T)
+
+
+class TestTemplateFile(unittest.TestCase):
+    NAMES = ["CS001LBA", "RS106LBA", "DE601LBA", "PL610LBA"]
+
+    def test_npz(self):
+        """Stations by name in any order, log-linear in frequency, a missing station gets the median."""
+        fnu = np.linspace(40e6, 60e6, 5)
+        fant = ["PL610LBA", "CS001LBA", "RS106LBA", "XX999LBA"]  # DE601LBA missing, one extra
+        lev = np.array([2.5, 1.0, 0.8, 3.0])
+        fg = lev[None, :] * np.exp(0.5 * (fnu[:, None] - 50e6) / 10e6)
+        nu = np.linspace(38e6, 62e6, 25)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.bandpass.npz")
+            np.savez(path, nu=fnu, ant=np.array(fant), g=fg)
+            g, inf = bp.load_template(path, nu, self.NAMES)
+            with self.assertRaises(ValueError):
+                bp.load_template(path, nu, self.NAMES, intl=2.0)
+            with self.assertRaises(ValueError):
+                bp.load_template(path, nu, ["DE601LBA"])
+        self.assertEqual(inf["kind"], "npz")
+        self.assertEqual(inf["missing"], ["DE601LBA"])
+        inner = (nu >= 40e6) & (nu <= 60e6)
+        self.assertAlmostEqual(inf["beyond"], 1 - inner.mean())
+        shape = np.exp(0.5 * (np.clip(nu, 40e6, 60e6) - 50e6) / 10e6)  # held at the ends
+        for n, lv in (("CS001LBA", 1.0), ("RS106LBA", 0.8), ("PL610LBA", 2.5)):
+            np.testing.assert_allclose(g[:, self.NAMES.index(n)], lv * shape, rtol=1e-12)
+        np.testing.assert_allclose(g[:, 2], 1.0 * shape, rtol=1e-12)  # median of 1, 0.8, 2.5
+
+    def test_text(self):
+        """One curve for all stations (frequencies in Hz), international stations times intl."""
+        fnu = np.array([30e6, 50e6, 70e6])
+        fa = np.array([0.2, 1.0, 0.5])
+        nu = np.array([40e6, 50e6, 60e6])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bandpass_lba.txt")
+            np.savetxt(path, np.c_[fnu, fa], header="Frequency, Amplitude")
+            g, inf = bp.load_template(path, nu, self.NAMES, intl=2.0)
+            with self.assertRaises(ValueError):  # MHz instead of Hz: no overlap
+                np.savetxt(path, np.c_[fnu / 1e6, fa])
+                bp.load_template(path, nu, self.NAMES)
+            with self.assertRaises(ValueError):
+                np.savetxt(path, np.c_[fnu, -fa])
+                bp.load_template(path, nu, self.NAMES)
+        self.assertEqual((inf["kind"], inf["missing"], inf["beyond"]), ("text", [], 0.0))
+        curve = np.exp(np.interp(nu, fnu, np.log(fa)))
+        np.testing.assert_allclose(g, curve[:, None] * np.array([1.0, 1.0, 2.0, 2.0])[None, :], rtol=1e-12)
 
 
 if __name__ == "__main__":

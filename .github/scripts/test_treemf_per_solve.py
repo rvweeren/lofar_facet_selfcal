@@ -101,6 +101,21 @@ class TestSolveSettings(unittest.TestCase):
         self.assertEqual(k0['ddecal.treemf.bandpass'], 'measure')
         self.assertNotIn('ddecal.treemf.bandpass', k2)  # 'none': the solver default, not passed
         self.assertEqual(parse('--treemf-bandpass', 'measure')['treemf_bandpass'], 'measure')
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = os.path.join(tmp, 'Bandpass_LBA.txt')  # a file name keeps its case
+            open(txt, 'w').close()
+            a = self.args(treemf_bandpass=[txt, None, 'MEASURE'], treemf_bandpass_intl=[2.0, None, None])
+            check_treemf_per_solve(a)
+            k0 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=0))
+            k2 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=2))
+            self.assertEqual((k0['ddecal.treemf.bandpass'], k0['ddecal.treemf.bandpass_intl']), (txt, '2.0'))
+            self.assertEqual(k2['ddecal.treemf.bandpass'], 'measure')
+            self.assertNotIn('ddecal.treemf.bandpass_intl', k2)
+            for kw in (dict(treemf_bandpass=[txt, None, None], treemf_bandpass_intl=[0.0, None, None]),
+                       dict(treemf_bandpass=['measure', None, None], treemf_bandpass_intl=[2.0, None, None]),
+                       dict(treemf_bandpass=[os.path.join(tmp, 'missing.txt'), None, None])):
+                with self.assertRaises(Exception, msg=str(kw)):
+                    check_treemf_per_solve(self.args(**kw))
 
     def test_dd_keys_per_solve(self):
         a = self.args(treemf_delayshare=[True, None, False], treemf_offsetshare='[False,None,True]',

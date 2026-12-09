@@ -32,6 +32,10 @@ factor 2 of its value at the band centre. Start: per-bin fits of x per antenna (
 Levenberg-Marquardt; then the weak antennas again from their baselines to the well-measured ones
 only), from which also the S/N per bin and the degrees come. An antenna without data, or without
 a positive level, gets the median template.
+
+A template can also be read from a file (load_template): the .npz that a measurement writes
+(per station by name), or a text file with one amplitude curve for all stations (columns
+frequency in Hz and amplitude), the international stations scaled by a factor.
 """
 import numpy as np
 
@@ -419,3 +423,78 @@ def apply(slots, g):
         if sl is not None and len(sl["a1"]):
             sl["m"] = sl["m"] * (g[:, sl["a1"]] * g[:, sl["a2"]]).T
     return slots
+
+def is_dutch(name):
+    """Core, remote and phased-up (ST001) stations."""
+    return str(name)[:2] in ("CS", "RS", "ST")
+
+
+def _interp_log(nu, fnu, fg):
+    """Log-linear interpolation of the positive curve(s) fg (nf[, n]) at nu, held at the ends."""
+    order = np.argsort(fnu)
+    fnu, lg = np.asarray(fnu, float)[order], np.log(np.asarray(fg, float)[order])
+    if lg.ndim == 1:
+        return np.exp(np.interp(nu, fnu, lg))
+    return np.exp(np.stack([np.interp(nu, fnu, lg[:, k]) for k in range(lg.shape[1])], axis=1))
+
+
+def load_template(path, nu, names, intl=1.0):
+    """
+    Amplitude template g (nchan, nant) from a file, on the channels nu (Hz) of the stations names.
+
+    path : an .npz with nu (Hz), ant (station names) and g (nf, nst), as a measurement writes it:
+           stations matched by name, the frequencies interpolated (log-linear, held constant beyond
+           the ends); a station not in the file gets the median of the others.
+           Or a text file with the columns frequency (Hz) and amplitude ('#' comments): the curve
+           for every station, the international stations (not CS, RS or ST) times intl.
+
+    Returns g and a dict: kind ('npz' or 'text'), missing (stations without their own template),
+    beyond (fraction of the channels outside the frequencies of the file).
+    """
+    nu = np.asarray(nu, float)
+    names = [str(n) for n in names]
+    if str(path).lower().endswith(".npz"):
+        if intl != 1.0:
+            raise ValueError("bandpass_intl applies to a text template, not to an .npz (which has "
+                             "the level of every station)")
+        z = np.load(path)
+        for k in ("nu", "ant", "g"):
+            if k not in z:
+                raise ValueError(f"{path}: no '{k}' (expected the .npz of treemf.bandpass=measure)")
+        fnu, fg, fant = np.asarray(z["nu"], float), np.asarray(z["g"], float), [str(a) for a in z["ant"]]
+        if fg.shape != (len(fnu), len(fant)):
+            raise ValueError(f"{path}: g has shape {fg.shape}, expected ({len(fnu)}, {len(fant)})")
+        good = np.all(np.isfinite(fg) & (fg > 0), axis=0)
+        col = {a: k for k, a in enumerate(fant) if good[k]}
+        have = [k for k, n in enumerate(names) if n in col]
+        if not have:
+            raise ValueError(f"{path}: none of the stations of the data has a positive template there")
+        g = np.full((len(nu), len(names)), np.nan)
+        g[:, have] = _interp_log(nu, fnu, fg[:, [col[names[k]] for k in have]])
+        missing = [n for n in names if n not in col]
+        if missing:
+            g[:, [names.index(n) for n in missing]] = np.median(g[:, have], axis=1)[:, None]
+        kind = "npz"
+    else:
+        try:
+            t = np.loadtxt(path, comments="#", ndmin=2)
+        except ValueError as e:
+            raise ValueError(f"{path}: not a text file with the columns frequency (Hz) and amplitude "
+                             f"({e})") from None
+        if t.shape[1] < 2 or len(t) < 2:
+            raise ValueError(f"{path}: expected at least two rows of frequency (Hz) and amplitude")
+        fnu, fa = t[:, 0], t[:, 1]
+        if not np.all(np.isfinite(fa) & (fa > 0)):
+            raise ValueError(f"{path}: amplitudes must be positive")
+        if intl <= 0:
+            raise ValueError("bandpass_intl must be > 0")
+        if fnu.max() < nu.min() or fnu.min() > nu.max():
+            raise ValueError(f"{path}: frequencies {fnu.min() / 1e6:.3g}-{fnu.max() / 1e6:.3g} MHz do "
+                             f"not overlap the data ({nu.min() / 1e6:.3g}-{nu.max() / 1e6:.3g} MHz); "
+                             f"the first column is in Hz")
+        curve = _interp_log(nu, fnu, fa)
+        g = curve[:, None] * np.array([1.0 if is_dutch(n) else intl for n in names])[None, :]
+        missing = []
+        kind = "text"
+    beyond = float(np.mean((nu < fnu.min()) | (nu > fnu.max())))
+    return g, dict(kind=kind, missing=missing, beyond=beyond)

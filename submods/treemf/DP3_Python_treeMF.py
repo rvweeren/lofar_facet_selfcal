@@ -62,17 +62,25 @@ treeMF keys (<step>.treemf.*):
                         least twice the number of channel blocks across the band is always used.
                         The search cost is proportional to the number of (TEC, delay) grid cells.
                         Models without a free phase offset set their own finer grid
-  bandpass              'none' (default) or 'measure': an amplitude template per station and
-                        channel, measured from the data against the model in a pass over all
-                        intervals before the solve, is multiplied into the model (V = g_p g_q M).
+  bandpass              'none' (default), 'measure' or a file: an amplitude template g per station
+                        and channel is multiplied into the model (V = g_p g_q M). 'measure': the
+                        template is measured from the data against the model in a pass over all
+                        intervals before the solve. A file: the .npz of an earlier measurement
+                        (e.g. on a calibrator or a longer stretch of data; stations matched by
+                        name, the frequencies interpolated, a station not in it gets the median),
+                        or a text file with the columns frequency (Hz) and amplitude, one curve
+                        for all stations, the international stations times bandpass_intl.
                         The fit weights a channel by w |V| |M|, so a model column without the
                         stations' bandpass and sensitivity (international stations have more
                         collecting area) gives channels and stations with a low response too
                         much weight; the template gives the optimal weights w |V|^2 and a model
                         with the amplitude scale of the data. The measurement has no
                         significance cut, so weak stations are not biased (submods.treemf.bandpass).
-                        Written to <h5parm>.bandpass.npz. Not for the phase-difference models
-                        (rm, polalign), whose amplitude comes from the data
+                        The template used is written to <h5parm>.bandpass.npz. Not for the
+                        phase-difference models (rm, polalign), whose amplitude comes from the data
+  bandpass_intl         bandpass with a text file: factor of the international stations' amplitude
+                        (default 1; their collecting area relative to a Dutch station, about 2 in
+                        LBA when the Dutch stations use 48 of their 96 antennas)
   delaycentre           centre of each station's delay window (the bound delaymax applies around it):
                         'zero' (default), 'track' (from the data: a delay track per station over
                         the whole MS, see below) or an h5parm with delay000 (e.g. a previous solve,
@@ -413,7 +421,7 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, dela
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
-                       nfft=None, bandpass="none",
+                       nfft=None, bandpass="none", bandpass_intl=1.0,
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
                        rmextract_ionexpath="./IONEXdata/", rmextract_server="http://chapman.upc.es",
@@ -839,9 +847,17 @@ def configure(kv):
         if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0:
             raise ValueError("treemf.delaytrack_shortblock and treemf.delaytrack_nodetime must be >= 0 and "
                              "treemf.delaytrack_margin > 0")
-    tm["bandpass"] = str(tm["bandpass"]).strip().lower()
-    if tm["bandpass"] not in ("none", "measure"):
-        raise ValueError(f"treemf.bandpass must be 'none' or 'measure', got {tm['bandpass']}")
+    tm["bandpass"] = str(tm["bandpass"]).strip()
+    if tm["bandpass"].lower() in ("none", "measure"):
+        tm["bandpass"] = tm["bandpass"].lower()
+    elif not os.path.isfile(tm["bandpass"]):
+        raise ValueError(f"treemf.bandpass must be 'none', 'measure' or an existing file, got {tm['bandpass']}")
+    tm["bandpass_intl"] = float(tm["bandpass_intl"])
+    if tm["bandpass_intl"] <= 0:
+        raise ValueError("treemf.bandpass_intl must be > 0")
+    if tm["bandpass_intl"] != 1.0 and (tm["bandpass"] in ("none", "measure")
+                                       or tm["bandpass"].lower().endswith(".npz")):
+        raise ValueError("treemf.bandpass_intl applies only to a text file in treemf.bandpass")
     if tm["bandpass"] != "none" and tm["kind"] != "tec":
         raise ValueError("treemf.bandpass applies to fits against a model column, not to the rm and "
                          "polalign models (their amplitude comes from the data)")
@@ -2404,6 +2420,42 @@ def bandpass_chunk(intervals):
     return acc
 
 
+def print_template(g, sel, head, cols="", extra=None):
+    """Per used station the template level relative to the median of the stations sel, at five
+    frequencies across the band."""
+    info = G["S"]["info"]
+    nu, names = info.nu, info.names
+    ref = np.median(g[:, sel], axis=1) if len(sel) else np.ones(len(nu))
+    fs = np.unique(np.linspace(0, len(nu) - 1, 5).round().astype(int))
+    print(f"{head}; per station the level relative to the median station at "
+          + ", ".join(f"{nu[f] / 1e6:.1f}" for f in fs) + f" MHz{cols}")
+    for k in info.used:
+        print(f"  {names[k]:10} " + " ".join(f"{g[f, k] / ref[f]:6.3f}" for f in fs)
+              + (extra(k) if extra is not None else ""))
+
+
+def template_from_file(t_start):
+    """bandpass=<file>: the amplitude template g (nchan, nant) from the file, printed per station
+    and written to <h5parm>.bandpass.npz."""
+    c, info = G["c"], G["S"]["info"]
+    tm = c["treemf"]
+    g, inf = bpmod.load_template(tm["bandpass"], info.nu, info.names, tm["bandpass_intl"])
+    note = ""
+    if inf["missing"]:
+        used_missing = [info.names[k] for k in info.used if info.names[k] in inf["missing"]]
+        if used_missing:
+            note += f"; not in the file (median template): {', '.join(used_missing)}"
+    if inf["beyond"] > 0:
+        note += f"; {100 * inf['beyond']:.0f}% of the channels beyond its frequencies (held constant)"
+    if inf["kind"] == "text" and tm["bandpass_intl"] != 1.0:
+        note += f"; international stations x {tm['bandpass_intl']:g}"
+    print_template(g, list(info.used), f"bandpass ({time.time() - t_start:.0f} s): template from "
+                   f"{tm['bandpass']}{note}")
+    np.savez(c["h5parm"] + ".bandpass.npz", nu=info.nu, ant=np.array(info.names), g=g,
+             source=str(tm["bandpass"]))
+    return g
+
+
 def measure_bandpass(t_start):
     """
     bandpass=measure: the amplitude template g (nchan, nant) from all intervals, printed per
@@ -2426,15 +2478,10 @@ def measure_bandpass(t_start):
     g, inf = bpmod.fit(acc, lay, info.nu)
     names = info.names
     sel = [k for k in info.used if not np.isnan(inf["x"]).all(axis=0)[k]]
-    ref = np.median(g[:, sel], axis=1) if sel else np.ones(len(info.nu))
-    fs = np.unique(np.linspace(0, len(info.nu) - 1, 5).round().astype(int))
-    print(f"bandpass ({time.time() - t_start:.0f} s): template from {nint} intervals, blocks of "
-          f"{inf['cb']} channels, {inf['nbin']} bins; per station the level relative to the median "
-          f"station at " + ", ".join(f"{info.nu[f] / 1e6:.1f}" for f in fs) + " MHz, the "
-          f"polynomial degree and the bins measured to S/N > {bpmod.SNR_GOOD:g}")
-    for k in info.used:
-        print(f"  {names[k]:10} " + " ".join(f"{g[f, k] / ref[f]:6.3f}" for f in fs)
-              + f"   deg {inf['deg'][k]:2d}  {inf['ngood'][k]:3d} / {inf['nbin']} bins")
+    print_template(g, sel, f"bandpass ({time.time() - t_start:.0f} s): template from {nint} intervals, "
+                   f"blocks of {inf['cb']} channels, {inf['nbin']} bins",
+                   f", the polynomial degree and the bins measured to S/N > {bpmod.SNR_GOOD:g}",
+                   lambda k: f"   deg {inf['deg'][k]:2d}  {inf['ngood'][k]:3d} / {inf['nbin']} bins")
     np.savez(c["h5parm"] + ".bandpass.npz", nu=info.nu, ant=np.array(names), g=g, x=inf["x"],
              xe=inf["xe"], bin_freq=inf["bnu"], deg=inf["deg"], ngood=inf["ngood"],
              block_chan=inf["cb"])
@@ -2849,6 +2896,8 @@ def main(argv=None):
     nint, nsub, nant = S["nint"], S["nsub"], S["nant"]
     if tm["bandpass"] == "measure":
         G["bp"] = measure_bandpass(t_start)
+    elif tm["bandpass"] != "none":
+        G["bp"] = template_from_file(t_start)
     trk_blk, trk_info = None, None
     if tm["kind"] != "rm" and tm["delaycentre"] == "track":
         G["centre"], trk_blk, trk_info = delay_track(t_start)
