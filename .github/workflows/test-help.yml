@@ -249,7 +249,7 @@ jobs:
 
       - name: Test --tmpdir helpers
         run: |
-          singularity exec --bind "$(pwd):/repo" --pwd /repo flocs.sif \
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_tmpdir.py
 
       - name: Run --auto with --tmpdir and a restart, check the working MSs and WSClean -temp-dir
@@ -260,7 +260,7 @@ jobs:
           mkdir -p "$base/run" "$base/input"
           cp -r .github/data/test.ms "$base/input/"
           sif() {
-            singularity exec --bind "$(pwd):/repo" --bind "$base:/base" --pwd /base/run flocs.sif "$@"
+            singularity exec --bind "$(pwd):/repo" --bind "$base:/base" --pwd /base/run "$FLOCS_IMAGE" "$@"
           }
           sif python /repo/.github/scripts/check_tmpdir_run.py digest /base/input/test.ms /base/input.sha256
           sif python /repo/facetselfcal.py --auto --testing --stop 1 --channelsout 2 --fitspectralpol 1 \
