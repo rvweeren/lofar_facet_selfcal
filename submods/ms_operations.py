@@ -3,6 +3,7 @@ trimming, archiving, and MS lists for imaging."""
 import glob
 import json
 import os
+import shlex
 import shutil
 import time
 from itertools import groupby
@@ -24,7 +25,8 @@ from submods.ms_columns import _get_stack_groups, addcol, mscolexist
 from submods.ms_fixes import fix_uvw, get_telescope_from_ms
 from submods.ms_info import (check_phaseup_station, get_chan_freqs, getAntennas,
                              number_of_unique_obsids)
-from submods.runtime_utils import allocated_cpu_count, get_logger, run, terminal_print
+from submods.runtime_utils import (allocated_cpu_count, get_logger, in_tmpdir, run, terminal_print,
+                                   work_path)
 from submods.skymodels import getregioncenter
 from submods.telescopes import telescope_of
 from submods.smearing import bandwidthsmearing
@@ -182,7 +184,7 @@ def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, comp
 
 
         for field_id in field_ids:
-            outname = os.path.basename(msin) + '.' + source_names[field_id]
+            outname = work_path(os.path.basename(msin) + '.' + source_names[field_id])
             # Remove  MS if it exists
             if os.path.isdir(outname) and not dryrun:
                 shutil.rmtree(outname, ignore_errors=True)
@@ -527,8 +529,9 @@ def concat_ms_wsclean_facetimaging(mslist, h5list=None, concatms=True):
     MSs_files_clean = []
     H5s_files_clean = []
     for g, group in enumerate(groups):
-        if os.path.isdir(f'wsclean_concat_{g}.ms') and concatms:
-            shutil.rmtree(f'wsclean_concat_{g}.ms', ignore_errors=True)
+        concat_ms = work_path(f'wsclean_concat_{g}.ms')
+        if os.path.isdir(concat_ms) and concatms:
+            shutil.rmtree(concat_ms, ignore_errors=True)
 
         if h5list is not None:
             h5group = []
@@ -547,11 +550,11 @@ def concat_ms_wsclean_facetimaging(mslist, h5list=None, concatms=True):
             H5s_files_clean.append(f'wsclean_concat_{g}.h5')
         # with concatms=False reuse the existing concatenated MS, but create it if it is missing
         # (e.g. on a restart with --start > 0 in a directory without wsclean_concat_*.ms)
-        if concatms or not os.path.isdir(f'wsclean_concat_{g}.ms'):
-            terminal_print(f'taql select from {group} giving wsclean_concat_{g}.ms as plain')
-            run(f'taql select from {group} giving wsclean_concat_{g}.ms as plain', taql=True)
-            fix_uvw(f'wsclean_concat_{g}.ms')
-        MSs_files_clean.append(f'wsclean_concat_{g}.ms')
+        if concatms or not os.path.isdir(concat_ms):
+            terminal_print(f'taql select from {group} giving {concat_ms} as plain')
+            run(f'taql select from {group} giving {concat_ms} as plain', taql=True)
+            fix_uvw(concat_ms)
+        MSs_files_clean.append(concat_ms)
 
     # MSs_files_clean = ' '.join(MSs_files_clean)
 
@@ -964,6 +967,8 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
                 msout = ms + '.avgphasediffstat'
 
             msout = os.path.basename(msout)
+            if in_tmpdir(ms) and not make_extract:  # products of a working MS stay in --tmpdir
+                msout = work_path(msout)
             cmd = 'DP3 msin=' + ms + ' av.type=averager '
             
             if not metadata_compression and msout != '.':
@@ -1063,6 +1068,8 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
 
             msouttmp = ms + '.avgtmp'
             msouttmp = os.path.basename(msouttmp)
+            if in_tmpdir(ms) and not make_extract:
+                msouttmp = work_path(msouttmp)
             cmd = 'DP3 msin=' + ms + ' av.type=averager '
             
             if not metadata_compression and msout != '.':
@@ -1184,6 +1191,46 @@ def makemslist(mslist):
         f.write(str(ms) + '\n')
     f.close()
     return
+
+
+def copy_mslist_to_tmpdir(mslist, start=0):
+    """
+    Copy the input MSs into --tmpdir, so that facetselfcal works on copies there.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Set paths. Those already in --tmpdir (e.g. regularised copies) are kept.
+    start : int, optional
+        Start cycle; on a restart (start > 0) the copies of the first run are reused.
+
+    Returns
+    -------
+    list of str
+        The Measurement Sets in --tmpdir, in the same order.
+    """
+    names = [os.path.basename(ms) for ms in mslist]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise SystemExit('--tmpdir: input MSs with the same name cannot be copied into one directory: '
+                         + ', '.join(duplicates))
+    mslist_out = []
+    for ms, name in zip(mslist, names):
+        if in_tmpdir(ms):
+            mslist_out.append(ms)
+            continue
+        ms_copy = work_path(name)
+        if start > 0:
+            if not os.path.isdir(ms_copy):
+                raise SystemExit('--tmpdir: ' + ms_copy + ' does not exist; a restart (--start > 0) needs the '
+                                 'working MSs of the first run in the same --tmpdir')
+        else:
+            if os.path.isdir(ms_copy):
+                shutil.rmtree(ms_copy)
+            terminal_print('Copying ' + ms + ' to ' + ms_copy)
+            shutil.copytree(ms, ms_copy, symlinks=True)
+        mslist_out.append(ms_copy)
+    return mslist_out
 
 
 def cleanup(mslist):
@@ -1375,8 +1422,11 @@ def archive(mslist, outtarname, regionfile, fitsmask, imagename, args, dysco=Tru
 
     imagename_pb = imagename.replace('.fits', '-pb.fits')
     
-    msliststring = ' '.join(map(str, glob.glob('*.calibrated')))
-    cmd = 'tar -zcf ' + outtarname + ' ' + msliststring + ' logs/selfcal.log ' + imagename + ' '
+    # the MSs can be in --tmpdir: add each from its own directory, the other files from here
+    msliststring = ' '.join('-C ' + shlex.quote(os.path.dirname(os.path.abspath(ms + '.calibrated')))
+                            + ' ' + shlex.quote(os.path.basename(ms) + '.calibrated') for ms in mslist)
+    cmd = ('tar -zcf ' + outtarname + ' ' + msliststring + ' -C ' + shlex.quote(os.getcwd())
+           + ' logs/selfcal.log ' + imagename + ' ')
 
     if os.path.isfile(imagename_pb):
         cmd += imagename_pb + ' '

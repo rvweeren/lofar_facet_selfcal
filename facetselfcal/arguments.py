@@ -1158,6 +1158,8 @@ def build_parser():
     parser.add_argument('--skipbackup',
                         help='Work directly on the input MS instead of on a copy. By default facetselfcal first copies the input MS with DP3 to <ms>.copy in the working directory and works on that copy, so the original MS is left intact. With --skipbackup the input MS itself is changed: facetselfcal writes CORRECTED_DATA, MODEL_DATA and other columns into it, and some options (for example --preapplyH5-list and --blcal-cycles) also change its DATA column.',
                         action='store_true')
+    parser.add_argument('--tmpdir', type=str, default=None,
+                        help='Directory for the working MSs and WSClean temporary files.')
     parser.add_argument('--skip-solution-plotting', action='store_true',
                  help='Skip creating solution plots of the solutions with losoto')
     parser.add_argument('--skip-Ateam-plotting', action='store_true', 

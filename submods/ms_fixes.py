@@ -11,7 +11,7 @@ import sys
 import numpy as np
 from casacore.tables import table, taql  # type: ignore
 
-from submods.runtime_utils import run, terminal_print
+from submods.runtime_utils import run, terminal_print, work_path
 from submods.split_irregular_timeaxis import regularise_ms, split_ms, time_baseline_grid
 from submods.telescopes import telescope_of, unique_telescopes
 
@@ -924,7 +924,7 @@ def regularise_mslist(mslist, dryrun=False):
     list of str
         The Measurement Sets in the same order, with non-regular ones replaced by their regular copy.
     """
-    outnames = [os.path.basename(ms) + '.regularised' for ms in mslist]
+    outnames = [work_path(os.path.basename(ms) + '.regularised') for ms in mslist]
     mslist_return = []
     for ms, outname in zip(mslist, outnames):
         if dryrun and os.path.isdir(outname):
@@ -988,6 +988,7 @@ def fix_equidistant_times(mslist, dryrun, args, dysco=True, metadata_compression
                 # the time-baseline grid is already regular (regularise_mslist), only split
                 mslist_return = mslist_return + split_ms(ms, overwrite=True,
                                                          prefix=os.path.basename(ms), return_mslist=True,
+                                                         output_folder=work_path('split_measurements'),
                                                          dryrun=dryrun, dysco=dysco, metadata_compression=metadata_compression)
                 mslist_splitting_performed.append(True)
         else:

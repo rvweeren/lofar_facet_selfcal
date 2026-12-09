@@ -65,6 +65,7 @@ FIXED_SETTINGS = {
     'timesplitbefore': _FIRST_START,
     'remove_flagged_from_startend': _FIRST_START,
     'skipbackup': _FIRST_START,
+    'tmpdir': 'the working MSs are copied to it at the first start',
     'aoflagger': _FIRST_START,
     'aoflaggerbeforeavg': _FIRST_START,
     'aoflagger_strategy': _FIRST_START,

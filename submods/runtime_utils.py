@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import platform
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -37,6 +39,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 _RESOURCE_MONITOR = None
+_TMPDIR = None
 
 
 def set_logger(new_logger):
@@ -59,6 +62,39 @@ def set_resource_monitor(monitor):
 def get_resource_monitor():
     """Return the active ResourceMonitor, or None."""
     return _RESOURCE_MONITOR
+
+
+def set_tmpdir(path):
+    """Set the directory (--tmpdir) for the working MSs and the WSClean temporary files, or None."""
+    global _TMPDIR
+    _TMPDIR = os.path.abspath(path) if path else None
+
+
+def get_tmpdir():
+    """Return the --tmpdir directory, or None."""
+    return _TMPDIR
+
+
+def work_path(name):
+    """Path of a working MS (or folder of them) called ``name``: inside --tmpdir if set, else ``name``."""
+    if _TMPDIR is None or os.path.isabs(name):
+        return name
+    return os.path.join(_TMPDIR, name)
+
+
+def in_tmpdir(path):
+    """True if ``path`` is inside the --tmpdir directory."""
+    if _TMPDIR is None:
+        return False
+    return os.path.commonpath([_TMPDIR, os.path.abspath(path)]) == _TMPDIR
+
+
+def _add_wsclean_temp_dir(command):
+    """Add -temp-dir <--tmpdir> to a WSClean command that does not set one."""
+    if _TMPDIR is None or not isinstance(command, str) or '-temp-dir' in command:
+        return command
+    return re.sub(r'^(\s*\S*wsclean)(\s)', lambda m: m.group(1) + ' -temp-dir ' + shlex.quote(_TMPDIR) + m.group(2),
+                  command, count=1)
 
 
 def terminal_print(*args, **kwargs):
@@ -172,6 +208,7 @@ def run(command, log=False, taql=False, logfile=None):
     retval : int
         the return code of the executed process.
     """
+    command = _add_wsclean_temp_dir(command)
     dp3_phases = dp3_command_phases(command)
     # start/end markers with the exit code, for the workflow steps in the HTML report
     dp3_execution_id = (

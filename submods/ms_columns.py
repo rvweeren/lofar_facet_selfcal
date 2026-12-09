@@ -9,7 +9,7 @@ import numpy as np
 from casacore.tables import makecoldesc, table, taql  # type: ignore
 
 from submods.dysco_settings import dysco_dminfo
-from submods.runtime_utils import run, terminal_print
+from submods.runtime_utils import run, terminal_print, work_path
 from submods.table_columns import removecols
 
 
@@ -280,7 +280,7 @@ def _get_stack_groups(inmslist, outputms_prefix='stack', verbose=False):
         terminal_print(f'Groups: {mss_timestacks}.')
 
     return [
-        (f'{outputms_prefix}_t{group_id:02d}.MS', ms_group)
+        (work_path(f'{outputms_prefix}_t{group_id:02d}.MS'), ms_group)
         for group_id, ms_group in enumerate(mss_timestacks)
     ]
 
