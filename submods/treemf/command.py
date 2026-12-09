@@ -37,6 +37,7 @@ TREEMF_PER_SOLVE = {
     'treemf_model': 'tec+phase+delay', 'treemf_delaymax': 70.0, 'treemf_delaysigma': None,
     'treemf_tecmax': 4.0, 'treemf_tecprior': 'geometric', 'treemf_tecsig100': 0.25,
     'treemf_propagate': False, 'treemf_propagate_tecsigma': 0.1, 'treemf_propagate_delaysigma': 5.0,
+    'treemf_tiecore': True,
     'treemf_delayshare': True, 'treemf_offsetshare': False, 'treemf_delaycentre': 'zero',
     'treemf_delaytrack_search': 500.0, 'treemf_delaytrack_tecwander': 0.1,
     'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0,
@@ -240,7 +241,7 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
     new += "ddecal.treemf.propagate=" + str(bool(a["treemf_propagate"])) + " "
     new += "ddecal.treemf.propagate_tecsigma=" + str(a["treemf_propagate_tecsigma"]) + " "
     new += "ddecal.treemf.propagate_delaysigma=" + str(a["treemf_propagate_delaysigma"]) + " "
-    new += "ddecal.treemf.tiecore=" + str(bool(args["treemf_tiecore"])) + " "
+    new += "ddecal.treemf.tiecore=" + str(bool(a["treemf_tiecore"])) + " "
     new += maxmem_key(args)
     if dirs is not None:
         new += ("ddecal.treemf.dirs=[" + ",".join("[%.12f,%.12f]" % (float(r), float(d)) for r, d in dirs)
