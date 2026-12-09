@@ -324,6 +324,8 @@ The tie holds while the geomagnetic field is quiet: during geomagnetic storms B_
 so kappa, can change faster than the IGRF field and the slow RM follow; use fr=free there.
 With delaycentre=track the delay track combines RR and LL into one coherent sum per station and
 interval, after taking out the RM (and an R - L phase) estimated from the model-free RR conj(LL).
+The track ties the core stations also with tiecore=False: each station's track uses its baselines
+to the whole core, which weak stations need.
 With tec3=auto the C3 track comes from profiles with a free RM before the first pass, and is
 updated between the tied passes; with fr_kappa=auto as well, C3 and the kappa factor are profiled
 together: with one direction a 2-D profile per interval (C3 x factor) on a window around the
@@ -1497,22 +1499,53 @@ def c3_select(prof, t_start, verbose=True):
                         prior_mean=pmean, prior_sigma=psig)
 
 
+def track_core_prob(P):
+    """
+    Nodes of interval P for the delay track with the core stations tied (as tiecore) when they are
+    solved separately: each station's track then uses its baselines to the whole core, not to one
+    core station, and the reference is the same core station in every interval. Returns
+    (prob, ref), or None when the core is tied already or the reference is not a core station.
+    """
+    S, tm = G["S"], G["c"]["treemf"]
+    nant, names, group_of = S["nant"], S["info"].names, S["group_of"]
+    core = [a for a in range(nant) if names[a].startswith("CS") and group_of[a] == a]
+    if tm["tiecore"] or len(core) < 2 or P["ref"] not in core:
+        return None
+    sens_ant = np.zeros(nant)
+    for nd in P["prob"]["nodes"]:
+        sens_ant[nd["ant"]] += nd["sens"]
+    g = group_of.copy()
+    g[core] = 2 * nant
+    f = S["factors"].copy()
+    f[core] = f[core].min()
+    prob = build_nodes(P["slots"], nant, S["solint"], S["nsub"], f, g, S["blocks"])
+    nfree = sum(S["fitter"].free) + int(G.get("fr_mode") == "free")
+    for nd in prob["nodes"]:
+        if 0 < nd["nblk"] < nfree:
+            nd["sens"] = 0.0
+    return prob, min(a for a in core if sens_ant[a] > 0)
+
+
 def profile_interval(i):
-    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference."""
+    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference.
+    The core stations are tied for the track (track_core_prob)."""
     S = G["S"]
     P = prepare(i)
     if P["ref"] < 0:
         return i, -1, None, None
-    ref, wide = P["ref"], S["wide"]
+    ref, wide, prob = P["ref"], S["wide"], P["prob"]
+    tied = track_core_prob(P)
+    if tied is not None:
+        prob, ref = tied
     prior = Prior(S["nant"], ref, P["sig2"], S["nu_blk"][0], P["tec_mu"], P["tec_sig"],
                   scale=wide.scale)
-    ref_nodes = sorted(set(P["prob"]["node_of"][:, ref]))
+    ref_nodes = sorted(set(prob["node_of"][:, ref]))
     tm = G["c"]["treemf"]
     fr = None
     if tm["fr"] != "none":
         f = S["fitter"]
         fr = (f.lam2, tm["fr_rmmax"], f.rmstep)
-    return (i, ref) + interval_maps(P["prob"], ref_nodes, wide, P["sig2"], prior, S["nant"],
+    return (i, ref) + interval_maps(prob, ref_nodes, wide, P["sig2"], prior, S["nant"],
                                     tm["delaytrack_tecwander"], fr)
 
 
