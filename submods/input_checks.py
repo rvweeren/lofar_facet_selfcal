@@ -22,6 +22,7 @@ from submods.smearing import compute_distance_to_pointingcenter
 from submods.solints import format_solint, remove_bad_endrounding, tweak_solints
 from submods.split_irregular_timeaxis import time_baseline_grid
 from submods.telescopes import telescope_of
+from submods.treemf.command import treemf_fr_any
 
 # facetselfcal package directory (holds flagging_strategies/ and data/), same as datapath in main.py
 datapath = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'facetselfcal')
@@ -239,7 +240,7 @@ def is_stokesdiagonal_modeltype_allowed(args, telescope):
                        'faradayrotation+scalarphase', 'leakage', 'leakageamplitude']
     if not args['docircular']:  # a phase-difference solve on linear data is applied as a full-Jones matrix
         notallowed_list += ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff']
-        if str(args.get('treemf_fr', 'none')) != 'none':  # a rotation on linear data
+        if treemf_fr_any(args):  # a rotation on linear data
             notallowed_list += ['treemf']
     for soltype in args['soltype_list']:
         if soltype in notallowed_list: return False
@@ -276,7 +277,7 @@ def is_stokesi_modeltype_allowed(args, telescope):
                        'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', \
                        'faradayrotation+scalar', 'faradayrotation+scalaramplitude', \
                        'faradayrotation+scalarphase', 'leakage', 'leakageamplitude']
-    if str(args.get('treemf_fr', 'none')) != 'none':  # a rotation, or different RR and LL phases
+    if treemf_fr_any(args):  # a rotation, or different RR and LL phases
         notallowed_list += ['treemf']
     for soltype in args['soltype_list']:
         if soltype in notallowed_list: return False
@@ -656,12 +657,16 @@ def check_treemf_fr(args, mslist):
     """
     Checks for the joint TEC + Faraday rotation fit of soltype treemf (--treemf-fr).
 
-    - --treemf-fr needs a treemf solve in --soltype-list. With --DDE the facet solutions are
+    - --treemf-fr needs a treemf solve in --soltype-list. A single value applies to the first
+      treemf solve; a list has one entry per --soltype-list entry ('none', 'free', 'tied' or None),
+      with a Faraday-rotation fit only on treemf solves. With --DDE the facet solutions are
       full-Jones on linear data and RR/LL phases on circular data (which need
       --disable-primary-beam on LOFAR data, check_dde_circular_beam).
     - 'tied' replaces the phase-difference solve: a phase-difference solve in the same list removes
       part of the rotation before the treemf solve and breaks the tie, so the combination is
-      refused.
+      refused. For the same reason 'tied' is refused on a treemf solve after another treemf solve
+      with a Faraday-rotation fit: that solve's rotation is preapplied, and the tied solve would
+      add back --treemf-fr-applied and the spinifex term (--treemf-fr-term2) a second time.
     - --treemf-fr-kappa: 'spinifex', 'auto', a number or an existing file; 'auto' needs
       --treemf-fr-npass >= 2.
     - --treemf-fr-applied: h5parms must exist and hold a rotationmeasure soltab. Without it a
@@ -676,13 +681,30 @@ def check_treemf_fr(args, mslist):
     mslist : list of str
         Measurement Sets.
     """
-    from submods.treemf.command import fr_applied_value
-    fr = str(args.get('treemf_fr', 'none')).lower()
-    if fr == 'none':
+    from submods.treemf.command import TREEMF_FR_MODES, fr_applied_value, treemf_fr_list
+    soltype_list = list(args['soltype_list'])
+    value = args.get('treemf_fr', 'none')
+    if not str(value).strip().startswith('[') and str(value).strip().lower() != 'none' \
+            and 'treemf' not in soltype_list:
+        raise Exception('--treemf-fr ' + str(value) + ' needs a treemf solve in --soltype-list')
+    try:
+        modes = treemf_fr_list(value, soltype_list)
+    except ValueError as e:
+        raise Exception(str(e))
+    for i, (soltype, mode) in enumerate(zip(soltype_list, modes)):
+        if mode not in TREEMF_FR_MODES:
+            raise Exception('--treemf-fr for solve ' + str(i) + " should be 'none', 'free' or 'tied', got " + mode)
+        if mode != 'none' and soltype != 'treemf':
+            raise Exception('--treemf-fr ' + mode + ' for solve ' + str(i) + ' (' + soltype
+                            + '): a Faraday-rotation fit is only possible in a treemf solve')
+        if mode == 'tied' and any(m != 'none' for m in modes[:i]):
+            raise Exception('--treemf-fr tied for solve ' + str(i) + ': an earlier treemf solve in --soltype-list '
+                            'already fits Faraday rotation and is preapplied, so the tied solve would add back '
+                            '--treemf-fr-applied and the spinifex term (--treemf-fr-term2) a second time. Use '
+                            "'tied' in the first Faraday-rotation solve only, with 'free' or 'none' after it.")
+    if all(m == 'none' for m in modes):
         return
-    if 'treemf' not in args['soltype_list']:
-        raise Exception('--treemf-fr ' + fr + ' needs a treemf solve in --soltype-list')
-    if fr == 'tied':
+    if 'tied' in modes:
         pdiff = [s for s in args['soltype_list'] if s in ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff']]
         if pdiff:
             raise Exception('--treemf-fr tied replaces the phase-difference solve: remove ' + ', '.join(pdiff)
@@ -731,6 +753,114 @@ def check_treemf_fr(args, mslist):
             raise Exception(ms + ': --treemf-fr needs RR and LL or the four linear correlations (CORR_TYPE '
                             + str(corr_type) + ')')
     return
+
+
+def check_treemf_per_solve(args):
+    """
+    Checks of the treemf options of every treemf solve in --soltype-list. Each option can be one
+    value or a list with one entry per --soltype-list entry (submods.treemf.command.
+    treemf_solve_settings); the entries of the treemf solves are checked.
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    """
+    from submods.treemf.command import TREEMF_MODELS, TREEMF_PER_SOLVE, model_fits_delay, per_solve_list, \
+        treemf_solve_settings
+    nsolve = len(args['soltype_list'])
+    for key, default in TREEMF_PER_SOLVE.items():
+        try:
+            per_solve_list(args.get(key, default), nsolve, '--' + key.replace('_', '-'))
+        except ValueError as e:
+            raise Exception(str(e))
+
+    def number(a, key, i):
+        try:
+            if isinstance(a[key], bool):
+                raise ValueError
+            return float(a[key])
+        except (TypeError, ValueError):
+            raise Exception('--' + key.replace('_', '-') + ' for solve ' + str(i) + ' should be a number, got '
+                            + str(a[key]))
+
+    for i, soltype in enumerate(args['soltype_list']):
+        if soltype != 'treemf':
+            continue
+        a = treemf_solve_settings(args, i)
+        sol = ' for solve ' + str(i)
+        if a['treemf_model'] not in TREEMF_MODELS:
+            raise Exception('--treemf-model' + sol + ' (treemf) should be one of ' + ', '.join(TREEMF_MODELS)
+                            + ', got ' + a['treemf_model'])
+        for key in ('treemf_propagate', 'treemf_delayshare', 'treemf_offsetshare'):
+            if not isinstance(a[key], bool):
+                raise Exception('--' + key.replace('_', '-') + sol + ' should be True or False, got ' + str(a[key]))
+        for key in ('treemf_tecmax', 'treemf_tecsig100', 'treemf_propagate_tecsigma', 'treemf_propagate_delaysigma',
+                    'treemf_delaymax'):
+            if number(a, key, i) <= 0:
+                raise Exception('--' + key.replace('_', '-') + sol + ' should be > 0')
+        if a['treemf_delaysigma'] is not None and number(a, 'treemf_delaysigma', i) <= 0:
+            raise Exception('--treemf-delaysigma' + sol + ' should be > 0 or None')
+        if a['treemf_tecprior'] not in ('geometric', 'none'):
+            raise Exception("--treemf-tecprior" + sol + " should be 'geometric' or 'none', got " + a['treemf_tecprior'])
+        if a['treemf_bandpass'] not in ('none', 'measure') and not os.path.isfile(a['treemf_bandpass']):
+            raise Exception("--treemf-bandpass" + sol + " should be 'none', 'measure' or an existing file, got "
+                            + a['treemf_bandpass'])
+        if number(a, 'treemf_bandpass_intl', i) <= 0:
+            raise Exception('--treemf-bandpass-intl' + sol + ' should be > 0')
+        if number(a, 'treemf_bandpass_intl', i) != 1.0 and (a['treemf_bandpass'] in ('none', 'measure')
+                                                            or a['treemf_bandpass'].lower().endswith('.npz')):
+            raise Exception('--treemf-bandpass-intl' + sol + ' applies only to a text file in --treemf-bandpass')
+        if a['treemf_tec3_ddprofile'] not in ('bright', 'all'):
+            raise Exception("--treemf-tec3-ddprofile" + sol + " should be 'bright' or 'all', got "
+                            + a['treemf_tec3_ddprofile'])
+        # delay window centre and adaptation (not used by a model without a delay)
+        centre = str(a['treemf_delaycentre'])
+        if centre not in ('zero', 'track') and not os.path.exists(centre):
+            raise Exception("--treemf-delaycentre" + sol + " should be 'zero', 'track' or an existing h5parm, got "
+                            + centre)
+        if isinstance(a['treemf_delayadapt'], bool) or number(a, 'treemf_delayadapt', i) < 0 \
+                or number(a, 'treemf_delayadapt', i) != int(number(a, 'treemf_delayadapt', i)):
+            raise Exception('--treemf-delayadapt' + sol + ' should be a whole number >= 0')
+        if isinstance(a['treemf_delaytrack_fallback'], bool) or number(a, 'treemf_delaytrack_fallback', i) < 0 \
+                or number(a, 'treemf_delaytrack_fallback', i) != int(number(a, 'treemf_delaytrack_fallback', i)):
+            raise Exception('--treemf-delaytrack-fallback' + sol + ' should be a whole number >= 0')
+        if centre != 'zero' or a['treemf_delayadapt'] > 0:
+            if number(a, 'treemf_delaytrack_block', i) <= 0 or number(a, 'treemf_delaytrack_search', i) <= 0 \
+                    or number(a, 'treemf_delaytrack_maxstep', i) < 0 or number(a, 'treemf_delaytrack_tecwander', i) < 0 \
+                    or number(a, 'treemf_delaytrack_shortblock', i) < 0 or number(a, 'treemf_delaytrack_margin', i) <= 0 \
+                    or number(a, 'treemf_delaytrack_nodetime', i) < 0:
+                raise Exception('--treemf-delaytrack-block, --treemf-delaytrack-search and --treemf-delaytrack-margin' + sol
+                                + ' should be > 0, --treemf-delaytrack-maxstep, --treemf-delaytrack-tecwander and '
+                                '--treemf-delaytrack-shortblock and --treemf-delaytrack-nodetime >= 0')
+            if args.get('DDE', False):
+                raise Exception('--treemf-delaycentre and --treemf-delayadapt' + sol + ' are not supported with --DDE')
+        elif not model_fits_delay(a['treemf_model']):
+            given = per_solve_list(args.get('treemf_delaycentre', 'zero'), nsolve, '--treemf-delaycentre')[i]
+            if given not in (None, 'zero'):
+                get_logger().info('--treemf-delaycentre' + sol + ' is not used: model ' + a['treemf_model']
+                                  + ' has no delay')
+        # third-order term
+        tec3 = a['treemf_tec3']
+        if tec3 != 'auto':
+            try:
+                tec3ok = float(tec3) >= 0.0
+            except ValueError:
+                tec3ok = False
+            if not tec3ok:
+                raise Exception("--treemf-tec3" + sol + " should be 'auto' or a number >= 0 (MHz^2), got " + tec3)
+        if a['treemf_tec3_fof2file'] is not None:
+            if tec3 != 'auto':
+                raise Exception('--treemf-tec3-fof2file' + sol + ' needs --treemf-tec3 auto')
+            if not os.path.isfile(str(a['treemf_tec3_fof2file'])):
+                raise Exception('--treemf-tec3-fof2file ' + str(a['treemf_tec3_fof2file']) + ' does not exist')
+        if tec3 == 'auto' and (number(a, 'treemf_tec3_max', i) <= 0 or number(a, 'treemf_tec3_block', i) <= 0
+                               or number(a, 'treemf_tec3_maxstep', i) < 0):
+            raise Exception('--treemf-tec3-max and --treemf-tec3-block' + sol + ' should be > 0, '
+                            '--treemf-tec3-maxstep >= 0')
+    if args.get('DDE', False) and args.get('DDE_predict', 'WSCLEAN') != 'WSCLEAN':
+        # the direction-dependent treeMF solve reads the facet model data columns
+        raise Exception('soltype treemf with --DDE needs --DDE-predict=WSCLEAN (model data columns)')
 
 
 def check_mixed_telescope_options(args, telescopes):
@@ -1629,28 +1759,7 @@ def inputchecker(args, mslist):
                 raise Exception('smoothnessconstraint should be 0.0 for a tec/delay/faradayrotation-like solve')
 
     if 'treemf' in args['soltype_list']:
-        tec3 = str(args.get('treemf_tec3', '0')).strip().lower()
-        if tec3 != 'auto':
-            try:
-                tec3ok = float(tec3) >= 0.0
-            except ValueError:
-                tec3ok = False
-            if not tec3ok:
-                raise Exception("--treemf-tec3 should be 'auto' or a number >= 0 (MHz^2), got " + str(args['treemf_tec3']))
-        if args.get('treemf_tec3_fof2file') is not None:
-            if tec3 != 'auto':
-                raise Exception('--treemf-tec3-fof2file needs --treemf-tec3 auto')
-            if not os.path.isfile(args['treemf_tec3_fof2file']):
-                raise Exception('--treemf-tec3-fof2file ' + args['treemf_tec3_fof2file'] + ' does not exist')
-        if tec3 == 'auto' and (args['treemf_tec3_max'] <= 0 or args['treemf_tec3_block'] <= 0
-                               or args['treemf_tec3_maxstep'] < 0):
-            raise Exception('--treemf-tec3-max and --treemf-tec3-block should be > 0, --treemf-tec3-maxstep >= 0')
-        if args['DDE']:
-            # the direction-dependent treeMF solve reads the facet model data columns
-            if args['DDE_predict'] != 'WSCLEAN':
-                raise Exception('soltype treemf with --DDE needs --DDE-predict=WSCLEAN (model data columns)')
-            if str(args.get('treemf_delaycentre', 'zero')) != 'zero' or args.get('treemf_delayadapt', 0) > 0:
-                raise Exception('--treemf-delaycentre and --treemf-delayadapt are not supported with --DDE')
+        check_treemf_per_solve(args)
 
     for smoothnessconstraint in args['smoothnessconstraint_list']:
         if smoothnessconstraint < 0.0:

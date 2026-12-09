@@ -44,7 +44,7 @@ def create_losoto_beamcorparset(ms: str, refant: str = "CS003HBA0"):
     Path(parset).unlink(missing_ok=True)
 
     with open(parset, "w") as f:
-        f.write("pol = [XX,YY]\n")
+        f.write("pol = [XX,YY,RR,LL]\n")
         f.write("soltab = [sol000/*]\n\n\n")
 
         f.write("[plotphase]\n")
@@ -153,7 +153,7 @@ def create_losoto_fastphaseparset(
     Path(parset).unlink(missing_ok=True)
 
     with open(parset, "w") as f:
-        f.write("pol = [XX,YY]\n")
+        f.write("pol = [XX,YY,RR,LL]\n")
         f.write("soltab = [sol000/*]\n")
         f.write("Ncpu = 0\n\n\n")
 
@@ -253,12 +253,12 @@ def create_losoto_FRparset(
         f.write("[reset]\n")
         f.write("operation = RESET\n")
         f.write("soltab = sol000/phase000\n")
-        f.write("pol = YY\n")
+        f.write("pol = [YY,LL]\n")
         f.write("dataVal = 0.0\n\n\n")
 
         if not skip_solution_plotting:
             f.write("[plotphase]\n")
-            f.write("pol = [XX,YY]\n")
+            f.write("pol = [XX,YY,RR,LL]\n")
             f.write("operation = PLOT\n")
             f.write("soltab = [sol000/phase000]\n")
             f.write("axesInPlot = [time,freq]\n")
@@ -369,7 +369,7 @@ def create_losoto_FRparsetplotfit(
 
     with open(parset, "w") as f:
         f.write("[plotFRresult]\n")
-        f.write("pol = [XX,YY]\n")
+        f.write("pol = [XX,YY,RR,LL]\n")
         f.write("operation = PLOT\n")
         f.write("soltab = [sol000/phase000]\n")
         f.write("axesInPlot = [time,freq]\n")
@@ -416,7 +416,7 @@ def create_losoto_rotationparset(
     Path(parset).unlink(missing_ok=True)
 
     with open(parset, "w") as f:
-        f.write("pol = [XX,YY]\n")
+        f.write("pol = [XX,YY,RR,LL]\n")
         f.write("soltab = [sol000/*]\n")
         f.write("Ncpu = 0\n\n\n")
         f.write("[plotrotation]\n")
@@ -973,7 +973,7 @@ def create_losoto_flag_apgridparset(
                 f.write("[plotampXYYX]\n")
                 f.write("operation = PLOT\n")
                 f.write("soltab = [sol000/amplitude000]\n")
-                f.write("pol = [XY, YX]\n")
+                f.write("pol = [XY,YX,RL,LR]\n")
                 if onechannel:
                     f.write("axesInPlot = [time]\n")
                 if onetime:

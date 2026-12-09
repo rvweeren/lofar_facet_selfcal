@@ -37,6 +37,12 @@ treeMF keys (<step>.treemf.*):
   propagate_delaysigma  delay prior width around the propagated solution (ns, default 5)
   nchunk                with propagate: contiguous chunks solved in parallel (default numthreads);
                         the first interval of each chunk is solved cold
+  maxmem                memory cap in GB for the worker processes (default None). The processes
+                        run at the same time (at most numthreads) are limited to what fits in 80%
+                        of the memory available on the node (MemAvailable, the job's cgroup or
+                        SLURM limit, ulimit -v, maxmem). Jobs of 1 GB or more each run in their
+                        own process and are started as the memory on the node allows, re-read
+                        before every start, with the peak of the finished jobs as the measure
   tiecore               solve the core stations (CS*) as one station (default True): they share the
                         clock and see the same ionosphere, and at long-baseline uv cuts each of
                         them alone sees only a few partners; core stations already in an
@@ -45,9 +51,36 @@ treeMF keys (<step>.treemf.*):
                         is the tied core with tiecore; without core stations the most sensitive
                         within 100 km of the array centre) or 'sens' (the most sensitive)
   nsweep, T0            mean-field sweeps (30), start temperature (3)
-  tecstep               TEC grid step (TECU; default 0.005, or finer where a grid cell would move
+  tecstep               TEC grid step (TECU; default 0.01, or finer where a grid cell would move
                         the phase by more than 0.5 rad across the band: 0.5 / (K_TEC (1/nu_min -
-                        1/nu_max)) TECU, which matters below about 40 MHz)
+                        1/nu_max)) TECU, which matters below about 100 MHz; fr=tied and polalign
+                        start from 0.005)
+  nfft                  FFT length that sets the delay grid of the search: the delay bins are
+                        1 / (nfft x channel-block width) apart. Default 1024 where that is at
+                        least 6 bins per delay resolution element 1 / bandwidth (up to 170 channel
+                        blocks across the band), else 2048; fr=tied and polalign use 2048. At
+                        least twice the number of channel blocks across the band is always used.
+                        The search cost is proportional to the number of (TEC, delay) grid cells.
+                        Models without a free phase offset set their own finer grid
+  bandpass              'none' (default), 'measure' or a file: an amplitude template g per station
+                        and channel is multiplied into the model (V = g_p g_q M). 'measure': the
+                        template is measured from the data against the model in a pass over all
+                        intervals before the solve. A file: the .npz of an earlier measurement
+                        (e.g. on a calibrator or a longer stretch of data; stations matched by
+                        name, the frequencies interpolated, a station not in it gets the median),
+                        or a text file with the columns frequency (Hz) and amplitude, one curve
+                        for all stations, the international stations times bandpass_intl.
+                        The fit weights a channel by w |V| |M|, so a model column without the
+                        stations' bandpass and sensitivity (international stations have more
+                        collecting area) gives channels and stations with a low response too
+                        much weight; the template gives the optimal weights w |V|^2 and a model
+                        with the amplitude scale of the data. The measurement has no
+                        significance cut, so weak stations are not biased (submods.treemf.bandpass).
+                        The template used is written to <h5parm>.bandpass.npz. Not for the
+                        phase-difference models (rm, polalign), whose amplitude comes from the data
+  bandpass_intl         bandpass with a text file: factor of the international stations' amplitude
+                        (default 1; their collecting area relative to a Dutch station, about 2 in
+                        LBA when the Dutch stations use 48 of their 96 antennas)
   delaycentre           centre of each station's delay window (the bound delaymax applies around it):
                         'zero' (default), 'track' (from the data: a delay track per station over
                         the whole MS, see below) or an h5parm with delay000 (e.g. a previous solve,
@@ -58,8 +91,20 @@ treeMF keys (<step>.treemf.*):
                         width of the smoothing of the maps along TEC; default 0.1)
   delaytrack_block      track and delayadapt: block length (minutes, default 30)
   delaytrack_maxstep    track: largest change of the track between blocks (ns, default 15)
+  delaytrack_nodetime   track: shortest node of the delay-TEC maps (s, default 16; within the
+                        interval): sub-solutions shorter than that are joined for the track
+  delaytrack_shortblock track: short-block length (minutes, default 15; 0: off). A station whose
+                        short blocks set its delay (delaytrack_margin) gets the track through its
+                        short blocks, so that it can follow a fast drift of its delay
+  delaytrack_margin     track: log-likelihood margin of a decisive short block, its peak over the
+                        best delay more than 30 ns away (default 30); a station needs decisive
+                        short blocks in at least 60% of its short blocks with data
   delaytrack_nperm      track: shuffles of the permutation test (default 20; a station's track is
                         used only if it beats them all, else its centre stays 0)
+  delaytrack_fallback   track: rounds of the bound check (see delayadapt) for the stations whose
+                        track was rejected (default 2; 0: off), with at least 5 solutions at the
+                        window edge: at low S/N their delay can lie beyond the bound of a window
+                        centred at 0
   delayadapt            rounds of the bound check (default 0): where a station's solutions pile up at
                         one edge of its delay window within a block (at least delayadapt_frac of
                         them, default 0.1), the window there is moved by delaymax / 2 towards the
@@ -106,7 +151,8 @@ each direction is solved as a one-direction problem against the residual of the 
 D - sum over the other directions of g_p conj(g_q) M, in passes over the directions in order of
 model power (brightest first). solutions_per_direction has one entry per direction (or one for
 all), each dividing solint; the h5parm then has a dir axis on the finest solution-time grid, the
-coarser directions repeated. The models tec+phase+delay, tec+phase, tec+delay, tec,
+coarser directions repeated (as DP3: one solution per time slot when the largest entry is not a
+multiple of all the others, e.g. [3,2]). The models tec+phase+delay, tec+phase, tec+delay, tec,
 delay+phase and delay are supported; delaycentre and delayadapt are not. With tec3 one C3 per
 interval applies to all directions: a fixed value, or with 'auto' the C3 track (as above) from
 per-interval profiles of the solution at tec3_start; the intervals are then solved again at their
@@ -274,8 +320,25 @@ enter). The RM is per station, relative to the reference. Keys:
                         and block, from the residuals of all solutions in the block. The slow RM
                         absorbs what the tie and term 2 do not describe (map errors, a slowly
                         changing field)
-  fr_npass              tied: passes over all solutions with the tie (default 3); the first starts
-                        from a pass with a free RM, the slow RM is updated between the passes
+  fr_npass              tied: the most passes over all solutions with the tie (default 3); the
+                        first starts from a pass with a free RM, the slow RM is updated between the
+                        passes
+  fr_tol                tied: stop the passes when the slow-RM update moves the RR-LL phase by less
+                        than this (rad, the largest change over stations and blocks, at the lowest
+                        frequency; default 0.05; 0: always fr_npass passes). With fr_kappa=auto or
+                        tec3=auto the kappa factor and C3 must also be unchanged by the update
+  fr_slowsigma          tied: width (rad/m^2) of a Gaussian prior on the slow RM of each station
+                        relative to the reference, centred on term 2: a number, 'none' (flat) or
+                        'auto' (default: 0.02 with fr_term2=spinifex, none with fr_term2=none,
+                        where the slow RM also carries the part term 2 describes). It
+                        shrinks the first estimate (the median over the block of the free-pass RM
+                        minus the tie, by its uncertainty from the scatter) and enters each
+                        slow-RM update, where it also chooses between likelihood peaks: a
+                        station that the data do not constrain stays near term 2 instead of
+                        taking a noise peak
+  fr_warmstart          tied, one direction: each tied pass starts every interval from the previous
+                        pass's solution (hard sweeps only, without the mean-field start-up; default
+                        True)
   fr_applied            tied: an RM correction already in the data (for example from the
                         pipeline, or an earlier facetselfcal phase-difference solve) removes part of
                         the RM that the tie describes, so it must be added back: 'none' (default:
@@ -299,6 +362,8 @@ The tie holds while the geomagnetic field is quiet: during geomagnetic storms B_
 so kappa, can change faster than the IGRF field and the slow RM follow; use fr=free there.
 With delaycentre=track the delay track combines RR and LL into one coherent sum per station and
 interval, after taking out the RM (and an R - L phase) estimated from the model-free RR conj(LL).
+The track ties the core stations also with tiecore=False: each station's track uses its baselines
+to the whole core, which weak stations need.
 With tec3=auto the C3 track comes from profiles with a free RM before the first pass, and is
 updated between the tied passes; with fr_kappa=auto as well, C3 and the kappa factor are profiled
 together: with one direction a 2-D profile per interval (C3 x factor) on a window around the
@@ -321,14 +386,15 @@ import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from submods.treemf import bandpass as bpmod  # noqa: E402
 from submods.treemf import parset as ps  # noqa: E402
 from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps,  # noqa: E402
                                        to_intervals, viterbi)
 from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
 from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # noqa: E402
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
-from submods.treemf.h5out import (add_rotationmeasure, solution_times, write_h5parm,  # noqa: E402
-                                  write_h5parm_phase, write_h5parm_phasediff)
+from submods.treemf.h5out import (add_rotationmeasure, diagonal_pols, solution_times,  # noqa: E402
+                                  write_h5parm, write_h5parm_phase, write_h5parm_phasediff)
 from submods.treemf.msio import MsInfo, SnrTable, read_slots  # noqa: E402
 try:
     from submods.runtime_utils import allocated_cpu_count  # noqa: E402
@@ -341,7 +407,7 @@ except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python st
             return os.cpu_count() or 1
 from submods.treemf.prior import Prior, geometric_tec_sigma, geometry  # noqa: E402
 from submods.treemf.solver import (_empty_gains, _gains, _z, array_objective,  # noqa: E402
-                                   build_nodes, converge, node_snr, noise_var,
+                                   build_nodes, converge, node_snr, noise_var, noise_var_scaled,
                                    phasediff_amplitude, treemf)
 
 IGNORED = {"type", "solveralgorithm", "maxiter", "tolerance", "stepsize", "propagatesolutions",
@@ -356,10 +422,11 @@ MODELS = {"tec+phase+delay": (True, True, True), "tec+phase": (True, True, False
           "rm": (True, False, False), "rm+phase": (True, True, False),
           "polalign": (False, False, True), "polalign+phase": (False, True, True)}
 POLALIGN_DELAYMAX = 10.0  # ns: default delay bound of the polalign models
-TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
+TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
+                       nfft=None, bandpass="none", bandpass_intl=1.0,
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
                        rmextract_ionexpath="./IONEXdata/", rmextract_server="http://chapman.upc.es",
@@ -368,22 +435,281 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", delaymax=70.0, delaysigma=None, 
                        delaycentre="zero",
                        delaytrack_search=500.0, delaytrack_tecstep=0.02,
                        delaytrack_tecwander=0.1, delaytrack_block=30.0,
-                       delaytrack_maxstep=15.0,
-                       delaytrack_nperm=20, delayadapt=0, delayadapt_frac=0.1,
+                       delaytrack_maxstep=15.0, delaytrack_shortblock=15.0, delaytrack_margin=30.0,
+                       delaytrack_nodetime=16.0,
+                       delaytrack_nperm=20, delaytrack_fallback=2, delayadapt=0, delayadapt_frac=0.1,
                        tec3=0.0, tec3_max=40.0, tec3_step=2.5, tec3_block=15.0, tec3_maxstep=10.0,
                        tec3_start=10.0, tec3_fof2file=None, tec3_fof2factor=1.5,
                        tec3_fof2width=0.5, dirs=None, delayshare=True, offsetshare=False,
                        ddpasses=4, ddtol=1e-3, tec3_ddprofile="bright",
                        fr="none", fr_rmmax=0.5, fr_rmstep=None, fr_output="auto",
                        fr_kappa="spinifex", fr_kappafactor=1.0, fr_slowblock=30.0, fr_npass=3,
+                       fr_tol=0.05, fr_warmstart=True, fr_slowsigma="auto",
                        fr_term2="spinifex", fr_applied="none", fr_ionexdir="./IONEXdata/",
                        fr_ionexprefix="uqr", fr_ionexserver=None, fr_height=None,
                        fr_spinifex_step=300.0, fr_ddfree="shared", fr_kappamin=0.6,
                        fr_kappamax=1.4, fr_kappastep=0.05, fr_kappasigma=0.1)
 FR_MODES = ("none", "free", "tied")
+FR_SLOWSIGMA_AUTO = 0.02  # rad/m^2: fr_slowsigma=auto with fr_term2=spinifex
 
 # shared with the worker processes (set before forking)
 G = {}
+
+# Memory of a worker process, for the number of processes run at the same time. Measured peak
+# resident memory of one solution interval (HBA, 62 antennas, 240 channels, 4 correlations, 1 and
+# 13 directions, intervals of 4 and 16 slots): per direction about 13.5 MB per antenna plus about
+# 140 bytes per visibility (row x channel) of the interval, plus the parent process. Used until a
+# worker has reported its measured peak.
+MEM_BYTES_PER_ANT = 15e6
+MEM_BYTES_PER_VIS = 160
+# fraction of the memory available on the node that the worker processes may use together
+MEM_FRACTION = 0.8
+# from this expected memory per process on, every job runs in a new worker process: a process
+# that solves several intervals keeps part of the memory of the earlier ones (13 directions:
+# 14 GB for one interval, 18 GB for two)
+MEM_FRESH_BYTES = 1e9
+
+
+def _available_memory(maxmem_gb):
+    """(bytes available to this process and its workers or None, limiting source)."""
+    try:
+        from submods.wsclean_memory import available_memory
+        avail, _, limiting = available_memory(maxmem_gb)
+        return avail, limiting
+    except ImportError:
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        avail = int(line.split()[1]) * 1024
+                        if maxmem_gb is not None:
+                            return min(avail, int(maxmem_gb * 1e9)), "treemf.maxmem"
+                        return avail, "node MemAvailable"
+        except (OSError, ValueError):
+            pass
+    return (None if maxmem_gb is None else int(maxmem_gb * 1e9)), "treemf.maxmem"
+
+
+def _own_rss():
+    """Resident memory of this process in bytes (0 if unknown)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def worker_memory(label):
+    """
+    Expected peak memory (bytes) of one worker process of the pool `label`: 1.1 x the largest
+    peak measured in an earlier pool with that label, else the estimate from the largest
+    interval (visibilities x directions x polarisations) plus this process (shared after the
+    fork, but counted in each worker's resident memory). (bytes, 'measured' or 'estimated').
+    """
+    measured = G.get("worker_peak", {}).get(label.split(" (")[0])
+    if measured:
+        return int(1.1 * measured), "measured"
+    c, S = G["c"], G["S"]
+    tm = c["treemf"]
+    npol = 2 if tm.get("fr", "none") != "none" else 1
+    ndir = max(1, c.get("ndir", 1))
+    est = _own_rss() + ndir * npol * (MEM_BYTES_PER_ANT * S.get("nant", 1)
+                                      + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
+    return int(est), "estimated"
+
+
+def pool_size(njobs, label):
+    """
+    Number of worker processes for njobs jobs: numthreads, at most njobs, and at most as many
+    as fit in MEM_FRACTION of the memory available on the node (MemAvailable, the job's cgroup
+    or SLURM limit, treemf.maxmem) at worker_memory(label) each; at least 1. Returns (number of
+    processes, expected bytes per process).
+    """
+    c = G["c"]
+    want = max(1, min(c["nproc"], njobs))
+    per, how = worker_memory(label)
+    if want == 1:
+        return 1, per
+    avail, limiting = _available_memory(c["treemf"]["maxmem"])
+    if avail is None:
+        return want, per
+    n = max(1, min(want, int(MEM_FRACTION * avail // max(per, 1))))
+    key = label.split(" (")[0]
+    if G.get("mem_reported", {}).get(key) != n:
+        G.setdefault("mem_reported", {})[key] = n
+        print(f"memory ({label}): {avail / 1e9:.1f} GB available ({limiting}), {how} {per / 1e9:.2f} GB "
+              f"per process: {n} processes" + (f" (numthreads {c['nproc']})" if n < want else ""),
+              flush=True)
+        if per > MEM_FRACTION * avail:
+            print(f"WARNING: one process ({per / 1e9:.1f} GB) may not fit in the available memory; "
+                  f"use a shorter solint, fewer directions or a node with more memory", flush=True)
+    return n, per
+
+
+def _tracked_call(job):
+    """Worker: G['pool_fun'](job) and the peak resident memory of this process (bytes)."""
+    import resource
+    res = G["pool_fun"](job)
+    return res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def _run_job(fun, idx, job, q):
+    """Child process of _scheduled_map: put (idx, ok, result or traceback, peak memory) on q."""
+    import resource
+    import traceback
+    try:
+        res = fun(job)
+        q.put((idx, True, res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024))
+    except BaseException:
+        q.put((idx, False, traceback.format_exc(), 0))
+
+
+def _proc_rss(pid):
+    """Resident memory of process pid in bytes (0 if it has ended)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
+    """
+    parallel_map for jobs of MEM_FRESH_BYTES or more: every job in its own forked process, at
+    most nmax at a time. A job is started only when (1) the running jobs (each its expected peak
+    or its current memory, whichever is larger) and the new one fit in MEM_FRACTION of the memory
+    available at the start (node, cgroup, SLURM, ulimit, treemf.maxmem), and (2) the memory
+    available on the node at that moment (re-read before every start) covers the expected peak of
+    the new job, the growth still expected of the running ones and a reserve of 1 - MEM_FRACTION.
+    The expected peak is the estimate until a job has finished, then 1.1 x the largest measured
+    peak. When the available memory still drops below half the reserve, or the running jobs use
+    more than was available at the start, the job started last is stopped and run again later,
+    with fewer jobs at a time. A job killed by the system (out of memory) is run again once, with
+    fewer jobs at a time; a second kill is an error.
+    """
+    import queue
+    c = G["c"]
+    maxmem = c["treemf"]["maxmem"]
+    key = label.split(" (")[0]
+    peaks = G.setdefault("worker_peak", {})
+    ctx = mp.get_context("fork")
+    q = ctx.Queue()
+    avail0, _ = _available_memory(maxmem)
+    budget = None if avail0 is None else MEM_FRACTION * avail0  # for all running jobs together
+    reserve = None if avail0 is None else (1 - MEM_FRACTION) * avail0
+    pending = list(range(len(jobs)))[::-1]  # pop() takes the first job
+    running, order, done, killed = {}, [], {}, {}
+    nout, most, limit = 0, 0, nmax
+    try:
+        while pending or running:
+            while pending and len(running) < limit:
+                if running and budget is not None:
+                    rss = [_proc_rss(p.pid) for p in running.values()]
+                    # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
+                    # memory of the running jobs; the memory available now covers other programs
+                    if sum(max(expected, r) for r in rss) + expected > budget:
+                        break
+                    avail, _ = _available_memory(maxmem)
+                    growth = sum(max(0, expected - r) for r in rss)
+                    if avail is not None and avail - growth - expected < reserve:
+                        break
+                idx = pending.pop()
+                p = ctx.Process(target=_run_job, args=(fun, idx, jobs[idx], q))
+                p.start()
+                running[idx] = p
+                order.append(idx)
+                most = max(most, len(running))
+            try:
+                idx, ok, res, rss = q.get(timeout=1.0)
+            except queue.Empty:
+                for idx, p in list(running.items()):
+                    if p.exitcode is None or p.exitcode == 0:
+                        continue  # running, or finished with its result still on the way
+                    running.pop(idx)
+                    order.remove(idx)
+                    if p.exitcode == -9 and not killed.get(idx):
+                        killed[idx] = True
+                        pending.append(idx)
+                        limit = max(1, len(running))
+                        print(f"WARNING: memory ({label}): a process was killed by the system (out of "
+                              f"memory); its job runs again later, at most {limit} at a time", flush=True)
+                    else:
+                        raise RuntimeError(f"treeMF worker ({label}, job {idx}) ended with exit code "
+                                           f"{p.exitcode}" + (" (killed twice, probably out of memory: use "
+                                                              "a node with more memory or "
+                                                              "--max-memory-GB)" if p.exitcode == -9 else ""))
+                if reserve is not None and len(running) > 1:
+                    avail, _ = _available_memory(maxmem)
+                    used = sum(_proc_rss(p.pid) for p in running.values())
+                    if (avail is not None and avail < 0.5 * reserve) or used > avail0:
+                        idx = order.pop()
+                        p = running.pop(idx)
+                        p.terminate()
+                        p.join()
+                        pending.append(idx)
+                        limit = max(1, len(running))
+                        print(f"WARNING: memory ({label}): {avail / 1e9:.1f} GB left; stopped a job to run it "
+                              f"again later, at most {limit} at a time", flush=True)
+                continue
+            p = running.pop(idx)
+            order.remove(idx)
+            p.join()
+            if not ok:
+                raise RuntimeError(f"treeMF worker ({label}, job {idx}) failed:\n{res}")
+            peaks[key] = max(peaks.get(key, 0), rss)
+            expected = int(1.1 * peaks[key])
+            if ordered:
+                done[idx] = res
+                while nout in done:
+                    yield done.pop(nout)
+                    nout += 1
+            else:
+                yield res
+    finally:
+        for p in running.values():
+            p.terminate()
+            p.join()
+        q.close()
+    print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process, at most {most} at a time",
+          flush=True)
+
+
+def parallel_map(fun, jobs, label, ordered=False, chunksize=1):
+    """
+    fun(job) for every job, in worker processes (forked, so fun and the data in G are shared),
+    as many as pool_size allows: yields the results (in job order with ordered, else as they
+    finish). With MEM_FRESH_BYTES or more per process each job runs in its own process (also
+    with one process), so the memory of a job is returned before the next starts, and jobs are
+    started as the memory on the node allows (_scheduled_map). Records the largest peak memory
+    per process under label.
+    """
+    jobs = list(jobs)
+    nproc, per = pool_size(len(jobs), label)
+    fresh = per >= MEM_FRESH_BYTES
+    if len(jobs) == 0 or (nproc <= 1 and (len(jobs) == 1 or not fresh)):
+        for j in jobs:
+            yield fun(j)
+        return
+    if fresh:
+        chunks = [jobs[k:k + chunksize] for k in range(0, len(jobs), chunksize)]
+        nmax = max(1, min(G["c"]["nproc"], len(chunks)))
+        for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], chunks, label, nmax, per, ordered):
+            yield from out
+        return
+    G["pool_fun"] = fun
+    peak = G.setdefault("worker_peak", {})
+    with mp.get_context("fork").Pool(nproc) as pool:
+        it = (pool.imap if ordered else pool.imap_unordered)(_tracked_call, jobs, chunksize=chunksize)
+        for res, rss in it:
+            key = label.split(" (")[0]  # the same for every pass ("profiles (update 2)")
+            peak[key] = max(peak.get(key, 0), rss)
+            yield res
 
 
 def as_bool(v):
@@ -454,19 +780,25 @@ def configure(kv):
               "rmextract_sign", "propagate_rmsigma", "delaytrack_search", "delaytrack_tecstep",
               "delaytrack_tecwander",
               "delaytrack_block",
-              "delaytrack_maxstep", "delayadapt_frac", "tec3_max", "tec3_step", "tec3_block",
+              "delaytrack_maxstep", "delaytrack_shortblock", "delaytrack_margin", "delaytrack_nodetime", "delayadapt_frac", "tec3_max", "tec3_step", "tec3_block",
               "tec3_maxstep", "tec3_start", "tec3_fof2factor", "tec3_fof2width"):
         tm[k] = float(tm[k])
     tm["delaytrack_nperm"] = int(tm["delaytrack_nperm"])
+    tm["delaytrack_fallback"] = int(tm["delaytrack_fallback"])
     tm["delayshare"] = as_bool(tm["delayshare"])
     tm["offsetshare"] = as_bool(tm["offsetshare"])
     tm["ddpasses"] = int(tm["ddpasses"])
     tm["ddtol"] = float(tm["ddtol"])
     tm["dirs"] = parse_dirs(tm["dirs"], len(cols))
     tm["delayadapt"] = int(tm["delayadapt"])
-    for k in ("delaysigma", "priorcal", "rmstep", "offsetsigma", "tecstep"):
+    for k in ("delaysigma", "priorcal", "rmstep", "offsetsigma", "tecstep", "maxmem"):
         tm[k] = None if tm[k] in (None, "", "None", "none") else float(tm[k])
+    if tm["maxmem"] is not None and tm["maxmem"] <= 0:
+        raise ValueError("treemf.maxmem must be > 0 (GB)")
     tm["nsweep"] = int(tm["nsweep"])
+    tm["nfft"] = None if tm["nfft"] in (None, "", "None", "none", "auto") else int(tm["nfft"])
+    if tm["nfft"] is not None and tm["nfft"] < 2:
+        raise ValueError("treemf.nfft must be at least 2")
     tm["propagate"] = as_bool(tm["propagate"])
     tm["tiecore"] = as_bool(tm["tiecore"])
     tm["pdiffmodel"] = as_bool(tm["pdiffmodel"])
@@ -518,6 +850,24 @@ def configure(kv):
         if tm["delaycentre"] not in ("zero", "track") and not os.path.exists(tm["delaycentre"]):
             raise ValueError(f"treemf.delaycentre must be 'zero', 'track' or an existing h5parm, "
                              f"got {tm['delaycentre']}")
+        if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0 \
+                or tm["delaytrack_fallback"] < 0:
+            raise ValueError("treemf.delaytrack_shortblock, treemf.delaytrack_nodetime and "
+                             "treemf.delaytrack_fallback must be >= 0 and treemf.delaytrack_margin > 0")
+    tm["bandpass"] = str(tm["bandpass"]).strip()
+    if tm["bandpass"].lower() in ("none", "measure"):
+        tm["bandpass"] = tm["bandpass"].lower()
+    elif not os.path.isfile(tm["bandpass"]):
+        raise ValueError(f"treemf.bandpass must be 'none', 'measure' or an existing file, got {tm['bandpass']}")
+    tm["bandpass_intl"] = float(tm["bandpass_intl"])
+    if tm["bandpass_intl"] <= 0:
+        raise ValueError("treemf.bandpass_intl must be > 0")
+    if tm["bandpass_intl"] != 1.0 and (tm["bandpass"] in ("none", "measure")
+                                       or tm["bandpass"].lower().endswith(".npz")):
+        raise ValueError("treemf.bandpass_intl applies only to a text file in treemf.bandpass")
+    if tm["bandpass"] != "none" and tm["kind"] != "tec":
+        raise ValueError("treemf.bandpass applies to fits against a model column, not to the rm and "
+                         "polalign models (their amplitude comes from the data)")
     tm["minsnr"] = "auto" if str(tm["minsnr"]).lower() == "auto" else float(tm["minsnr"])
     tm["tec3"] = "auto" if str(tm["tec3"]).strip().lower() == "auto" else float(tm["tec3"])
     tm["tec3_fof2file"] = None if tm["tec3_fof2file"] in (None, "", "None", "none") else tm["tec3_fof2file"]
@@ -592,8 +942,9 @@ def configure_fr(tm, ndir):
     if tm["fr"] not in FR_MODES:
         raise ValueError(f"treemf.fr must be one of {', '.join(FR_MODES)}, got {tm['fr']}")
     for k in ("fr_rmmax", "fr_kappafactor", "fr_slowblock", "fr_spinifex_step", "fr_kappamin",
-              "fr_kappamax", "fr_kappastep"):
+              "fr_kappamax", "fr_kappastep", "fr_tol"):
         tm[k] = float(tm[k])
+    tm["fr_warmstart"] = as_bool(tm["fr_warmstart"])
     tm["fr_kappasigma"] = None if tm["fr_kappasigma"] in (None, "", "None", "none") else float(tm["fr_kappasigma"])
     tm["fr_npass"] = int(tm["fr_npass"])
     for k in ("fr_rmstep", "fr_height"):
@@ -621,6 +972,15 @@ def configure_fr(tm, ndir):
     tm["fr_term2"] = str(tm["fr_term2"]).strip().lower()
     if tm["fr_term2"] not in ("spinifex", "none"):
         raise ValueError(f"treemf.fr_term2 must be 'spinifex' or 'none', got {tm['fr_term2']}")
+    ss = str(tm["fr_slowsigma"]).strip().lower()
+    if ss in ("", "none"):
+        tm["fr_slowsigma"] = None
+    elif ss == "auto":
+        tm["fr_slowsigma"] = FR_SLOWSIGMA_AUTO if tm["fr_term2"] == "spinifex" else None
+    else:
+        tm["fr_slowsigma"] = float(ss)
+        if tm["fr_slowsigma"] <= 0:
+            raise ValueError(f"treemf.fr_slowsigma must be > 0, 'none' or 'auto', got {ss}")
     app = tm["fr_applied"]
     if isinstance(app, str) and app.strip().lower() in ("none", "spinifex", ""):
         tm["fr_applied"] = app.strip().lower() or "none"
@@ -657,6 +1017,26 @@ def configure_fr(tm, ndir):
                              "file with stec (or set fr_term2=none)")
 
 
+def default_grid(tm, nu_blk):
+    """The TEC grid step (TECU) and the FFT length of the delay grid of the search, for the keys
+    treemf.tecstep and treemf.nfft that are not set.
+
+    The search only has to give the refinement a start inside the right peak, but a peak that
+    falls between grid cells is seen lower than it is, which costs correct solutions at the lowest
+    S/N. A TEC cell therefore moves the phase by at most 0.5 rad across the band and is at most
+    0.01 TECU, and the delay grid has 1024 bins where that is at least 6 bins per delay resolution
+    element 1 / bandwidth, else 2048. The tied Faraday rotation solve, which feeds each pass with
+    the fits of the one before it, and the polalign models keep the finer grid (0.005 TECU at
+    most, 2048 bins)."""
+    fine = tm["fr"] == "tied" or tm["kind"] == "polalign"
+    tecstep = 0.005 if fine else 0.01
+    nspan = 1
+    if len(nu_blk) > 1:
+        tecstep = min(tecstep, 0.5 / (K_TEC * (1 / nu_blk[0] - 1 / nu_blk[-1])))
+        nspan = int(np.rint((nu_blk[-1] - nu_blk[0]) / np.median(np.diff(nu_blk)))) + 1
+    return tecstep, 2048 if fine or 6 * nspan > 1024 else 1024
+
+
 def setup(c):
     """Metadata, channel blocks, node layout and the fitter."""
     info = MsInfo(c["ms"], c["startchan"], c["msnchan"], c["starttimeslot"], c["ntimes"])
@@ -666,10 +1046,16 @@ def setup(c):
         raise ValueError("treemf.pdifflag applies to the phase-difference fits, not to treemf.fr")
     if c["treemf"]["pdifflag"] and solint < 2:
         raise ValueError("treemf.pdifflag pairs adjacent time slots: it needs solint >= 2")
-    nsub = c["nsub"] if c["ndir"] == 1 else max(c["nsubs"])
+    nsub_max = c["nsub"] if c["ndir"] == 1 else max(c["nsubs"])
     for n in c["nsubs"]:
         if solint % n:
             raise ValueError(f"solutions_per_direction {n} must divide solint {solint}")
+    # sub-solutions per interval in the h5parm: as DP3 (SolutionResampler), the largest
+    # solutions_per_direction if it is a multiple of all of them, else one per time slot, so that
+    # every h5parm time cell lies within one sub-solution of every direction
+    nsub = nsub_max
+    if c["ndir"] > 1 and any(nsub_max % n for n in c["nsubs"]):
+        nsub = solint
     nch = len(info.nu)
     # as DP3: nchan 0 (or more than the channels) is one block, else floor(nch / nchan) blocks
     # with the leftover channels spread over them
@@ -680,8 +1066,8 @@ def setup(c):
         raise ValueError(f"at least 3 channel blocks are needed for the fit, got {nblk}")
     factors = np.array(ps.value_per_station(c["aaf"], info.names, 1, int)) if c["aaf"] else \
         np.ones(nant, int)
-    if np.any(factors > nsub) or np.any(factors < 1):
-        raise ValueError(f"antenna averaging factors must be in 1..{nsub} (solutions_per_direction)")
+    if np.any(factors > nsub_max) or np.any(factors < 1):
+        raise ValueError(f"antenna averaging factors must be in 1..{nsub_max} (solutions_per_direction)")
     group_of = np.arange(nant)
     if c["antcon"].strip("[] "):
         for gi, grp in enumerate(ps.antenna_groups(c["antcon"])):
@@ -706,20 +1092,18 @@ def setup(c):
         fitter = FftFitter(nu_blk, tec_range=tm["rmmax"], tec_step=tm["rmstep"], delay_max=0.0,
                            fit_tec=fit_tec, fit_offset=fit_offset, fit_delay=False, kind="rm")
     else:
-        tecstep = tm["tecstep"]
-        if tecstep is None:
-            # 0.005 TECU, or finer where a cell would move the phase by more than 0.5 rad across
-            # the band (decameter wavelengths)
-            tecstep = min(0.005, 0.5 / (K_TEC * (1 / nu_blk[0] - 1 / nu_blk[-1])))
-        tm["tecstep_used"] = tecstep
+        tecstep, nfft = default_grid(tm, nu_blk)
+        tecstep = tecstep if tm["tecstep"] is None else tm["tecstep"]
+        nfft = nfft if tm["nfft"] is None else tm["nfft"]
+        tm["tecstep_used"], tm["nfft_used"] = tecstep, nfft
         if tm["fr"] != "none":
             # pass 0 of a tied solve is free; solve_interval sets the mode and the per-antenna terms
             fitter = FrFitter(nu_blk, mode="free", rmmax=tm["fr_rmmax"], rmstep=tm["fr_rmstep"],
-                              tec_range=tm["tecmax"], tec_step=tecstep,
+                              tec_range=tm["tecmax"], tec_step=tecstep, nfft=nfft,
                               delay_max=tm["delaymax"] * 1e-9, fit_tec=fit_tec,
                               fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
         else:
-            fitter = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tecstep,
+            fitter = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tecstep, nfft=nfft,
                                delay_max=tm["delaymax"] * 1e-9, fit_tec=fit_tec,
                                fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     minsnr = None
@@ -750,6 +1134,10 @@ def setup(c):
                          fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     # time blocks of the delay track and the bound check
     block_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["delaytrack_block"])).astype(int)
+    short_of = None
+    if tm["delaytrack_shortblock"] > 0:
+        short_of = np.floor(np.arange(nint) * solint * info.dt
+                            / (60 * tm["delaytrack_shortblock"])).astype(int)
     c3_block_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["tec3_block"])).astype(int)
     fitter_sh, dirs = None, None
     if c["ndir"] > 1:
@@ -758,7 +1146,7 @@ def setup(c):
         if tm["delayshare_used"] or tm["offsetshare_used"]:
             # the per-direction fits with the shared terms fixed per antenna (the delay as the
             # window centre, the offset as the fixed offset): the model without them
-            kw = dict(tec_range=tm["tecmax"], tec_step=tm["tecstep_used"],
+            kw = dict(tec_range=tm["tecmax"], tec_step=tm["tecstep_used"], nfft=tm["nfft_used"],
                       delay_max=0.0 if tm["delayshare_used"] else tm["delaymax"] * 1e-9,
                       fit_tec=fit_tec, fit_offset=fit_offset and not tm["offsetshare_used"],
                       fit_delay=fit_delay and not tm["delayshare_used"], c3=c3_start(tm))
@@ -767,19 +1155,22 @@ def setup(c):
                                      **kw)
             else:
                 fitter_sh = FftFitter(nu_blk, **kw)
-        if tm["fr"] != "none":
-            # tied: one kernel pair per antenna and direction (eta differs per direction)
-            for f in (fitter, fitter_sh):
-                if f is not None:
-                    f.reserve_kernels(nant * c["ndir"] + 1)
         dirs = tm["dirs"]
         if dirs is None:
             print("WARNING: no treemf.dirs: the phase centre is used as the coordinates of all "
                   "directions (h5parm source table and TEC prior geometry)")
             dirs = np.tile(np.asarray(info.pdir, float), (c["ndir"], 1))
+    if tm["fr"] != "none":
+        # tied: one kernel pair per antenna and direction (eta differs per direction)
+        for f in (fitter, fitter_sh):
+            if f is not None:
+                f.reserve_kernels(nant * c["ndir"] + 1)
+    sl = info.slot[(info.slot >= 0) & (info.slot < info.nslot)]
+    interval_vis = int(np.bincount(sl // solint).max()) * len(info.nu) if len(sl) else 0
     return dict(info=info, nant=nant, solint=solint, nsub=nsub, blocks=blocks, nu_blk=nu_blk,
                 factors=factors, group_of=group_of, fitter=fitter, wide=wide, block_of=block_of,
-                nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs)
+                short_of=short_of, nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
+                interval_vis=interval_vis)
 
 
 def c3_start(tm):
@@ -806,6 +1197,8 @@ def prepare(i):
                        pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none", snrtab=G.get("snrtab"),
                        pdiff_lag=tm["pdifflag"])
     slots += [None] * (solint - len(slots))
+    if G.get("bp") is not None:
+        bpmod.apply(slots, G["bp"])
     alpha = None
     if pd:
         # model-free: the signal amplitude of the phase difference from the data, as the model
@@ -850,7 +1243,11 @@ def prepare(i):
         pass  # no TEC in the model
     elif tm["tecprior"] == "geometric":
         tec_sig = geometric_tec_sigma(geo, ref, tm["tecsig100"], tm["tecsigmin"], None, tm["priorcal"])
-    P.update(ref=ref, sig2=noise_var(slots), tec_mu=tec_mu, tec_sig=tec_sig)
+    # phase-difference fits: model amplitude alpha measured from the data, so |d|^2 - |m|^2 is the
+    # noise; fits against a model column: residual after fitting the model times a complex
+    # scale and slope per baseline and 8 channels (any amplitude scale of the model)
+    P.update(ref=ref, sig2=noise_var(slots) if pd else noise_var_scaled(slots), tec_mu=tec_mu,
+             tec_sig=tec_sig)
     return P
 
 
@@ -886,7 +1283,14 @@ def solve_interval(i, prev):
         keep = fr_interval_terms(i, ref)
     prior, cen = interval_prior(i, P, prev)
     ref_nodes = sorted(set(prob["node_of"][:, ref]))
-    params, nsw = treemf(prob, ref_nodes, fitter, sig2, prior, tm["nsweep"], tm["T0"])
+    # tied passes: start from the previous pass's solution of the interval (fr_warmstart)
+    p0 = G["fr_p0"][i] if G.get("fr_p0") is not None and G.get("fr_mode") == "tied" else None
+    if p0 is not None and p0.shape == (len(nodes), fitter.npar):
+        p0 = p0.copy()
+        p0[:, 3] = 0.0  # the tied RM follows from the TEC and the RM centre
+        params, nsw = converge(prob, p0, set(ref_nodes), fitter, prior)
+    else:
+        params, nsw = treemf(prob, ref_nodes, fitter, sig2, prior, tm["nsweep"], tm["T0"])
     ndet = 0
     if tm["kind"] in ("rm", "polalign") and tm["minsnr"] != 0:
         thr = S["minsnr"] if tm["minsnr"] == "auto" else tm["minsnr"]
@@ -905,6 +1309,7 @@ def solve_interval(i, prev):
         out["rm"] = np.zeros((nsub, nant))
         if G.get("fr_mode") == "tied":
             out["sums"] = fr_slow_sums(prob, params, fitter, ref_nodes, keep, nant)
+            out["sig2"] = sig2
     for s in range(nsub):
         k = prob["node_of"][s * solint // nsub]
         out["tec"][s], out["phase"][s], out["delay"][s] = tec[k], off[k], dl[k]
@@ -914,6 +1319,8 @@ def solve_interval(i, prev):
         out["detected"][s] = [kk not in weak for kk in k]
     out.update(ref=ref, sweeps=nsw, last=(out["tec"][-1].copy(), out["delay"][-1].copy(),
                                           out["weight"][-1] > 0))
+    if fr:
+        out["params"] = params
     if cen is not None:
         out["centre"] = cen
     out["seconds"] = time.time() - t0
@@ -1049,6 +1456,8 @@ def dd_problem(i, prev):
     slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], c["modelcolumns"],
                        c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], fr=fr)
     slots += [None] * (solint - len(slots))
+    if G.get("bp") is not None:
+        bpmod.apply(slots, G["bp"])
     # sensitivity per antenna over all directions, counted on the first antenna of its group (as
     # the nodes of build_nodes), for the reference
     group_of = S["group_of"]
@@ -1350,19 +1759,11 @@ def c3_track(t_start):
     tm, nint = c["treemf"], S["nint"]
     grid = c3_grid(tm)
     prof = np.full((nint, len(grid)), np.nan)
-    nproc = max(1, min(c["nproc"], nint))
-    if nproc > 1:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for k, (i, p) in enumerate(pool.imap_unordered(c3_profile_interval, range(nint))):
-                if p is not None:
-                    prof[i] = p
-                if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
-                    print(f"  {k + 1}/{nint} C3 profiles done ({time.time() - t_start:.0f} s)", flush=True)
-    else:
-        for i in range(nint):
-            p = c3_profile_interval(i)[1]
-            if p is not None:
-                prof[i] = p
+    for k, (i, p) in enumerate(parallel_map(c3_profile_interval, range(nint), "C3 profiles")):
+        if p is not None:
+            prof[i] = p
+        if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
+            print(f"  {k + 1}/{nint} C3 profiles done ({time.time() - t_start:.0f} s)", flush=True)
     return c3_select(prof, t_start)
 
 
@@ -1428,22 +1829,64 @@ def c3_select(prof, t_start, verbose=True):
                         prior_mean=pmean, prior_sigma=psig)
 
 
+def track_prob(P):
+    """
+    Nodes of interval P for the delay track, when they differ from the solve's: (prob, ref), or
+    None.
+    - The core stations tied (as tiecore) when they are solved separately and the reference is a
+      core station: each station's track then uses its baselines to the whole core, not to one
+      core station, and the reference is the same core station in every interval.
+    - Each station's node at least delaytrack_nodetime long (within the interval): at low S/N a
+      station's coherent sum over a longer node sets the delay better than the sum of the maps of
+      shorter nodes, each with its own TEC (sub-solutions shorter than that, e.g. with
+      solutions_per_direction).
+    """
+    S, tm = G["S"], G["c"]["treemf"]
+    nant, names, group_of = S["nant"], S["info"].names, S["group_of"]
+    g, f, ref = group_of.copy(), S["factors"].copy(), P["ref"]
+    core = [a for a in range(nant) if names[a].startswith("CS") and group_of[a] == a]
+    tie = not tm["tiecore"] and len(core) >= 2 and P["ref"] in core
+    if tie:
+        sens_ant = np.zeros(nant)
+        for nd in P["prob"]["nodes"]:
+            sens_ant[nd["ant"]] += nd["sens"]
+        g[core] = 2 * nant
+        f[core] = f[core].min()
+        ref = min(a for a in core if sens_ant[a] > 0)
+    sub = S["info"].dt * S["solint"] / S["nsub"]
+    fmin = int(min(S["nsub"], max(1, np.floor(tm["delaytrack_nodetime"] / sub + 1e-6))))
+    coarse = np.any(f < fmin)
+    f = np.maximum(f, fmin)
+    if not tie and not coarse:
+        return None
+    prob = build_nodes(P["slots"], nant, S["solint"], S["nsub"], f, g, S["blocks"])
+    nfree = sum(S["fitter"].free) + int(G.get("fr_mode") == "free")
+    for nd in prob["nodes"]:
+        if 0 < nd["nblk"] < nfree:
+            nd["sens"] = 0.0
+    return prob, ref
+
+
 def profile_interval(i):
-    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference."""
+    """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference,
+    on the nodes of track_prob."""
     S = G["S"]
     P = prepare(i)
     if P["ref"] < 0:
         return i, -1, None, None
-    ref, wide = P["ref"], S["wide"]
+    ref, wide, prob = P["ref"], S["wide"], P["prob"]
+    tp = track_prob(P)
+    if tp is not None:
+        prob, ref = tp
     prior = Prior(S["nant"], ref, P["sig2"], S["nu_blk"][0], P["tec_mu"], P["tec_sig"],
                   scale=wide.scale)
-    ref_nodes = sorted(set(P["prob"]["node_of"][:, ref]))
+    ref_nodes = sorted(set(prob["node_of"][:, ref]))
     tm = G["c"]["treemf"]
     fr = None
     if tm["fr"] != "none":
         f = S["fitter"]
         fr = (f.lam2, tm["fr_rmmax"], f.rmstep)
-    return (i, ref) + interval_maps(P["prob"], ref_nodes, wide, P["sig2"], prior, S["nant"],
+    return (i, ref) + interval_maps(prob, ref_nodes, wide, P["sig2"], prior, S["nant"],
                                     tm["delaytrack_tecwander"], fr)
 
 
@@ -1715,16 +2158,10 @@ def fr_map_intervals(fun, label, t_start):
     """fun(i) -> (i, value) over all intervals, in parallel: list of values (None without)."""
     c, nint = G["c"], G["S"]["nint"]
     out = [None] * nint
-    nproc = max(1, min(c["nproc"], nint))
-    if nproc > 1:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for k, (i, v) in enumerate(pool.imap_unordered(fun, range(nint))):
-                out[i] = v
-                if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
-                    print(f"  {k + 1}/{nint} {label} done ({time.time() - t_start:.0f} s)", flush=True)
-    else:
-        for i in range(nint):
-            out[i] = fun(i)[1]
+    for k, (i, v) in enumerate(parallel_map(fun, range(nint), label)):
+        out[i] = v
+        if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
+            print(f"  {k + 1}/{nint} {label} done ({time.time() - t_start:.0f} s)", flush=True)
     return out
 
 
@@ -1877,7 +2314,14 @@ def fr_run(t_start, frinfo):
         s0, w0 = np.concatenate(s0), np.concatenate(w0)
         for a in range(nant):
             if a != ref and w0[:, a].any():
-                Sb[b, a] = np.median(s0[w0[:, a], a])
+                v = s0[w0[:, a], a]
+                Sb[b, a] = np.median(v)
+                if tm["fr_slowsigma"] is not None:
+                    # shrink to term 2 by the prior and the uncertainty of the median (its scatter;
+                    # the values of the sub-solutions of an interval are not independent)
+                    nind = max(1, len(v) // max(1, S["nsub"]))
+                    sm2 = (1.2533 * 1.4826 * np.median(np.abs(v - Sb[b, a]))) ** 2 / nind
+                    Sb[b, a] *= tm["fr_slowsigma"] ** 2 / (tm["fr_slowsigma"] ** 2 + sm2)
     G["fr_S"] = Sb[block_of]
     hist = [Sb.copy()]
     G["fr_mode"] = "tied"
@@ -1887,21 +2331,47 @@ def fr_run(t_start, frinfo):
     profiled = tm["fr_kappaauto"] or tm["tec3"] == "auto"
     pinfo = []
     fitter = S["fitter"]
+    warm = tm["fr_warmstart"] and c["ndir"] == 1
     for p in range(1, tm["fr_npass"] + 1):
+        G["fr_p0"] = [results[i].get("params") for i in ints] if warm else None
         results = run_intervals(ints, t_start, f"intervals (tied, pass {p})")
+        G["fr_p0"] = None
         if p == tm["fr_npass"]:
             break
         refs = np.array([results[i]["ref"] for i in ints])
+        prec = 0.0 if tm["fr_slowsigma"] is None else tm["fr_slowsigma"] ** -2
+        sig2s = [float(np.mean(np.atleast_1d(results[i].get("sig2", 1.0)))) for i in ints]
         Sb, bref = slow_rm_blocks([results[i]["sums"] for i in ints], block_of, refs, nant,
-                                  fitter.lam2, fitter.rmmax, fitter.rmstep, S_cur=hist[-1])
-        print(f"  slow RM update {p}: change rms {np.sqrt(np.mean((Sb - hist[-1]) ** 2)):.4f} rad/m^2 "
-              f"({time.time() - t_start:.0f} s)", flush=True)
+                                  fitter.lam2, fitter.rmmax, fitter.rmstep, S_cur=hist[-1], prec=prec,
+                                  sig2=sig2s)
+        dS = np.abs(Sb - hist[-1])
+        dph = 2 * float(np.max(fitter.lam2)) * float(dS.max())
+        print(f"  slow RM update {p}: change rms {np.sqrt(np.mean(dS ** 2)):.4f}, max {dS.max():.4f} rad/m^2 "
+              f"({dph:.3f} rad RR-LL phase at the lowest frequency) ({time.time() - t_start:.0f} s)",
+              flush=True)
+        conv = tm["fr_tol"] > 0 and dph < tm["fr_tol"]
         if profiled:
+            kfac_old = G["fr_kfac"].copy()
+            c3_old = None if G.get("c3") is None else np.array(G["c3"], float)
             Sb, info = fr_profile_update(results, block_of, bref, Sb, t_start, p)
-            pinfo.append(info)
+            c3_new = None if G.get("c3") is None else np.array(G["c3"], float)
+            conv = conv and np.max(np.abs(G["fr_kfac"] - kfac_old)) < 0.5 * tm["fr_kappastep"] and \
+                ((c3_old is None and c3_new is None) or
+                 (c3_old is not None and c3_new is not None and np.allclose(c3_old, c3_new)))
+            if conv:
+                # the results of this pass used the old factor and C3: keep them with the solutions
+                G["fr_kfac"] = kfac_old
+                if c3_old is not None:
+                    G["c3"] = c3_old
+            else:
+                pinfo.append(info)
+        if conv:
+            print(f"  converged after tied pass {p} (fr_tol {tm['fr_tol']:g} rad): no further passes",
+                  flush=True)
+            break
         hist.append(Sb.copy())
         G["fr_S"] = Sb[block_of]
-    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {tm['fr_npass']} tied passes; "
+    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {p} tied passes; "
           f"term 2 {tm['fr_term2']}, applied RM "
           f"{tm['fr_applied'] if isinstance(tm['fr_applied'], str) else 'from h5parm'}")
     frinfo.update(slow_rm_blocks=np.array(hist), slow_block_of=block_of, slow_rm=G["fr_S"],
@@ -1936,18 +2406,99 @@ def run_intervals(intervals, t_start, label="intervals"):
     else:
         jobs = [[i] for i in intervals]
     results = {}
-    nproc = max(1, min(c["nproc"], len(jobs)))
-    if nproc == 1:
-        for j in jobs:
-            results.update(dict(solve_chunk(j)))
-    else:
-        with mp.get_context("fork").Pool(nproc) as pool:
-            for res in pool.imap_unordered(solve_chunk, jobs):
-                results.update(dict(res))
-                done = len(results)
-                if done % max(1, n // 10) == 0 or done == n:
-                    print(f"  {done}/{n} {label} done ({time.time() - t_start:.0f} s)", flush=True)
+    for res in parallel_map(solve_chunk, jobs, "solve"):
+        results.update(dict(res))
+        done = len(results)
+        if done % max(1, n // 10) == 0 or done == n:
+            print(f"  {done}/{n} {label} done ({time.time() - t_start:.0f} s)", flush=True)
     return results
+
+
+def bandpass_chunk(intervals):
+    """Sums of the amplitude-template measurement over the given intervals (bandpass=measure)."""
+    c, S = G["c"], G["S"]
+    info, solint, tm = S["info"], S["solint"], c["treemf"]
+    acc = None
+    for i in intervals:
+        s0 = i * solint
+        slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"],
+                           c["modelcolumns"] if c["ndir"] > 1 else c["modelcolumn"],
+                           c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"],
+                           fr=tm["fr"] != "none")
+        nh = next((1 if sl["d"].ndim == 2 else sl["d"].shape[0] for sl in slots if sl is not None), None)
+        if nh is None:
+            continue
+        acc = bpmod.add_slots(bpmod.empty(G["bp_layout"], nh) if acc is None else acc, slots,
+                              G["bp_layout"])
+    return acc
+
+
+def print_template(g, sel, head, cols="", extra=None):
+    """Per used station the template level relative to the median of the stations sel, at five
+    frequencies across the band."""
+    info = G["S"]["info"]
+    nu, names = info.nu, info.names
+    ref = np.median(g[:, sel], axis=1) if len(sel) else np.ones(len(nu))
+    fs = np.unique(np.linspace(0, len(nu) - 1, 5).round().astype(int))
+    print(f"{head}; per station the level relative to the median station at "
+          + ", ".join(f"{nu[f] / 1e6:.1f}" for f in fs) + f" MHz{cols}")
+    for k in info.used:
+        print(f"  {names[k]:10} " + " ".join(f"{g[f, k] / ref[f]:6.3f}" for f in fs)
+              + (extra(k) if extra is not None else ""))
+
+
+def template_from_file(t_start):
+    """bandpass=<file>: the amplitude template g (nchan, nant) from the file, printed per station
+    and written to <h5parm>.bandpass.npz."""
+    c, info = G["c"], G["S"]["info"]
+    tm = c["treemf"]
+    g, inf = bpmod.load_template(tm["bandpass"], info.nu, info.names, tm["bandpass_intl"])
+    note = ""
+    if inf["missing"]:
+        used_missing = [info.names[k] for k in info.used if info.names[k] in inf["missing"]]
+        if used_missing:
+            note += f"; not in the file (median template): {', '.join(used_missing)}"
+    if inf["beyond"] > 0:
+        note += f"; {100 * inf['beyond']:.0f}% of the channels beyond its frequencies (held constant)"
+    if inf["kind"] == "text" and tm["bandpass_intl"] != 1.0:
+        note += f"; international stations x {tm['bandpass_intl']:g}"
+    print_template(g, list(info.used), f"bandpass ({time.time() - t_start:.0f} s): template from "
+                   f"{tm['bandpass']}{note}")
+    np.savez(c["h5parm"] + ".bandpass.npz", nu=info.nu, ant=np.array(info.names), g=g,
+             source=str(tm["bandpass"]))
+    return g
+
+
+def measure_bandpass(t_start):
+    """
+    bandpass=measure: the amplitude template g (nchan, nant) from all intervals, printed per
+    station and written to <h5parm>.bandpass.npz.
+    """
+    c, S = G["c"], G["S"]
+    info, nint, nant = S["info"], S["nint"], S["nant"]
+    lay = bpmod.layout(info.nu, nant)
+    G["bp_layout"] = lay
+    nchunk = max(1, min(c["nproc"], nint))
+    edges = np.linspace(0, nint, nchunk + 1).astype(int)
+    jobs = [list(range(edges[j], edges[j + 1])) for j in range(nchunk) if edges[j + 1] > edges[j]]
+    acc = None
+    for part in parallel_map(bandpass_chunk, jobs, "bandpass"):
+        if part is not None:
+            acc = bpmod.merge(acc, part)
+    if acc is None:
+        print("bandpass: no data, no template")
+        return None
+    g, inf = bpmod.fit(acc, lay, info.nu)
+    names = info.names
+    sel = [k for k in info.used if not np.isnan(inf["x"]).all(axis=0)[k]]
+    print_template(g, sel, f"bandpass ({time.time() - t_start:.0f} s): template from {nint} intervals, "
+                   f"blocks of {inf['cb']} channels, {inf['nbin']} bins",
+                   f", the polynomial degree and the bins measured to S/N > {bpmod.SNR_GOOD:g}",
+                   lambda k: f"   deg {inf['deg'][k]:2d}  {inf['ngood'][k]:3d} / {inf['nbin']} bins")
+    np.savez(c["h5parm"] + ".bandpass.npz", nu=info.nu, ant=np.array(names), g=g, x=inf["x"],
+             xe=inf["xe"], bin_freq=inf["bnu"], deg=inf["deg"], ngood=inf["ngood"],
+             block_chan=inf["cb"])
+    return g
 
 
 def delay_track(t_start):
@@ -1957,13 +2508,12 @@ def delay_track(t_start):
     """
     c, S = G["c"], G["S"]
     tm, nint, nant, names = c["treemf"], S["nint"], S["nant"], S["info"].names
-    wide, block_of = S["wide"], S["block_of"]
+    wide, block_of, short_of = S["wide"], S["block_of"], S["short_of"]
     stack = BlockStack(int(block_of.max()) + 1, nant, len(wide.tecs), len(wide.taus),
-                       tm["delaytrack_nperm"])
-    nproc = max(1, min(c["nproc"], nint))
-    pool = mp.get_context("fork").Pool(nproc) if nproc > 1 else None
-    res = pool.imap_unordered(profile_interval, range(nint), chunksize=2) if pool else \
-        map(profile_interval, range(nint))
+                       tm["delaytrack_nperm"], nshort=0 if short_of is None else int(short_of.max()) + 1)
+    # in the order of the intervals: the reference kept and the shifts of the permutation test
+    # then do not depend on which process finishes first
+    res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2)
     # maps relative to different references cannot be stacked: keep the first reference's
     ref0, nskip = None, 0
     for i, ref, maps, lp in res:
@@ -1973,26 +2523,33 @@ def delay_track(t_start):
         if ref != ref0:
             nskip += 1
             continue
-        stack.add(block_of[i], maps, lp)
-    if pool:
-        pool.close()
-        pool.join()
+        stack.add(block_of[i], maps, lp, None if short_of is None else short_of[i])
     if ref0 is None:
         return np.zeros((nint, nant)), None, None
-    blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9)
+    blk, inf = stack.track(wide.taus, tm["delaytrack_maxstep"] * 1e-9,
+                           tm["delaytrack_shortblock"] / tm["delaytrack_block"], tm["delaytrack_margin"])
     centre = to_intervals(blk, block_of, nint)
+    for a in np.flatnonzero(inf["short"]):
+        centre[:, a] = to_intervals(inf["short_track"][:, [a]], short_of, nint)[:, 0]
     binw = abs(wide.taus[1] - wide.taus[0]) * 1e9 if len(wide.taus) > 1 else 0.0
     print(f"delay track ({time.time() - t_start:.0f} s): reference {names[ref0]}"
           f"{f' ({nskip} intervals with another reference left out)' if nskip else ''}, search "
           f"+-{tm['delaytrack_search']:g} ns (bins {binw:.3g} ns), "
-          f"TEC wander {tm['delaytrack_tecwander']:g} TECU, "
+          f"TEC wander {tm['delaytrack_tecwander']:g} TECU, nodes >= {tm['delaytrack_nodetime']:g} s, "
           f"{blk.shape[0]} blocks of {tm['delaytrack_block']:g} min, "
           f"max step {tm['delaytrack_maxstep']:g} ns; score vs largest of {tm['delaytrack_nperm']} "
-          f"shuffled; track per block (ns)")
+          f"shuffled; track per block (ns)"
+          + (f"; decisive short blocks of {tm['delaytrack_shortblock']:g} min (margin "
+             f"{tm['delaytrack_margin']:g}): fraction, and the short-block track where it is used"
+             if short_of is not None else ""))
     for a in range(nant):
         if inf["nint"][a] == 0:
             continue
         trk = " ".join(f"{1e9 * v:6.1f}" for v in blk[:, a]) if inf["used"][a] else "not used (centre 0)"
+        if inf["used"][a] and short_of is not None:
+            trk += f"  short {inf['decisive'][a]:.2f}"
+            if inf["short"][a]:
+                trk += ": " + " ".join(f"{1e9 * v:6.1f}" for v in inf["short_track"][:, a])
         print(f"  {names[a]:10} {inf['nint'][a]:5d} int  score {inf['score'][a]:9.1f} / "
               f"{inf['null'][a]:9.1f}  {trk}")
     return centre, blk, inf
@@ -2097,7 +2654,8 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
         c3[i * nsub:(i + 1) * nsub] = r.get("c3") or 0.0
     c3 = c3[:n]
     if layout == "diagonalphase":
-        # per-channel phases, XX = phase + RM lambda^2 and YY = phase - RM lambda^2 (RR and LL)
+        # per-channel phases, RR = phase + RM lambda^2 and LL = phase - RM lambda^2 (correlations 0 and
+        # 3, named in the basis of the data)
         nu = info.nu[None, :, None]
         tv, ov, dv, rv = tec[:n][:, u], phase[:n][:, u], delay[:n][:, u], rm[:n][:, u]
         ph = np.zeros((n, len(info.nu), len(u), ndir, 2), np.float32)
@@ -2109,7 +2667,7 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
             ph[..., d, 1] = np.mod(base - th + np.pi, 2 * np.pi) - np.pi
         wt = np.broadcast_to(weight[:n][:, None, u, :, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dnames, S["dirs"], times, info.nu,
-                           ph, wt, parset_text, pols=["XX", "YY"])
+                           ph, wt, parset_text, pols=diagonal_pols(info.corr_type))
     elif tm["tec3"] != 0 or layout == "rotationmeasure":
         # per-channel phase: with the third-order term (DP3's tec+phase+delay layout has none),
         # and next to a rotationmeasure000 soltab (see write_fr)
@@ -2176,8 +2734,8 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
     h5parm of a joint Faraday rotation solve. fr_output 'rotationmeasure' (default for linear
     data): per-channel scalar phase000 (DP3's scalarphase layout) plus rotationmeasure000 (DP3's
     faradayrotation layout), which DP3 applies as a rotation of the linear basis. 'diagonalphase' (default for circular
-    data): per-channel phase000 with a pol axis, XX = phase + RM lambda^2 and YY = phase -
-    RM lambda^2 (correlations 0 and 3: RR and LL of circular data). All values also in
+    data): per-channel phase000 with a pol axis, correlation 0 = phase + RM lambda^2 and correlation
+    3 = phase - RM lambda^2 (RR and LL of circular data, named in the basis of the data). All values also in
     <h5parm>.fr.npz. tec, phase, delay, weight, rm: (ntime, nant).
     """
     info, tm = S["info"], c["treemf"]
@@ -2211,7 +2769,7 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
         ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
         wt = np.broadcast_to(wv[:, None, :, None, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times, info.nu,
-                           ph, wt, parset_text, pols=["XX", "YY"])
+                           ph, wt, parset_text, pols=diagonal_pols(info.corr_type))
     extra = {} if frinfo is None else {k: np.asarray(v) for k, v in frinfo.items()}
     np.savez(c["h5parm"] + ".fr.npz", times=times, ant=np.array([info.names[a] for a in u]),
              tec=tv, offset=ov, delay=dv, rm=rv, weight=wv, c3=c3 / 1e12, mode=tm["fr"], output=out,
@@ -2249,7 +2807,8 @@ def polalign_coremean(names, dl, off, wt, det):
 def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
     """
     Polalign h5parm in the LoSoTo polalign layout: per-channel phases, XX = 0 and
-    YY = -(2 pi tau nu + offset), the fitted X - Y gain phase with the sign that corrects Y onto X;
+    YY = -(2 pi tau nu + offset), the fitted X - Y gain phase with the sign that corrects Y onto X
+    (named RR and LL on circular data);
     delay and offset per solution in <h5parm>.polalign.npz. dl, off, wt, det: (ntime, nused);
     det is False where a station was below the detection threshold (written as no correction).
     """
@@ -2264,7 +2823,8 @@ def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
     ph = np.mod(ph + np.pi, 2 * np.pi) - np.pi
     w = np.repeat(np.repeat(wt[:, None, :, None, None], len(info.nu), axis=1), 2, axis=-1)
     write_h5parm_phase(c["h5parm"], info.names, info.pos, u, [f"[{c['modelcolumn']}]"], [info.pdir],
-                       times, info.nu, ph, w.astype(np.float32), parset_text, pols=["XX", "YY"])
+                       times, info.nu, ph, w.astype(np.float32), parset_text,
+                       pols=diagonal_pols(info.corr_type))
     np.savez(c["h5parm"] + ".polalign.npz", times=times, ant=np.array(names), delay=dl, offset=off,
              weight=wt, detected=det,
              alpha=np.array([r.get("alpha") or np.nan for _, r in sorted(results.items())]))
@@ -2281,8 +2841,26 @@ def write_polalign(c, info, times, dl, off, wt, parset_text, results, det):
               f"{1e9 * np.abs(dl[ok]).max():.3f} ns; |offset| median {np.median(np.abs(off[ok])):.3f} rad")
 
 
+def tune_malloc():
+    """
+    Keep numpy's large temporaries on the heap (glibc): by default every array above 128 kB is
+    mapped from and returned to the system, and the solver makes several of a few MB in every
+    station update, so that a fifth of the run time went into page faults. Set before the worker
+    processes are forked; without glibc nothing changes.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-3, 32 << 20)  # M_MMAP_THRESHOLD (its maximum, 32 MB)
+        libc.mallopt(-1, 256 << 20)  # M_TRIM_THRESHOLD
+        libc.mallopt(-2, 64 << 20)  # M_TOP_PAD
+    except (OSError, AttributeError):
+        pass
+
+
 def main(argv=None):
     t_start = time.time()
+    tune_malloc()
     kv = ps.read_args(sys.argv[1:] if argv is None else argv)
     print("DP3_Python_treeMF\nParameters:\n" + "\n".join(f"  {k}={v}" for k, v in sorted(kv.items())))
     c = configure(kv)
@@ -2313,17 +2891,26 @@ def main(argv=None):
              f"reference {tm['polalignref']}, "
              if tm["kind"] == "polalign" else
              f"model {tm['model']}, delay bound {tm['delaymax']} ns, TEC bound {tm['tecmax']} TECU, "
-             f"TEC grid step {tm['tecstep_used']:.4g} TECU, TEC prior {tm['tecprior']}"
+             f"TEC grid step {S['fitter'].tecs[1] - S['fitter'].tecs[0] if len(S['fitter'].tecs) > 1 else 0:.4g} "
+             f"TECU, delay grid step {1e9 / (S['fitter'].nfft * S['fitter'].dnu):.4g} ns (nfft "
+             f"{S['fitter'].nfft}), TEC prior {tm['tecprior']}"
              f"{' (s100 %.3g TECU)' % tm['tecsig100'] if tm['tecprior'] == 'geometric' else ''}, "
              + (f"third-order term C3 {tm['tec3']}{'' if tm['tec3'] == 'auto' else ' MHz^2'}, "
                 if tm["tec3"] != 0 else ""))
           + f"propagate {tm['propagate']}"
           + (f"; joint Faraday rotation fit fr={tm['fr']} on RR and LL (RM bound {tm['fr_rmmax']:g}, grid "
              f"step {S['fitter'].rmstep:.4g} rad/m^2"
-             + (f"; kappa {tm['fr_kappa']}, slow RM per {tm['fr_slowblock']:g} min, {tm['fr_npass']} "
-                f"tied passes, term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
+             + (f"; kappa {tm['fr_kappa']}, slow RM per {tm['fr_slowblock']:g} min, at most {tm['fr_npass']} "
+                f"tied passes (fr_tol {tm['fr_tol']:g} rad{', warm start' if tm['fr_warmstart'] and c['ndir'] == 1 else ''}"
+                + (f", slow-RM prior {tm['fr_slowsigma']:g} rad/m^2" if tm["fr_slowsigma"] is not None else "")
+                + "), "
+                f"term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
              if tm["fr"] != "none" else ""))
     nint, nsub, nant = S["nint"], S["nsub"], S["nant"]
+    if tm["bandpass"] == "measure":
+        G["bp"] = measure_bandpass(t_start)
+    elif tm["bandpass"] != "none":
+        G["bp"] = template_from_file(t_start)
     trk_blk, trk_info = None, None
     if tm["kind"] != "rm" and tm["delaycentre"] == "track":
         G["centre"], trk_blk, trk_info = delay_track(t_start)
@@ -2344,18 +2931,26 @@ def main(argv=None):
         return
     if tm["kind"] != "rm":
         bound = tm["delaymax"] * 1e-9
-        for rnd in range(tm["delayadapt"] + 1):
-            shift, found = check_bound(per_interval(results, "delay", nint, nant),
-                                       per_interval(results, "weight", nint, nant),
-                                       per_interval(results, "centre", nint, nant), bound,
-                                       S["block_of"], tm["delayadapt_frac"])
+        # stations whose delay track was rejected (window centred at 0): the fallback rounds
+        rej = [] if trk_info is None else \
+            [a for a in range(nant) if trk_info["nint"][a] > 0 and not trk_info["used"][a]]
+        nround = max(tm["delayadapt"], tm["delaytrack_fallback"] if rej else 0)
+        for rnd in range(nround + 1):
+            dly, wgt, cen = (per_interval(results, k, nint, nant) for k in ("delay", "weight", "centre"))
+            shift, found = check_bound(dly, wgt, cen, bound, S["block_of"], tm["delayadapt_frac"])
             if found:
-                print(f"delay bound check{'' if rnd == tm['delayadapt'] else f' (round {rnd + 1})'}: "
+                print(f"delay bound check{'' if rnd == nround else f' (round {rnd + 1})'}: "
                       "pile-ups at the window edge (station block side fraction): "
                       + ", ".join(f"{info.names[a]} {b} {'+' if sd > 0 else '-'} {f:.0%}"
                                   for b, a, sd, f in found))
-            if not found or rnd == tm["delayadapt"]:
+            if not found or rnd == nround:
                 break
+            fallback = rnd >= tm["delayadapt"]
+            if fallback:
+                shift, found = check_bound(dly, wgt, cen, bound, S["block_of"], tm["delayadapt_frac"],
+                                           ants=rej, minpile=5)
+                if not found:
+                    break
             base = np.zeros((nint, nant)) if G.get("centre") is None else G["centre"]
             # never back to a centre a station had in that block (no oscillation)
             for b, a, sd, f in found:
@@ -2372,7 +2967,9 @@ def main(argv=None):
             G["centre"] = base + shift
             redo = list(range(nint)) if tm["propagate"] else \
                 [int(i) for i in np.flatnonzero(np.any(shift != 0, axis=1))]
-            print(f"  moving those windows by {tm['delaymax'] / 2:g} ns and solving {len(redo)} intervals again")
+            what = ("the windows of " + ", ".join(sorted({info.names[a] for _, a, _, _ in found}))
+                    + " (no delay track)") if fallback else "those windows"
+            print(f"  moving {what} by {tm['delaymax'] / 2:g} ns and solving {len(redo)} intervals again")
             results.update(run_intervals(redo, t_start, f"intervals (round {rnd + 1})"))
     tec = np.zeros((nint * nsub, nant))
     phase, delay, weight = np.zeros_like(tec), np.zeros_like(tec), np.zeros_like(tec)
@@ -2451,6 +3048,9 @@ def main(argv=None):
                  track_used=np.zeros(0) if trk_info is None else trk_info["used"],
                  track_score=np.zeros(0) if trk_info is None else trk_info["score"],
                  track_null=np.zeros(0) if trk_info is None else trk_info["null"],
+                 track_short=np.zeros(0) if trk_info is None else trk_info["short_track"],
+                 track_short_used=np.zeros(0) if trk_info is None else trk_info["short"],
+                 short_of=np.zeros(0) if S["short_of"] is None else S["short_of"],
                  piles=np.array([(r, b, a, sd, f) for r, fl in enumerate(piles) for b, a, sd, f in fl]))
     print(f"Wrote {c['h5parm']}: {n} solution times x {len(u)} antennas. "
           f"Total time {time.time() - t_start:.1f} s")

@@ -62,6 +62,18 @@ def get_parset_value(parset, key, default, kind='string'):
     return default
 
 
+def balanced_blocks(n, size):
+    """
+    Block index of each of n elements (time slots or channels) for blocks of at most size elements.
+    The blocks differ in length by at most one element (as in DDECal), so that every element is closer
+    to the centre of its own block than to that of a neighbouring block: DP3 applycal with
+    interpolation=nearest then gives each element the solution of the block it was solved in.
+    size <= 0 gives one block.
+    """
+    n_block = 1 if size <= 0 else int(np.ceil(n / size))
+    return np.arange(n) * n_block // n
+
+
 class XfSolve(Step):
     r"""
     Solve for the cross-hand phase theta(nu), one value for the whole array per solution cell:
@@ -106,6 +118,11 @@ class XfSolve(Step):
                    or channel axes may come before this step (msin.startchan/nchan are fine).
       solint       solution interval in time slots, default 0 (one solution for the whole observation)
       nchan        channels per solution, default 1
+                   The time slots and channels are split into ceil(n / solint) and ceil(n / nchan) blocks
+                   whose lengths differ by at most one (at most solint slots or nchan channels each). A
+                   solution is written at the centre of its block (the mid time of its slots, the mean
+                   frequency of its channels), so applycal with interpolation=nearest applies it to the
+                   slots and channels it was solved on.
       diodefile    JSON file with the diode-on time ranges (mode=diode, required):
                    {antenna name: [[t_start, t_end], ...]} in MS TIME (s); antennas not in the file
                    have no diode-on data
@@ -206,9 +223,16 @@ class XfSolve(Step):
         self.freqs = np.array(dpinfo.channel_frequencies)
         self.start_channel = dpinfo.start_channel
         nchan = len(self.freqs)
-        self.fblock = np.arange(nchan) // self.nchan_sol
+        self.fblock = balanced_blocks(nchan, self.nchan_sol)
         self.n_fblock = self.fblock[-1] + 1
-        self.n_tblock = 1 if self.solint <= 0 else int(np.ceil(dpinfo.n_times / self.solint))
+        self.freqs_sol = np.array([np.mean(self.freqs[self.fblock == fb]) for fb in range(self.n_fblock)])
+        # time blocks over all time slots DP3 passes on (including the flagged slots it inserts in gaps),
+        # labelled with the mid time of their first and last slot, whether or not the slots have data;
+        # until the slots are seen the label is that of the regular grid
+        n_times = max(1, int(dpinfo.n_times))
+        self.tblock = balanced_blocks(n_times, self.solint)
+        self.n_tblock = self.tblock[-1] + 1
+        self.slot_times = float(dpinfo.first_time) + float(dpinfo.time_interval) * np.arange(n_times)
         if self.mode == 'diode':
             self.setup_diode(dpinfo, ms)
 
@@ -218,8 +242,6 @@ class XfSolve(Step):
         # their ratio (|U| / P in the feed frame for linear feeds) tells how well the model fixes theta
         self.upow = np.zeros((self.n_tblock, self.n_fblock))
         self.ppow = np.zeros((self.n_tblock, self.n_fblock))
-        self.time_sum = np.zeros(self.n_tblock)
-        self.time_n = np.zeros(self.n_tblock)
 
         if self.mode == 'model':
             self.mstable = table(ms, ack=False, readonly=True)
@@ -239,6 +261,11 @@ class XfSolve(Step):
             self.bl_index = np.full(self.n_ant * self.n_ant, -1)
             self.bl_index[self.ant1 * self.n_ant + self.ant2] = np.arange(len(self.ant1))
 
+    def solution_times(self):
+        """Time of each solution: the mid time of the first and last slot of its block."""
+        return np.array([0.5 * (self.slot_times[self.tblock == tb][0] + self.slot_times[self.tblock == tb][-1])
+                         for tb in range(self.n_tblock)])
+
     def setup_diode(self, dpinfo, ms):
         """mode=diode: per-antenna accumulators and the diode-on time ranges per DP3 antenna index."""
         if self.feedtype != 'linear':
@@ -255,7 +282,7 @@ class XfSolve(Step):
         self.p_off = np.zeros(shape)
         self.ndump_on = np.zeros(n_ant, dtype=int)
         self.ndump_off = np.zeros(n_ant, dtype=int)
-        self.fblock_start = np.arange(0, len(self.freqs), self.nchan_sol)
+        self.fblock_start = np.flatnonzero(np.diff(self.fblock, prepend=-1))
         interval = getattr(dpinfo, 'time_interval', None)
         if not interval:
             with table(ms, ack=False, readonly=True) as t:
@@ -315,8 +342,7 @@ class XfSolve(Step):
             dio = np.where(self.w_off > 0, on - off, on)
         valid = (self.w_on > 0) & np.isfinite(dio) & (np.abs(dio) > 0)
         phase = np.where(valid, np.angle(dio), np.nan)  # (ant, freq)
-        times = self.time_sum / np.maximum(self.time_n, 1)
-        freqs = np.array([np.mean(self.freqs[self.fblock == fb]) for fb in range(self.n_fblock)])
+        times, freqs = self.solution_times(), self.freqs_sol
         n_ant = len(self.ant_names)
         vals = np.zeros((1, self.n_fblock, n_ant, 1, 2))
         vals[0, :, :, 0, 0] = phase.T
@@ -392,7 +418,9 @@ class XfSolve(Step):
         flags = np.array(dpbuffer.get_flags(), copy=False)
         weights = np.array(dpbuffer.get_weights(), copy=False)
 
-        tb = 0 if self.solint <= 0 else min(self.n_slot // self.solint, self.n_tblock - 1)
+        slot = min(self.n_slot, len(self.tblock) - 1)
+        tb = self.tblock[slot]
+        self.slot_times[slot] = dpbuffer.get_time()
         self.n_slot += 1
         if np.all(flags[self.used]):
             # nothing to add, e.g. a time slot DP3 inserted in a gap between scans (not in the MS)
@@ -403,8 +431,6 @@ class XfSolve(Step):
             else:
                 self.process_next_step(dpbuffer)
             return
-        self.time_sum[tb] += dpbuffer.get_time()
-        self.time_n[tb] += 1
 
         if self.mode == 'diode':
             self.accumulate_diode(dpbuffer.get_time(), data, flags)
@@ -471,8 +497,7 @@ class XfSolve(Step):
             theta *= 0.5
         theta[~valid] = np.nan
 
-        times = self.time_sum / np.maximum(self.time_n, 1)
-        freqs = np.array([np.mean(self.freqs[self.fblock == fb]) for fb in range(self.n_fblock)])
+        times, freqs = self.solution_times(), self.freqs_sol
         n_ant = len(self.ant_names)
         vals = np.zeros((self.n_tblock, self.n_fblock, n_ant, 1, 2))
         vals[..., 0] = theta[:, :, None, None]

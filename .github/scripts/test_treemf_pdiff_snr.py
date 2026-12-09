@@ -157,8 +157,9 @@ class TestSnr(unittest.TestCase):
         def err(r):  # worst station, median over the solution intervals
             return np.max(np.abs(np.median(r, axis=0) - self.rm))
         r_def, r_snr, r_unit = self.solve("default"), self.solve("snr"), self.solve("unit")
-        # snr is the default; not bit-identical: two runs can differ by rounding (parallel sums)
-        np.testing.assert_allclose(r_def, r_snr, rtol=0, atol=1e-8)
+        # snr is the default; not bit-identical: threaded BLAS in the worker processes can change
+        # the summation order between two solves (differences ~1e-8 relative seen in CI)
+        np.testing.assert_allclose(r_def, r_snr, rtol=1e-6, atol=1e-9)
         # the weight column follows the bandpass, the S/N does not: unit fails on the noisiest
         # stations, snr recovers all
         self.assertLess(err(r_snr), 0.01)

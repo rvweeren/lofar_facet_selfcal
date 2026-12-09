@@ -26,8 +26,10 @@ directions; both are instrumental), pass 0 is followed by:
   shared), the brightest from its pass-0 solution;
 - later passes: a joint update of the shared terms, then hard sweeps per direction.
 
-The noise variance of the mean-field start-up in pass 0 is |d|^2 - sum_d |m_d|^2 (as
-solver.noise_var); later it comes from the residual of all directions.
+The noise variance (mean-field start-up, priors) is the residual power after fitting the model
+times a complex scale and slope per baseline and block of channels (solver.noise_var_scaled), so it does not depend on the
+amplitude scale of the data relative to the model: in pass 0 against the sum of the uncorrupted
+model columns, later against the model visibilities of all solved directions.
 
 Third-order term (C3, see fitter.set_c3): one value per interval for all directions, set on
 both fitters (the model visibilities and every fit use it). For a C3 fitted from the data, the
@@ -45,7 +47,9 @@ and offset are re-referenced in the same way.
 """
 import numpy as np
 
-from submods.treemf.solver import _gains, _z, array_objective, build_nodes, converge, treemf
+from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
+from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, converge,
+                                   noise_var_scaled, treemf)
 
 
 def _npol(sl):
@@ -62,26 +66,9 @@ def model_power(slots, ndir):
     return pw
 
 
-def noise_var_dd(slots):
-    """sigma^2 per real/imag component before any solve: |d|^2 = sum_d |m_d|^2 + 2 sigma^2 on
-    average for unit gains (the cross terms between directions average out)."""
-    pd = pm = n = 0.0
-    for sl in slots:
-        if sl is None:
-            continue
-        ok = sl["w"] > 0
-        npol = _npol(sl)
-        pd += np.sum(np.abs(sl["d"][..., ok]) ** 2) / npol
-        pm += np.sum(np.abs(sl["m"][..., ok]) ** 2) / npol
-        n += ok.sum()
-    if n == 0:
-        return 1.0
-    pd, pm = pd / n, pm / n
-    return max((pd - pm) / 2, 1e-3 * pm)
-
-
 def noise_var_resid(slots, resid):
-    """sigma^2 per real/imag component from the residual of all directions."""
+    """sigma^2 per real/imag component from the residual of all directions (includes any
+    amplitude mismatch between data and model; the solve uses solver.noise_var_scaled)."""
     pr = pm = n = 0.0
     for sl, r in zip(slots, resid):
         if sl is None:
@@ -273,8 +260,8 @@ def shared_offsets(probs, params, fitter, group_of, ref, active, tau=None, use=N
 def joint_refine(zs, starts, x, share_b, share_c, pens=None, c_pen=None, p=1, eps3=0.0,
                  iters=50, rows=None):
     """
-    Joint Gauss-Newton fit (the IRLS form of fitter.vm_refine) of the nodes of one station in
-    all directions: per node i the model a_i B(x) + b + c x on the coherent sum z_i, with b and/or
+    Joint Gauss-Newton fit (the IRLS form of fitter.vm_refine, with its Newton steps near the
+    optimum) of the nodes of one station in all directions: per node i the model a_i B(x) + b + c x on the coherent sum z_i, with b and/or
     c shared by all the nodes.
 
     Parameters
@@ -322,22 +309,42 @@ def joint_refine(zs, starts, x, share_b, share_c, pens=None, c_pen=None, p=1, ep
                 pm[i], pp[i] = pen[0][0], pen[1][0]
     if c_pen is not None and share_c:
         pm[n + nb], pp[n + nb] = c_pen
+    Js = []
+    for i in range(n):
+        B, X = rows[i]
+        J = np.zeros((len(X), npar))
+        J[:, i], J[:, ib(i)], J[:, ic(i)] = B, 1.0, X
+        Js.append(J)
     for _ in range(iters):
         g = -pp * (par - pm)
         H = np.diag(pp.copy())
+        crs = []
         for i in range(n):
             B, X = rows[i]
             r = ys[i] - (par[i] * B + par[ib(i)] + par[ic(i)] * X)
-            J = np.zeros((len(X), npar))
-            J[:, i], J[:, ib(i)], J[:, ic(i)] = B, 1.0, X
-            g += J.T @ (ws[i] * np.sin(r))
-            H += (J * (ws[i] * np.maximum(np.cos(r), 0.05))[:, None]).T @ J
+            crs.append(np.cos(r))
+            g += Js[i].T @ (ws[i] * np.sin(r))
+            H += (Js[i] * (ws[i] * np.maximum(crs[i], 0.05))[:, None]).T @ Js[i]
         try:
             step = np.linalg.solve(H, g)
         except np.linalg.LinAlgError:
             step = np.linalg.lstsq(H, g, rcond=None)[0]
+        size, tol = np.max(np.abs(step)), 1e-10
+        if size < NEWTON_AT:
+            # near the optimum: the Newton step of the true Hessian (see fitter.refine_batch)
+            Hn = np.diag(pp.copy())
+            for i in range(n):
+                Hn += (Js[i] * (ws[i] * crs[i])[:, None]).T @ Js[i]
+            try:
+                ev = np.linalg.eigvalsh(Hn)
+                if ev[0] > 1e-8 * ev[-1]:
+                    sn = np.linalg.solve(Hn, g)
+                    if np.max(np.abs(sn)) < NEWTON_MAX:
+                        step, size, tol = sn, np.max(np.abs(sn)), NEWTON_TOL
+            except np.linalg.LinAlgError:
+                pass
         par += step
-        if np.max(np.abs(step)) < 1e-10:
+        if size < tol:
             break
     out = np.zeros((n, 3))
     for i in range(n):
@@ -474,7 +481,7 @@ class DDSolve:
         self.params = [None] * ndir
         self.probs = [None] * ndir
         self.fd = [np.minimum(factors, nsubs[d]) for d in range(ndir)]
-        self.sig2 = noise_var_dd(slots)
+        self.sig2 = noise_var_scaled(slots)
         self.sig2s, self.changes = [self.sig2], []
         self.tau, self.boff = np.zeros(nant), np.zeros(nant)
         self.use_hook, self.pass_start = use, pass_start
@@ -527,12 +534,14 @@ class DDSolve:
         """
         One later pass: the joint update of the shared terms, then hard sweeps per direction
         (with restart, every direction but the brightest from a cold start at the shared terms).
-        sig2: the noise variance to use (default: from the residual of all directions).
+        sig2: the noise variance to use (default: solver.noise_var_scaled against the model
+        visibilities of all directions).
         Returns the largest mean change of the block gains of a direction (rad).
         """
         fitter, fitter_sh = self.fitter, self.fitter_sh
         if sig2 is None:
-            sig2 = noise_var_resid(self.slots, self.resid)
+            sig2 = noise_var_scaled(self.slots, [None if r is None else sl["d"] - r
+                                                 for sl, r in zip(self.slots, self.resid)])
         self.sig2 = sig2
         self.sig2s.append(sig2)
         if self.pass_start is not None:

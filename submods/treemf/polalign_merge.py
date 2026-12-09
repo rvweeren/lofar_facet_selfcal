@@ -170,8 +170,8 @@ def compare(core, phased, applied, nu):
 
 
 def read_layout(h5):
-    """Antenna names and positions, direction, channel frequencies and solution times of a treeMF
-    polalign h5parm."""
+    """Antenna names and positions, direction, channel frequencies, solution times and polarization
+    names of a treeMF polalign h5parm."""
     with h5py.File(h5, "r") as f:
         ss = f["sol000"]
         ant = ss["antenna"][:]
@@ -179,7 +179,8 @@ def read_layout(h5):
         g = ss["phase000"]
         return dict(names=[a.decode() for a in ant["name"]], pos=np.asarray(ant["position"]),
                     used=[a.decode() for a in g["ant"][:]], dir_names=[s.decode() for s in src["name"]],
-                    dir_radec=np.asarray(src["dir"]), freq=g["freq"][:], times=g["time"][:])
+                    dir_radec=np.asarray(src["dir"]), freq=g["freq"][:], times=g["time"][:],
+                    pols=[p.decode() for p in g["pol"][:]])
 
 
 def main(argv=None):
@@ -229,7 +230,7 @@ def main(argv=None):
     t0 = float(np.median(core["times"]))
     parset_text = "polalign_merge.py " + " ".join(sys.argv[1:] if argv is None else argv) + "\n"
     write_h5parm_phase(a.output, names, pos, list(range(len(names))), lay["dir_names"], lay["dir_radec"],
-                       [t0], nu, ph, wt, parset_text, pols=["XX", "YY"])
+                       [t0], nu, ph, wt, parset_text, pols=lay["pols"])  # the basis of the inputs
     np.savez(a.output + ".polalign.npz", times=np.array([t0]), ant=np.array(names), delay=dl[None, :],
              offset=off[None, :], weight=np.ones((1, len(names))),
              detected=np.array([s != "none" for s in src])[None, :], source=np.array(src))

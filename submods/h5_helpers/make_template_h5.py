@@ -35,9 +35,15 @@ class Template:
 
                 # loop over soltabs (example: phase000, amplitude000, ...)
                 for soltab in ss._v_groups.keys():
+                    st = ss._f_get_child(soltab)
+                    AXES = st._f_get_child('val').attrs['AXES'] if 'val' in st._v_children else b''
+                    AXES = AXES.decode('utf8') if isinstance(AXES, bytes) else AXES
 
-                    if 'phase' in soltab or 'amplitude' in soltab:
-                        st = ss._f_get_child(soltab)
+                    if 'dir' not in AXES.split(','):
+                        print(f"WARNING: {soltab} has no direction axis, left unchanged in the template")
+                    else:
+                        # unit gain: amplitudes and weights one, all other solutions (phase, tec,
+                        # delay, rotation, rotationmeasure) zero
                         for axes in ['val', 'weight']:
                             AXES = st._f_get_child(axes).attrs['AXES']
                             dir_idx = AXES.decode('utf8').split(',').index('dir')
@@ -71,9 +77,6 @@ class Template:
                         # modify direction axes
                         st._f_get_child('dir')._f_remove()
                         self.h5.create_array(st, 'dir', np.array([b'Dir00']).astype('|S5'))
-                    else:
-                        print(
-                            f"WARNING: {soltab} to template? --> Script is not advanced enough to add {soltab} to template")
 
         print(f'Repack {self.name_out} -> {self.name_out.replace(".tmp", "")}')
         os.system(f'h5repack {self.name_out} {self.name_out.replace(".tmp", "")} && rm {self.name_out}')

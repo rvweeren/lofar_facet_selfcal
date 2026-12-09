@@ -15,6 +15,8 @@ the RR - LL phase of a differential Faraday rotation (scalarphasediff convention
 
 Ported from the DP3 delay-fitter investigation (harness.FftFitter, tecfit.vm_refine).
 """
+from collections import OrderedDict
+
 import numpy as np
 
 K_TEC = 8.44797245e9
@@ -65,11 +67,22 @@ def gains(params, x, p=1, eps3=0.0):
     return np.exp(1j * (params[:, 0:1] / x ** p + params[:, 1:2] + params[:, 2:3] * x))
 
 
+# Refinement: a row whose Gauss-Newton step is below NEWTON_AT (rad) takes the Newton step of the
+# true Hessian sum w cos(r) J J^T instead, when that Hessian is positive definite and its step is
+# below NEWTON_MAX. The Gauss-Newton weights w max(cos r, 0.05) overestimate the curvature when
+# many channels have a residual phase beyond 90 degrees (low S/N per channel), which makes the
+# iteration converge linearly; near the optimum the Newton step converges quadratically to the
+# same point, so a row is done after a Newton step below NEWTON_TOL (the next step would be of
+# the order of its square).
+NEWTON_AT, NEWTON_MAX, NEWTON_TOL = 0.05, 0.2, 3e-6
+
+
 def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     """
-    Gauss-Newton on sum w (1 - cos(y - J p)) in its sin/cos (IRLS) form, for several start rows
-    at once on the same data (the candidates of a node): every row is updated until its step is
-    below 1e-10 and then left as it is, or for iters iterations, as when refined one at a time.
+    Gauss-Newton on sum w (1 - cos(y - J p)) in its sin/cos (IRLS) form, with Newton steps near
+    the optimum, for several start rows at once on the same data (the candidates of a node): every
+    row is updated until its step is below 1e-10 and then left as it is, or for iters iterations,
+    as when refined one at a time.
 
     Parameters
     ----------
@@ -98,23 +111,46 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     if pen is not None:
         m = min(n, len(pen[0]))
         pm[:m], pp[:m] = pen[0][:m], pen[1][:m]
-    Jf, pm, pp = J[:, fr], pm[fr], pp[fr]
+    Jf, pm, pp = np.ascontiguousarray(J[:, fr]), pm[fr], pp[fr]
+    nf = Jf.shape[1]
+    JT = np.ascontiguousarray(J.T)
+    # the products J_a J_b per row of J: the Hessian is one matrix product of the weights with it
+    JJ = (Jf[:, :, None] * Jf[:, None, :]).reshape(len(Jf), nf * nf)
     D = np.diag(pp)
     act = np.arange(k)
     for _ in range(iters):
         Pa = P[act]
-        r = y[None, :] - Pa @ J.T
-        g = (w * np.sin(r)) @ Jf - pp * (Pa[:, fr] - pm)
-        cw = w * np.maximum(np.cos(r), 0.05)
-        H = np.matmul(np.swapaxes(Jf[None, :, :] * cw[:, :, None], 1, 2), Jf) + D
+        r = y - Pa @ JT
+        g = (w * np.sin(r)) @ Jf
+        cr = np.cos(r)
+        H = ((w * np.maximum(cr, 0.05)) @ JJ).reshape(len(act), nf, nf)
+        if pen is not None:
+            g -= pp * (Pa[:, fr] - pm)
+            H += D
         try:
             step = np.linalg.solve(H, g[:, :, None])[:, :, 0]
         except np.linalg.LinAlgError:  # fewer channels with data than free parameters
             step = np.array([np.linalg.lstsq(h, gg, rcond=None)[0] for h, gg in zip(H, g)])
-        sub = P[act]
-        sub[:, fr] += step
-        P[act] = sub
-        act = act[np.max(np.abs(step), axis=1) >= 1e-10]
+        size = np.max(np.abs(step), axis=1)
+        tol = np.full(len(act), 1e-10)
+        near = np.flatnonzero(size < NEWTON_AT)
+        if len(near):
+            Hn = ((w * cr[near]) @ JJ).reshape(len(near), nf, nf) + D
+            try:
+                ev = np.linalg.eigvalsh(Hn)
+                pd = ev[:, 0] > 1e-8 * ev[:, -1]
+                if pd.any():
+                    near = near[pd]
+                    sn = np.linalg.solve(Hn[pd], g[near][:, :, None])[:, :, 0]
+                    sz = np.max(np.abs(sn), axis=1)
+                    good = sz < NEWTON_MAX
+                    near = near[good]
+                    step[near], size[near], tol[near] = sn[good], sz[good], NEWTON_TOL
+            except np.linalg.LinAlgError:
+                pass
+        Pa[:, fr] += step
+        P[act] = Pa
+        act = act[size >= tol]
         if len(act) == 0:
             break
     return P
@@ -153,6 +189,225 @@ def vm_refine(x, y, w, a, b, c, iters=50, pen=None, free=(True, True, True), p=1
         The refined (a, b, c).
     """
     return refine_batch(design(x, p, eps3), y, w, [[a, b, c]], pen, free, iters)[0]
+
+
+def bound_refine(J, y, w, starts, refined, pen, free, a_bound, c_bound):
+    """
+    The candidates of a fit inside the bounds |p[0]| <= a_bound and |p[2]| <= c_bound.
+
+    A row that was refined to a point inside the bounds is that point. A row that was refined out
+    of the bounds gives the grid point it started from and the refinements with every parameter
+    that crossed a bound held at that bound (started from the grid point and from the refined
+    point, each with the offset that goes with it; kept when they stay inside the bounds): the
+    optimum of a fit that the bound limits lies on the bound, and it does not depend on the grid.
+
+    Parameters
+    ----------
+    J, y, w, pen, free : as for refine_batch.
+    starts, refined : sequences of parameter rows
+        The grid points and their refinements (refine_batch).
+    a_bound, c_bound : float
+        Bounds on the first and the third parameter.
+
+    Returns
+    -------
+    list of numpy.ndarray
+    """
+    free = [True] * J.shape[1] if free is None else list(free)
+    # the refinements along the bounds, as one batch per set of parameters held on a bound
+    rows, groups = [], {}
+    for p, s in zip(refined, starts):
+        out = (abs(p[0]) > a_bound, abs(p[2]) > c_bound)
+        if not (out[0] or out[1]):
+            rows.append([p])
+            continue
+        s = np.array(s, float)
+        row, batch = [s], groups.setdefault(out, [])
+        for q in (s.copy(), np.array(p, float)):  # from the grid point and from the refined point
+            for j, bound in ((0, a_bound), (2, c_bound)):
+                if out[j // 2]:
+                    q[j] = np.sign(p[j]) * bound / (1 + 2e-9)
+            row.append((out, len(batch)))
+            batch.append(q)
+        rows.append(row)
+    for out, batch in groups.items():
+        fr = [free[0] and not out[0], free[1], free[2] and not out[1]] + free[3:]
+        Q = np.array(batch)
+        if fr[1]:  # the offset that goes with the moved parameters
+            Q[:, 1] = np.angle(np.exp(1j * (y - Q @ J.T + np.outer(Q[:, 1], J[:, 1]))) @ w)
+        if any(fr):
+            Q = refine_batch(J, y, w, Q, pen, fr)
+        groups[out] = Q
+    cands = []
+    for row in rows:
+        for q in row:
+            if isinstance(q, tuple):
+                q = groups[q[0]][q[1]]
+                if abs(q[0]) > a_bound or abs(q[2]) > c_bound:
+                    continue
+            cands.append(q)
+    return cands
+
+
+# Grid kernels e^{-i a_i b_n} are numerically of low rank: about the range of the phase a_i b_n
+# over 2 pi, plus ~15. A kernel is stored as thin factors when its rank is below KFRAC of its
+# smaller side; the largest element of the error of the factors is KTOL (the single-precision
+# products themselves have a relative error of ~1e-7).
+KTOL, KFRAC = 3e-7, 0.6
+
+
+def thin(M, phase_range=None, tol=KTOL, frac=KFRAC):
+    """
+    Thin factors (L, R) of a kernel M with |L R - M| <= tol in every element, from its singular
+    value decomposition (the largest singular value left out bounds the error), or None when the
+    rank is above frac times the smaller side of M. phase_range: the range of the kernel's phase
+    (rad) when known; the decomposition is skipped when that already rules out a low rank.
+    """
+    small = min(M.shape)
+    if small < 8 or (phase_range is not None and phase_range / (2 * np.pi) > frac * small):
+        return None
+    try:
+        U, s, Vh = np.linalg.svd(M, full_matrices=False)
+    except np.linalg.LinAlgError:
+        # LAPACK gesdd (divide and conquer) can fail to converge on some kernels; gesvd does not
+        # share that failure. Without factors the kernel is used as it is (exact, slower).
+        try:
+            from scipy.linalg import svd as _svd
+            U, s, Vh = _svd(M, full_matrices=False, lapack_driver="gesvd")
+        except Exception:
+            return None
+    r = int(np.sum(s > tol))
+    if r > frac * small:
+        return None
+    return np.ascontiguousarray(U[:, :r] * s[:r]), np.ascontiguousarray(Vh[:r])
+
+
+def grid_kernel(a, b):
+    """
+    The kernel e^{-i a_i b_n} (complex128) of a grid a and a basis b. For a uniform grid it is
+    built by doubling, E[i + m] = E[i] e^{-i (a_m - a_0) b}, with a few rows of exponentials only.
+    """
+    n = len(a)
+    if n < 16 or not np.allclose(np.diff(a), a[1] - a[0], rtol=1e-9, atol=0.0):
+        return np.exp(-1j * a[:, None] * b[None, :])
+    E = np.empty((n, len(b)), complex)
+    E[0] = np.exp(-1j * a[0] * b)
+    m = 1
+    while m < n:
+        k = min(m, n - m)
+        np.multiply(E[:k], np.exp(-1j * (a[m] - a[0]) * b), out=E[m:m + k])
+        m += k
+    return E
+
+
+class TecKernel:
+    """
+    The kernel E (ngrid, nblk) of the first parameter's grid in single precision, with thin
+    factors L R = E when its rank is low: the products with it then cost about
+    rank / nblk as much.
+    """
+    __slots__ = ("M", "L", "R", "RT", "nbytes")
+
+    def __init__(self, E, phase_range=None):
+        self.M = E.astype(np.complex64)
+        self.L = self.R = self.RT = None
+        f = thin(E, phase_range)
+        if f is not None:
+            self.L, self.R = f[0].astype(np.complex64), f[1].astype(np.complex64)
+            self.RT = np.ascontiguousarray(self.R.T)
+        self.nbytes = self.M.nbytes + (0 if f is None else self.L.nbytes + 2 * self.R.nbytes)
+
+    def rows(self, G, rows=None):
+        """E[rows] @ G (rows None: all)."""
+        if self.L is None:
+            return (self.M if rows is None else self.M[rows]) @ G
+        return (self.L if rows is None else self.L[rows]) @ (self.R @ G)
+
+    def rows_t(self, Q, rows=None):
+        """E[rows].T @ Q (rows None: all)."""
+        if self.L is None:
+            return (self.M if rows is None else self.M[rows]).T @ Q
+        return self.RT @ ((self.L if rows is None else self.L[rows]).T @ Q)
+
+
+# Memory for the kernels of the third-order coefficients a fitter has had (MB)
+KERNEL_CACHE_MB = 128.0
+
+# A repeated fit of a node computes only the grid rows that can matter: with z_ref the coherent sum
+# of an earlier fit of the node on all rows, |F - F_ref| <= sum |z - z_ref| =: delta in every cell
+# (the kernels have unit modulus), so a row whose bound from the earlier fit plus delta stays
+# below what is needed is left out. ROUND times sum |z| is added to delta for the rounding of the
+# single-precision products. All rows are computed when more than ROWFRAC of them are needed, and
+# the reference is renewed then.
+ROUND, ROWFRAC = 4e-6, 0.5
+
+
+def _delta(z, zref):
+    return float(np.sum(np.abs(z - zref))) * (1 + 1e-6) + ROUND * float(np.sum(np.abs(z)))
+
+
+def fit_rows(st, z, key, topk):
+    """
+    Grid rows that can hold one of the topk best rows of a hard fit of z, from the state st of
+    the node's last fit on all rows (fit_store); None: all rows. The objective S of a cell
+    changes by at most delta, so a row with best cell S_ref + delta below the topk-th best row's
+    S_ref - delta cannot be among the topk.
+    """
+    if st.get("fkey") != key or st["fz"].shape != z.shape:
+        return None
+    d = _delta(z, st["fz"])
+    need = st["fs"] >= st["fsk"] - 2 * d
+    if np.count_nonzero(need) > ROWFRAC * len(need):
+        return None
+    return np.flatnonzero(need)
+
+
+def top_rows(s, k):
+    """Indices of the k largest of s, largest first and equal values in index order (the first k
+    of a stable sort of -s)."""
+    n = len(s)
+    if n <= 4 * k:
+        return np.argsort(-s, kind="stable")[:k]
+    cand = np.flatnonzero(s >= np.partition(s, n - k)[n - k])
+    return cand[np.argsort(-s[cand], kind="stable")][:k]
+
+
+def fit_store(st, z, sbest, key, topk):
+    st["fkey"], st["fz"], st["fs"] = key, np.array(z), sbest
+    st["fsk"] = float(np.partition(sbest, -topk)[-topk]) if len(sbest) > topk else float(sbest.min())
+
+
+def mf_rows(st, z, sig2T, key):
+    """
+    Grid rows that can hold a cell above the cut of cell_weights for the coherent sum z, from the
+    state st of the node's last mean-field update on all rows (mf_store); None: all rows.
+    """
+    if st.get("mkey") != key or st["mz"].shape != z.shape:
+        return None
+    d = _delta(z, st["mz"])
+    c = 0.0
+    if st["mbes"]:
+        c = 0.5 * np.log(2 * np.pi * max((st["mtop"] + d) / sig2T, 1.0)) + 1.0
+    need = (st["mrow"] + d) / sig2T + st["mlprow"] >= (st["mcell"] - d) / sig2T + st["mlpcell"] - c - PCUT
+    if np.count_nonzero(need) > ROWFRAC * len(need):
+        return None
+    return np.flatnonzero(need)
+
+
+def mf_store(st, z, F, lp, key, cks=None):
+    """State of a mean-field update on all rows: z, the largest objective |F| (or Re(e^{-i c} F)
+    without the offset) of each row, the largest cell with its log prior, and the largest log
+    prior of each row."""
+    R = np.abs(F) if cks is None else np.real(F * np.exp(-1j * cks).astype(np.complex64)[None, :])
+    row = R.max(axis=1).astype(float)
+    i = int(np.argmax(row))
+    j = int(np.argmax(R[i]))
+    st["mkey"], st["mz"], st["mrow"], st["mtop"], st["mbes"] = key, np.array(z), row, float(row[i]), cks is None
+    st["mcell"] = float(row[i])
+    if lp is None:
+        st["mlprow"], st["mlpcell"] = 0.0, 0.0
+    else:
+        st["mlprow"], st["mlpcell"] = lp.max(axis=1), float(lp[i, j])
 
 
 class FftFitter:
@@ -222,14 +477,24 @@ class FftFitter:
         self.tecs = np.arange(-tec_range, tec_range + tec_step / 2, tec_step)
         self.a = self.scale * self.tecs
         self.c3, self.eps3 = None, 0.0
+        self._kernels = OrderedDict()
         self.set_c3(c3)
         fr = np.fft.fftfreq(self.nfft, d=self.dnu)
         k = np.flatnonzero(np.abs(fr) <= delay_max)
         if len(k) == 0:
             k = np.array([0])
-        # the allowed FFT bins as a matrix product: the same values as the FFT, far fewer cells
-        self.Wk = np.exp(-2j * np.pi * np.outer(self.chan, k) / self.nfft)
+        # the allowed FFT bins as a matrix product: far fewer cells than the FFT. The kernel uses
+        # the block frequencies themselves, which for a regular channel grid gives the values of
+        # the FFT; block centres that are not on a regular grid (a channel count that nchan does
+        # not divide) then still get their own delay phase
         self.taus = fr[k]
+        self.Wk = np.exp(-2j * np.pi * np.outer(nu - nu[0], self.taus))
+        # the delay kernel as thin factors W_k = WA WB when its rank is low (WB None: WA = W_k)
+        f = thin(self.Wk, 2 * np.pi * (nu[-1] - nu[0]) * (self.taus.max() - self.taus.min()))
+        self.WA, self.WB, self.WBT = self.Wk, None, None
+        if f is not None:
+            self.WA, self.WB = f[0], f[1].astype(np.complex64)
+            self.WBT = np.ascontiguousarray(self.WB.T)
         self.cks = 2 * np.pi * self.taus * nu[0]  # c of each delay bin
         # hard bounds on (a, c): the refinement may not leave them
         self.a_bound = abs(self.scale) * tec_range * (1 + 1e-9)
@@ -249,12 +514,22 @@ class FftFitter:
         if c3 == self.c3:
             return
         self.c3, self.eps3 = c3, c3 / self.nu[0] ** 2
-        if self.eps3:
-            self.E = np.exp(-1j * self.a[:, None] * basis(self.x, self.p, self.eps3)[None, :])
+        if c3 in self._kernels:
+            self._kernels.move_to_end(c3)
         else:
-            self.E = np.exp(-1j * self.a[:, None] / self.x[None, :] ** self.p)
+            self._kernels[c3] = self.tec_kernel(basis(self.x, self.p, self.eps3) if self.eps3
+                                                else 1.0 / self.x ** self.p)
+            while len(self._kernels) > 1 and sum(
+                    k.nbytes for k in self._kernels.values()) > KERNEL_CACHE_MB * 2 ** 20:
+                self._kernels.popitem(last=False)
         # the grid search in single precision (relative error ~1e-6; the refinement is double)
-        self.E64 = self.E.astype(np.complex64)
+        self.K = self._kernels[c3]
+        self.E64 = self.K.M
+
+    def tec_kernel(self, b):
+        """The grid kernel e^{-i a_i b_n} of a basis b on the channel blocks."""
+        rng = (self.a.max() - self.a.min()) * (b.max() - b.min()) if len(self.a) else 0.0
+        return TecKernel(grid_kernel(self.a, b), rng)
 
     def phase(self, params, nu, ants=None):
         """Model phase (nrow, nfreq) of parameter rows (a, b, c) at frequencies nu (Hz); ants is
@@ -300,7 +575,12 @@ class FftFitter:
     def coherence(self, z, a=None):
         """F[i, k] = sum_n z_n exp(-i a_i B(x_n)) exp(-2 pi i k n / nfft); a is not used.
         Computed as E (z * W_k), one small matrix product in single precision."""
-        return (self.E64 @ (z[:, None] * self.Wk).astype(np.complex64)).astype(complex)
+        return self.coherence64(z).astype(complex)
+
+    def coherence64(self, z, rows=None):
+        """The coherence map as the single-precision product itself (complex64), for the grid
+        rows `rows` (None: all)."""
+        return _coh(self.K, self, z, rows)
 
     def stacked(self, z, a=None):
         """
@@ -309,19 +589,21 @@ class FftFitter:
         """
         return z, (basis(self.x, self.p, self.eps3) if self.eps3 else 1.0 / self.x ** self.p), self.x
 
-    def synthesis(self, W):
+    def synthesis(self, Wc, rows=None):
         """Adjoint of coherence: h_n = sum_ik W_ik e^{i a_i B(x_n)} e^{2 pi i k n / nfft}
-        = sum_k conj(W_k)_nk conj(E^T conj(W))_nk, one small matrix product in single precision."""
-        G = np.conj(self.E64.T @ np.conj(W).astype(np.complex64))
-        return np.sum(np.conj(self.Wk) * G, axis=1)
+        = conj(sum_k (W_k)_nk (E^T conj(W))_nk), small matrix products in single precision.
+        Wc: conj(W) in single precision; rows: the grid rows that it holds (cell_weights); None:
+        all."""
+        return _synth(self.K, self, Wc, rows)
 
-    def fit(self, z, a=None, prior=None, p0=None):
+    def fit(self, z, a=None, prior=None, p0=None, st=None):
         """
         Best (a, b, c) for a coherent sum z; None without data.
 
         With a prior (prior.Prior) the objective is sum |z| cos(arg z - model) + sigma^2 log p;
         `a` is the antenna index the prior and the delay-window centre are looked up for.
         p0 (the node's current parameters) is not used: the search is global.
+        st: a dict that holds the state of the node between its fits (see fit_rows), or None.
         """
         if not np.any(np.abs(z) > 0):
             return None
@@ -331,39 +613,45 @@ class FftFitter:
         b0 = self.offset_of(a)
         if b0:
             z = z * np.exp(-1j * b0)  # and of the fixed offset
-        F = self.coherence(z)
+        off_prec = 0.0
+        if prior is not None and self.fit_offset and np.isfinite(prior.sig_off) and a != prior.ref:
+            off_prec = prior.sig2 / prior.sig_off ** 2
+        key, rows = (self.c3, cs, b0, id(prior)), None
+        if st is not None and off_prec == 0:
+            rows = fit_rows(st, z, key, self.topk)
+        F = self.coherence64(z, rows)
         # sum_n z conj(model) = e^{-i c_k} F_ik; its modulus when the offset is free
         S = np.abs(F) if self.fit_offset else np.real(F * np.exp(-1j * self.cks)[None, :])
         pen, boff = None, None
         if prior is not None:
-            off_prec = prior.sig2 / prior.sig_off ** 2 if (
-                self.fit_offset and np.isfinite(prior.sig_off) and a != prior.ref) else 0.0
             if off_prec > 0:
                 # zero-mean Gaussian prior on the offset b: maximise |F| cos(arg F - c - b)
                 # - prec b^2 / 2 over b, linearised: b = phi |F| / (|F| + prec)
-                phi = wrap(np.angle(F) - self.cks[None, :])
-                boff = phi * np.abs(F) / (np.abs(F) + off_prec)
-                S = np.abs(F) * np.cos(phi - boff) - 0.5 * off_prec * boff ** 2
-            S = S + prior.sig2 * prior.lp(a, self.tecs, self.taus, self.centre_of(a))
+                Fd = F.astype(complex)
+                phi = wrap(np.angle(Fd) - self.cks[None, :])
+                boff = phi * np.abs(Fd) / (np.abs(Fd) + off_prec)
+                S = np.abs(Fd) * np.cos(phi - boff) - 0.5 * off_prec * boff ** 2
+            lp = prior.lp(a, self.tecs, self.taus, self.centre_of(a))
+            S = S + prior.sig2 * (lp if rows is None else lp[rows])
             pen = prior.penalty(a)
             pen[0][2] -= cs
-        kbest = np.argmax(S, axis=1)
-        sbest = S[np.arange(len(self.a)), kbest]
+        sbest = S.max(axis=1).astype(float)
+        if st is not None and off_prec == 0 and rows is None:
+            fit_store(st, z, sbest, key, self.topk)
         y, w = np.angle(z), np.abs(z)
         starts = []
-        for i in np.argsort(-sbest)[:self.topk]:
-            c = self.cks[kbest[i]]
+        for i in top_rows(sbest, self.topk):
+            k = int(np.argmax(S[i]))
+            c = self.cks[k]
             if boff is not None:
-                b = boff[i, kbest[i]]
+                b = boff[i, k]
             else:
-                b = np.angle(F[i, kbest[i]]) - c if self.fit_offset else 0.0
-            starts.append([self.a[i], b, c])
+                b = np.angle(complex(F[i, k])) - c if self.fit_offset else 0.0
+            starts.append([self.a[i if rows is None else rows[i]], b, c])
         J = design(self.x, self.p, self.eps3)
         refined = refine_batch(J, y, w, starts, pen, self.free)
         best, bc = None, np.inf
-        for p, st in zip(refined, starts):
-            if abs(p[0]) > self.a_bound or abs(p[2]) > self.c_bound:
-                p = np.array(st)  # refined out of the bounds: keep the grid point
+        for p in bound_refine(J, y, w, starts, refined, pen, self.free, self.a_bound, self.c_bound):
             cost = -np.sum(w * np.cos(y - J @ p))
             if pen is not None:
                 cost += 0.5 * np.sum(pen[1] * (p - pen[0]) ** 2)
@@ -387,7 +675,234 @@ class FftFitter:
                 params[:, 2] / (2 * np.pi * self.nu[0]))
 
 
-def meanfield_update(z, fitter, sig2, T, a=None, prior=None):
+def _coh(K, D, z, rows=None):
+    """F = E (z W_k) on the grid rows `rows` (None: all) of the kernel K (TecKernel), with the
+    delay kernel of the fitter D (W_k = WA WB)."""
+    P = K.rows((z[:, None] * D.WA).astype(np.complex64), rows)
+    return P if D.WB is None else P @ D.WB
+
+
+def _synth(K, D, Wc, rows=None):
+    """conj(sum_k (W_k)_nk (E^T conj(W))_nk) for the conjugate weights Wc = conj(W) (complex64)
+    on the grid rows `rows` (None: all) of the kernel K, with the delay kernel of the fitter D."""
+    Q = Wc if D.WB is None else Wc @ D.WBT
+    return np.conj(np.sum(D.WA * K.rows_t(Q, rows), axis=1))
+
+
+# Mean-field cell weights: cells whose posterior weight is below e^-PCUT (1e-14) of the largest are
+# left out. Their sum over the whole grid is below the rounding error of the single-precision grid
+# products. (Kept as tiny numbers they become subnormal in single precision, which makes the
+# synthesis product many times slower.)
+PCUT = 32.0
+# a map with every kappa = |F| / sigma^2 T below this has its weights computed in single precision
+KAP_SINGLE = 32.0
+
+# Exponentially scaled modified Bessel functions I0 and I1 for x >= 0, many times faster than
+# scipy.special.i0e and i1e on large arrays. Below _BES_X: I0 e^-x as piecewise cubics
+# (Hermite, from the values and derivatives on a grid of step _BES_X / _BES_N), and I1 e^-x from
+# the derivative of the same cubic, d/dx (I0 e^-x) = (I1 - I0) e^-x, so that both come from one
+# set of table look-ups. Above _BES_X: the asymptotic series. Relative error of I0 e^-x below
+# 1e-11, absolute error of I1 e^-x below 1e-9.
+# i01e32: both in single precision for x < _BES_X, by linear interpolation in tables of _BES_NL
+# intervals (relative error of I0 e^-x and absolute error of I1 e^-x ~2e-7).
+_BES_X, _BES_N, _BES_TERMS, _BES_NL = 32.0, 8192, 10, 65536
+_BES = {}
+
+
+def _bessel_tables():
+    from scipy.special import i0e, i1e
+    h = _BES_X / _BES_N
+    x = np.arange(_BES_N + 2) * h
+    f = i0e(x)
+    d = h * (i1e(x) - f)
+    fa, fb, da, db = f[:-1], f[1:], d[:-1], d[1:]
+    # cubic in t = (x - x_j) / h through the values and derivatives at both ends of an interval:
+    # c0 + c1 t + c2 t^2 + c3 t^3; its derivative over h (plus the cubic) gives I1 e^-x
+    c2, c3 = 3 * (fb - fa) - 2 * da - db, 2 * (fa - fb) + da + db
+    C = (fa.copy(), da.copy(), c2, c3)
+    # asymptotic series: I_nu e^-x sqrt(2 pi x) = sum_n c_n / x^n,
+    # c_n = c_n-1 * -(4 nu^2 - (2 n - 1)^2) / (8 n)
+    A = np.ones((2, _BES_TERMS))
+    for nu in (0, 1):
+        for n in range(1, _BES_TERMS):
+            A[nu, n] = A[nu, n - 1] * -(4 * nu ** 2 - (2 * n - 1) ** 2) / (8 * n)
+    xl = np.arange(_BES_NL + 2) * (_BES_X / _BES_NL)
+    v0, v1 = i0e(xl), i1e(xl)
+    L = tuple(v.astype(np.float32) for v in (v0[:-1], np.diff(v0), v1[:-1], np.diff(v1)))
+    _BES.update(C=C, A=A, s=1.0 / h, L=L, sl=np.float32(_BES_NL / _BES_X))
+
+
+def i01e32(x):
+    """(I0(x) e^-x, I1(x) e^-x) in single precision for a float32 array 0 <= x < _BES_X."""
+    if not _BES:
+        _bessel_tables()
+    v0, d0, v1, d1 = _BES["L"]
+    s = x * _BES["sl"]
+    fl = np.floor(s)
+    j = fl.astype(np.intp)
+    s -= fl
+    f0 = np.take(d0, j, mode="clip")
+    f0 *= s
+    f0 += np.take(v0, j, mode="clip")
+    f1 = np.take(d1, j, mode="clip")
+    f1 *= s
+    f1 += np.take(v1, j, mode="clip")
+    return f0, f1
+
+
+def i01e(x):
+    """(I0(x) e^-x, I1(x) e^-x) for an array x >= 0 (see _BES_X above)."""
+    if not _BES:
+        _bessel_tables()
+    x = np.asarray(x, float)
+    A = _BES["A"]
+
+    def small(v):
+        c0, c1, c2, c3 = _BES["C"]
+        s = v * _BES["s"]
+        j = s.astype(np.intp)
+        s -= j  # t
+        g3, g2, g1 = (np.take(c, j, mode="clip") for c in (c3, c2, c1))
+        f0 = g3 * s
+        f0 += g2
+        f0 *= s
+        f0 += g1
+        f0 *= s
+        f0 += np.take(c0, j, mode="clip")
+        # the derivative of the cubic (in x: times 1 / h), plus the cubic
+        g3 *= 3.0
+        g3 *= s
+        g2 *= 2.0
+        g3 += g2
+        g3 *= s
+        g3 += g1
+        g3 *= _BES["s"]
+        g3 += f0
+        return f0, g3
+
+    def large(v):
+        r = 1.0 / v
+        p0, p1 = np.full(v.shape, A[0, -1]), np.full(v.shape, A[1, -1])
+        for n in range(_BES_TERMS - 2, -1, -1):
+            p0 *= r
+            p0 += A[0, n]
+            p1 *= r
+            p1 += A[1, n]
+        r *= 0.5 / np.pi
+        np.sqrt(r, out=r)
+        p0 *= r
+        p1 *= r
+        return p0, p1
+
+    shape = x.shape
+    x = x.ravel()
+    if x.size == 0:
+        return np.zeros(shape), np.zeros(shape)
+    if float(x.max()) < _BES_X:
+        f0, f1 = small(x)
+    elif float(x.min()) >= _BES_X:
+        f0, f1 = large(x)
+    else:
+        lo = x < _BES_X
+        f0, f1 = np.empty(x.shape), np.empty(x.shape)
+        f0[lo], f1[lo] = small(x[lo])
+        hi = ~lo
+        f0[hi], f1[hi] = large(x[hi])
+    return f0.reshape(shape), f1.reshape(shape)
+
+
+def cell_weights(F, sig2T, lp=None, cks=None):
+    """
+    Mean-field weights of the (TEC, delay) cells from a coherence map F (complex64 or complex128).
+
+    With the offset in the model (cks None) the cell posterior is P ~ I0(kappa) p(cell),
+    kappa = |F| / sig2T, and the weight W = P A(kappa) e^{i arg F}, A = I1 / I0, normalised by
+    sum P. Without it (cks: c of the delay bins) P ~ exp(Re(e^{-i c} F) / sig2T) p(cell) and
+    W = P e^{i c}. lp: log prior p on the grid, or None.
+
+    Returns
+    -------
+    rows, Wc
+        The TEC grid rows with a cell above e^-PCUT of the largest posterior weight (None: all
+        rows) and the conjugate of their weights, conj(W), in single precision
+        (len(rows), ndelay), as the synthesis takes it; cells below the cut are 0.
+    """
+    if cks is None:
+        absF = np.abs(F)
+        # a flat posterior (every kappa small: all cells count) in single precision, where the
+        # rounding of |F| and of the Bessel functions is below that of F itself; a peaked one
+        # (few cells count) in double precision
+        single = absF.dtype == np.float32 and float(absF.max()) < KAP_SINGLE * sig2T * (1 - 1e-6)
+        if single:
+            kap = absF * np.float32(1.0 / sig2T)
+            u = kap.copy() if lp is None else np.add(kap, lp, dtype=np.float32, casting="same_kind")
+        else:
+            if absF.dtype != float:
+                absF = np.abs(F.astype(complex))
+            kap = absF / sig2T
+            u = kap.copy() if lp is None else kap + lp
+        m = float(u.max())
+        # log P = u + log(I0(kappa) e^-kappa), the last term between -c and 0
+        thr = m - (0.5 * np.log(2 * np.pi * max(float(kap.max()), 1.0)) + 1.0) - PCUT
+        if float(u.min()) >= thr:
+            keep = None
+            kk, e, Fk, ak = kap.ravel(), u.ravel(), F.ravel(), absF.ravel()
+        else:
+            keep = u >= thr
+            kk, e, Fk, ak = kap[keep], u[keep], F[keep], absF[keep]
+        b0, b1 = i01e32(kk) if single else i01e(kk)
+        e -= e.dtype.type(m)
+        np.exp(e, out=e)
+        b0 *= e
+        b1 *= e
+        b1 /= np.maximum(ak, 1e-30)
+        b1 *= b1.dtype.type(1.0 / float(np.sum(b0, dtype=float)))
+        w = np.conj(Fk) * b1.astype(np.float32, copy=False)
+    else:
+        L = np.real(F * np.exp(-1j * cks)[None, :]) / sig2T
+        if lp is not None:
+            L = L + lp
+        m = float(L.max())
+        keep = L >= m - PCUT
+        col = np.broadcast_to(np.exp(-1j * cks)[None, :], F.shape)
+        if keep.all():
+            keep = None
+            e = np.exp(L.ravel() - m)
+            w = e * col.ravel()
+        else:
+            e = np.exp(L[keep] - m)
+            w = e * col[keep]
+        w = w / float(np.sum(e))
+    w = w.astype(np.complex64, copy=False)
+    if keep is None:
+        return None, w.reshape(F.shape)
+    rsel = keep.any(axis=1)
+    rows = np.flatnonzero(rsel)
+    Wc = np.zeros((len(rows), F.shape[1]), np.complex64)
+    Wc[keep[rows]] = w
+    return rows, Wc
+
+
+def soft_weights(st, zd, sig2T, lp, key, coh, ngrid, cks=None):
+    """
+    The mean-field weights of a node for its (demodulated) coherent sum zd: (rows, Wc) as
+    cell_weights, from the coherence map coh(rows) computed on the grid rows that can hold a cell
+    above the cut only (mf_rows, with the state st of the node; None: always all rows).
+    """
+    rows0 = None if st is None else mf_rows(st, zd, sig2T, key)
+    F = coh(rows0)
+    rows, Wc = cell_weights(F, sig2T, lp if (lp is None or rows0 is None) else lp[rows0], cks)
+    if rows0 is not None:
+        return (rows0 if rows is None else rows0[rows]), Wc
+    if st is not None:
+        if rows is not None and len(rows) <= ROWFRAC * ngrid:
+            mf_store(st, zd, F, lp, key, cks)
+        else:
+            st.pop("mkey", None)
+    return rows, Wc
+
+
+def meanfield_update(z, fitter, sig2, T, a=None, prior=None, st=None):
     """
     Posterior-mean gain of one station given its coherent sum z (mean-field start-up).
 
@@ -397,32 +912,23 @@ def meanfield_update(z, fitter, sig2, T, a=None, prior=None):
         h(n) = sum_cells P A(kappa) e^{i(arg F - c)} e^{i(a B(x_n) + c x_n)},  A = I1 / I0.
     Without the offset in the model, P ~ exp(Re(e^{-i c} F) / (sigma^2 T)) p(cell) and
         h(n) = sum_cells P e^{i(a B(x_n) + c x_n)}.
+    The cells with a negligible posterior are left out of the sum (cell_weights).
     A fitter with its own `meanfield` method (faraday.FrFitter) computes the update itself.
+    st: a dict that holds the state of the node between its updates (see mf_rows), or None.
     """
     if hasattr(fitter, "meanfield"):
-        return fitter.meanfield(z, sig2, T, a, prior)
-    from scipy.special import i0e, i1e
+        return fitter.meanfield(z, sig2, T, a, prior, st)
     cs = fitter.shift(a)
     if cs:
         z = z * np.exp(-1j * cs * fitter.x)
     b0 = fitter.offset_of(a)
     if b0:
         z = z * np.exp(-1j * b0)
-    F = fitter.coherence(z)
-    if fitter.fit_offset:
-        kap = np.abs(F) / (sig2 * T)
-        L = np.log(i0e(kap)) + kap
-    else:
-        L = np.real(F * np.exp(-1j * fitter.cks)[None, :]) / (sig2 * T)
-    if prior is not None:
-        L = L + prior.lp(a, fitter.tecs, fitter.taus, fitter.centre_of(a))
-    P = np.exp(L - L.max())
-    P /= P.sum()
-    if fitter.fit_offset:
-        W = P * (i1e(kap) / i0e(kap)) * np.exp(1j * np.angle(F))
-    else:
-        W = P * np.exp(1j * fitter.cks)[None, :]
-    h = fitter.synthesis(W)
+    lp = None if prior is None else prior.lp(a, fitter.tecs, fitter.taus, fitter.centre_of(a))
+    rows, Wc = soft_weights(st, z, sig2 * T, lp, (fitter.c3, cs, b0, id(prior)),
+                            lambda r: fitter.coherence64(z, r), len(fitter.a),
+                            None if fitter.fit_offset else fitter.cks)
+    h = fitter.synthesis(Wc, rows)
     if b0:
         h = h * np.exp(1j * b0)
     return h * np.exp(1j * cs * fitter.x) if cs else h
