@@ -637,6 +637,10 @@ def build_parser():
                                    help="For soltype treemf: TEC prior. 'geometric' gives each station a zero-mean prior whose width grows with its ionospheric pierce-point distance from the reference station, 'none' uses only the --treemf-tecmax bound. The default is 'geometric'. A list gives one value per --soltype-list entry (see --treemf-model).",
                                    type=per_solve_str,
                                    default='geometric')
+    calibrationparser.add_argument('--treemf-bandpass',
+                                   help="For soltype treemf: 'measure' measures an amplitude template per station and channel from the data against the model (in a pass over the data before the solve) and multiplies it into the model. The fit weights each channel by the data and model amplitudes, so when the model lacks the stations' bandpass and sensitivity (for example the international stations' larger collecting area, or a strongly curved LBA bandpass), stations and channels with a low response get too much weight; the template restores the optimal weighting and puts the model on the amplitude scale of the data. It matters for weak long-baseline signals; the pass costs little compared with the solve. 'none' uses the model as it is. The template is written to <h5parm>.bandpass.npz. The default is 'none'. A list gives one value per --soltype-list entry (see --treemf-model).",
+                                   type=per_solve_str,
+                                   default='none')
     calibrationparser.add_argument('--treemf-tecsig100',
                                    help='For soltype treemf with --treemf-tecprior geometric: prior width in TECU at 100 km pierce-point separation; it scales with separation^(5/6). The default is 0.25. A list gives one value per --soltype-list entry (see --treemf-model).',
                                    type=per_solve_float,

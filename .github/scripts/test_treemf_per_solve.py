@@ -94,6 +94,14 @@ class TestSolveSettings(unittest.TestCase):
         self.assertNotIn('ddecal.treemf.delayadapt', k2)
         self.assertEqual((k2['ddecal.treemf.model'], k2['ddecal.treemf.propagate']), ('tec', 'False'))
 
+    def test_bandpass_per_solve(self):
+        a = self.args(treemf_bandpass="['measure',None,'none']")
+        k0 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=0))
+        k2 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=2))
+        self.assertEqual(k0['ddecal.treemf.bandpass'], 'measure')
+        self.assertNotIn('ddecal.treemf.bandpass', k2)  # 'none': the solver default, not passed
+        self.assertEqual(parse('--treemf-bandpass', 'measure')['treemf_bandpass'], 'measure')
+
     def test_dd_keys_per_solve(self):
         a = self.args(treemf_delayshare=[True, None, False], treemf_offsetshare='[False,None,True]',
                       treemf_tec3="['auto',None,'0']", treemf_tec3_ddprofile=['all', None, None])
@@ -124,7 +132,8 @@ class TestSolveSettings(unittest.TestCase):
                    dict(treemf_delayadapt=[1, None, 0], DDE=True),
                    dict(treemf_tec3=['auto', None, 'x']),
                    dict(treemf_tec3_fof2file=[fof2, None, None]),
-                   dict(treemf_tec3_ddprofile=['bright', None, 'some'])]
+                   dict(treemf_tec3_ddprofile=['bright', None, 'some']),
+                   dict(treemf_bandpass=['measure', None, 'yes'])]
             for kw in bad:
                 with self.assertRaises(Exception, msg=str(kw)):
                     check_treemf_per_solve(self.args(**kw))

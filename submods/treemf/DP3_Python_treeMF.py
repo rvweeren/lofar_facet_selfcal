@@ -62,6 +62,17 @@ treeMF keys (<step>.treemf.*):
                         least twice the number of channel blocks across the band is always used.
                         The search cost is proportional to the number of (TEC, delay) grid cells.
                         Models without a free phase offset set their own finer grid
+  bandpass              'none' (default) or 'measure': an amplitude template per station and
+                        channel, measured from the data against the model in a pass over all
+                        intervals before the solve, is multiplied into the model (V = g_p g_q M).
+                        The fit weights a channel by w |V| |M|, so a model column without the
+                        stations' bandpass and sensitivity (international stations have more
+                        collecting area) gives channels and stations with a low response too
+                        much weight; the template gives the optimal weights w |V|^2 and a model
+                        with the amplitude scale of the data. The measurement has no
+                        significance cut, so weak stations are not biased (submods.treemf.bandpass).
+                        Written to <h5parm>.bandpass.npz. Not for the phase-difference models
+                        (rm, polalign), whose amplitude comes from the data
   delaycentre           centre of each station's delay window (the bound delaymax applies around it):
                         'zero' (default), 'track' (from the data: a delay track per station over
                         the whole MS, see below) or an h5parm with delay000 (e.g. a previous solve,
@@ -354,6 +365,7 @@ import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from submods.treemf import bandpass as bpmod  # noqa: E402
 from submods.treemf import parset as ps  # noqa: E402
 from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps,  # noqa: E402
                                        to_intervals, viterbi)
@@ -393,7 +405,7 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, dela
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
-                       nfft=None,
+                       nfft=None, bandpass="none",
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
                        rmextract_ionexpath="./IONEXdata/", rmextract_server="http://chapman.upc.es",
@@ -815,6 +827,12 @@ def configure(kv):
         if tm["delaycentre"] not in ("zero", "track") and not os.path.exists(tm["delaycentre"]):
             raise ValueError(f"treemf.delaycentre must be 'zero', 'track' or an existing h5parm, "
                              f"got {tm['delaycentre']}")
+    tm["bandpass"] = str(tm["bandpass"]).strip().lower()
+    if tm["bandpass"] not in ("none", "measure"):
+        raise ValueError(f"treemf.bandpass must be 'none' or 'measure', got {tm['bandpass']}")
+    if tm["bandpass"] != "none" and tm["kind"] != "tec":
+        raise ValueError("treemf.bandpass applies to fits against a model column, not to the rm and "
+                         "polalign models (their amplitude comes from the data)")
     tm["minsnr"] = "auto" if str(tm["minsnr"]).lower() == "auto" else float(tm["minsnr"])
     tm["tec3"] = "auto" if str(tm["tec3"]).strip().lower() == "auto" else float(tm["tec3"])
     tm["tec3_fof2file"] = None if tm["tec3_fof2file"] in (None, "", "None", "none") else tm["tec3_fof2file"]
@@ -1134,6 +1152,8 @@ def prepare(i):
                        pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none", snrtab=G.get("snrtab"),
                        pdiff_lag=tm["pdifflag"])
     slots += [None] * (solint - len(slots))
+    if G.get("bp") is not None:
+        bpmod.apply(slots, G["bp"])
     alpha = None
     if pd:
         # model-free: the signal amplitude of the phase difference from the data, as the model
@@ -1391,6 +1411,8 @@ def dd_problem(i, prev):
     slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], c["modelcolumns"],
                        c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], fr=fr)
     slots += [None] * (solint - len(slots))
+    if G.get("bp") is not None:
+        bpmod.apply(slots, G["bp"])
     # sensitivity per antenna over all directions, counted on the first antenna of its group (as
     # the nodes of build_nodes), for the reference
     group_of = S["group_of"]
@@ -2336,6 +2358,62 @@ def run_intervals(intervals, t_start, label="intervals"):
     return results
 
 
+def bandpass_chunk(intervals):
+    """Sums of the amplitude-template measurement over the given intervals (bandpass=measure)."""
+    c, S = G["c"], G["S"]
+    info, solint, tm = S["info"], S["solint"], c["treemf"]
+    acc = None
+    for i in intervals:
+        s0 = i * solint
+        slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"],
+                           c["modelcolumns"] if c["ndir"] > 1 else c["modelcolumn"],
+                           c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"],
+                           fr=tm["fr"] != "none")
+        nh = next((1 if sl["d"].ndim == 2 else sl["d"].shape[0] for sl in slots if sl is not None), None)
+        if nh is None:
+            continue
+        acc = bpmod.add_slots(bpmod.empty(G["bp_layout"], nh) if acc is None else acc, slots,
+                              G["bp_layout"])
+    return acc
+
+
+def measure_bandpass(t_start):
+    """
+    bandpass=measure: the amplitude template g (nchan, nant) from all intervals, printed per
+    station and written to <h5parm>.bandpass.npz.
+    """
+    c, S = G["c"], G["S"]
+    info, nint, nant = S["info"], S["nint"], S["nant"]
+    lay = bpmod.layout(info.nu, nant)
+    G["bp_layout"] = lay
+    nchunk = max(1, min(c["nproc"], nint))
+    edges = np.linspace(0, nint, nchunk + 1).astype(int)
+    jobs = [list(range(edges[j], edges[j + 1])) for j in range(nchunk) if edges[j + 1] > edges[j]]
+    acc = None
+    for part in parallel_map(bandpass_chunk, jobs, "bandpass"):
+        if part is not None:
+            acc = bpmod.merge(acc, part)
+    if acc is None:
+        print("bandpass: no data, no template")
+        return None
+    g, inf = bpmod.fit(acc, lay, info.nu)
+    names = info.names
+    sel = [k for k in info.used if not np.isnan(inf["x"]).all(axis=0)[k]]
+    ref = np.median(g[:, sel], axis=1) if sel else np.ones(len(info.nu))
+    fs = np.unique(np.linspace(0, len(info.nu) - 1, 5).round().astype(int))
+    print(f"bandpass ({time.time() - t_start:.0f} s): template from {nint} intervals, blocks of "
+          f"{inf['cb']} channels, {inf['nbin']} bins; per station the level relative to the median "
+          f"station at " + ", ".join(f"{info.nu[f] / 1e6:.1f}" for f in fs) + " MHz, the "
+          f"polynomial degree and the bins measured to S/N > {bpmod.SNR_GOOD:g}")
+    for k in info.used:
+        print(f"  {names[k]:10} " + " ".join(f"{g[f, k] / ref[f]:6.3f}" for f in fs)
+              + f"   deg {inf['deg'][k]:2d}  {inf['ngood'][k]:3d} / {inf['nbin']} bins")
+    np.savez(c["h5parm"] + ".bandpass.npz", nu=info.nu, ant=np.array(names), g=g, x=inf["x"],
+             xe=inf["xe"], bin_freq=inf["bnu"], deg=inf["deg"], ngood=inf["ngood"],
+             block_chan=inf["cb"])
+    return g
+
+
 def delay_track(t_start):
     """
     Delay-window centres from the data (delaycentre=track): per interval and antenna (s), the
@@ -2732,6 +2810,8 @@ def main(argv=None):
                 f"term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
              if tm["fr"] != "none" else ""))
     nint, nsub, nant = S["nint"], S["nsub"], S["nant"]
+    if tm["bandpass"] == "measure":
+        G["bp"] = measure_bandpass(t_start)
     trk_blk, trk_info = None, None
     if tm["kind"] != "rm" and tm["delaycentre"] == "track":
         G["centre"], trk_blk, trk_info = delay_track(t_start)

@@ -42,6 +42,7 @@ TREEMF_PER_SOLVE = {
     'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0, 'treemf_delayadapt': 0,
     'treemf_tec3': '0', 'treemf_tec3_block': 15.0, 'treemf_tec3_max': 40.0,
     'treemf_tec3_maxstep': 10.0, 'treemf_tec3_fof2file': None, 'treemf_tec3_ddprofile': 'bright',
+    'treemf_bandpass': 'none',
 }
 
 
@@ -115,6 +116,7 @@ def treemf_solve_settings(args, soltypenumber):
     out['treemf_model'] = str(out['treemf_model']).strip()
     out['treemf_tec3'] = str(out['treemf_tec3']).strip().lower()
     out['treemf_tecprior'] = str(out['treemf_tecprior']).strip()
+    out['treemf_bandpass'] = str(out['treemf_bandpass']).strip().lower()
     out['treemf_tec3_ddprofile'] = str(out['treemf_tec3_ddprofile']).strip().lower()
     if not model_fits_delay(out['treemf_model']):
         out['treemf_delaycentre'], out['treemf_delayadapt'], out['treemf_delaysigma'] = 'zero', 0, None
@@ -223,6 +225,8 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
     new += "ddecal.treemf.tecmax=" + str(a["treemf_tecmax"]) + " "
     new += "ddecal.treemf.tecprior=" + str(a["treemf_tecprior"]) + " "
     new += "ddecal.treemf.tecsig100=" + str(a["treemf_tecsig100"]) + " "
+    if a["treemf_bandpass"] != "none":
+        new += "ddecal.treemf.bandpass=" + a["treemf_bandpass"] + " "
     if a["treemf_delaysigma"] is not None:
         new += "ddecal.treemf.delaysigma=" + str(a["treemf_delaysigma"]) + " "
     new += "ddecal.treemf.propagate=" + str(bool(a["treemf_propagate"])) + " "
