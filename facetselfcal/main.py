@@ -349,7 +349,7 @@ from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel
                                   model_radius as polalign_model_radius,
                                   MULTISCALE_MAXSCALES as POLALIGN_MULTISCALE_MAXSCALES,
                                   model_imaging_command as polalign_model_imaging_command,
-                                  wsclean_has_option,
+                                  rm_deconvolution_available as polalign_rm_deconvolution_available,
                                   ms_channel_frequencies, predict_command as polalign_predict_command,
                                   reference_index as polalign_reference_index,
                                   solve_command as polalign_solve_command)
@@ -2198,7 +2198,9 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
                                        uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
                                        multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
                                        multiscale_maxscales=maxscales,
-                                       rm_deconvolution=wsclean_has_option('-rm-deconvolution')), log=True)
+                                       rm_deconvolution=polalign_rm_deconvolution_available(),
+                                       parallel_deconvolution=args['paralleldeconvolution'],
+                                       parallel_gridding=args['parallelgridding']), log=True)
 
     # off-axis sources are left out of the model
     with table(mslist_pa[0] + '/FIELD', ack=False) as t:
@@ -2214,12 +2216,17 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
                    + (' and ' + args['polalign_region'] if radius is not None and args['polalign_region'] else '')
                    + ' (%.1f%% of the pixels)' % (100. * kept))
 
+    # MODEL_POLALIGN carries all four correlations: Sisco in its full mode when the run compresses its
+    # model columns with Sisco (the stokes_i and diagonal modes would drop the polarised signal)
+    sisco = args['modelstoragemanager'] is not None and 'sisco' in str(args['modelstoragemanager'])
+    storagemanager = 'sisco' if sisco else None
     parmdbs = []
     for msnumber, ms, parmdb, solint, nchan, earlier in jobs:
-        run(polalign_predict_command(ms, modelname, divfreqs, nout, ncpu=args['ncpu_max_WSClean']), log=True)
+        run(polalign_predict_command(ms, modelname, divfreqs, nout, ncpu=args['ncpu_max_WSClean'],
+                                     storagemanager=storagemanager), log=True)
         if len(earlier) > 0:  # the solutions solved before in this cycle, as DDECal sees MODEL_DATA
             applycal(ms, earlier, msincol=POLALIGN_MODEL_COLUMN, msoutcol=POLALIGN_MODEL_COLUMN, dysco=False,
-                     invert=False)
+                     invert=False, modelstoragemanager=storagemanager)
         for f in [parmdb, parmdb + '.sums.npz', parmdb + '.fit.json']:
             Path(f).unlink(missing_ok=True)
         run(polalign_solve_command(ms, parmdb, int(format_solint(solint, ms)), format_nchan(nchan, ms),
@@ -5199,17 +5206,27 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             if inmemory:
                 cmd += '-in-memory '
         if args['groupms_h5facetspeedup'] and len(mslist) > 1 and facetregionfile is not None:
-            msliststring_concat = ' '.join(map(str, mslist_concat))
-            terminal_print('WSCLEAN IMAGING: ', cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat)
-            logger.info('WSCLEAN IMAGING: ' + cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat)
-            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring_concat,
-                logfile=None if dirtypsfonly else wsclean_logfile(imageout))
+            imaging_msstring = ' '.join(map(str, mslist_concat))
         else:
-            terminal_print('WSCLEAN IMAGING: ', cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring)
-            logger.info('WSCLEAN IMAGING: ' + cmd + '-nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring)
-            #if imageout != 'imageDD_auto_003':
-            run(cmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + msliststring,
-                logfile=None if dirtypsfonly else wsclean_logfile(imageout))
+            imaging_msstring = msliststring
+        # Full-pol: WSClean deconvolves in Faraday depth (-rm-deconvolution) only with -pol QU, so
+        # Stokes I/V and Q/U are imaged in two runs with the same name (same output file names as IQUV).
+        # Not with -multiscale and -parallel-deconvolution together: WSClean 3.8 hangs in -rm-deconvolution then.
+        # Not with a primary-beam correction in WSClean: it needs all four polarisations in one run.
+        polruns = [(cmd, imageout)]
+        if fullpol and '-pol iquv -join-polarizations ' in cmd and channelsout > 1 \
+                and polalign_rm_deconvolution_available() \
+                and not ('-multiscale ' in cmd and '-parallel-deconvolution ' in cmd) \
+                and not any(opt in cmd for opt in ('-apply-primary-beam', '-apply-facet-beam', '-grid-with-beam')):
+            polruns = [(cmd.replace('-pol iquv ', '-pol iv '), imageout),
+                       (cmd.replace('-pol iquv -join-polarizations ',
+                                    '-pol qu -join-polarizations -squared-channel-joining -rm-deconvolution '),
+                        imageout + '-QU')]
+        for polcmd, logname in polruns:
+            fullcmd = polcmd + ' -nmiter ' + str(nmiter) + ' -niter ' + str(niter) + ' ' + imaging_msstring
+            terminal_print('WSCLEAN IMAGING: ', fullcmd)
+            logger.info('WSCLEAN IMAGING: ' + fullcmd)
+            run(fullcmd, logfile=None if dirtypsfonly else wsclean_logfile(logname))
 
         if dirtypsfonly:  # dirty images and PSFs for WR-NNLS-CLEAN fit, nothing else to do
             return None

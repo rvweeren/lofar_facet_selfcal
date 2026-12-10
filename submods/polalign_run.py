@@ -108,6 +108,8 @@ def grid_options(divfreqs, channelsout):
     """WSClean options of the shared channel grid."""
     if channelsout < 2:
         return ''
+    if len(divfreqs) == 0:
+        return '-channels-out ' + str(channelsout) + ' '
     return ('-channel-division-frequencies ' + ','.join(str(int(round(f))) for f in divfreqs)
             + ' -channels-out ' + str(channelsout) + ' ')
 
@@ -127,28 +129,49 @@ def wsclean_has_option(option):
 
 _WSCLEAN_OPTIONS = {}
 
+# WSClean -rm-deconvolution (CLEAN peaks found in Faraday depth) is not used: in WSClean 3.8 the minor loop
+# restarts from the residual of before the auto-mask switch, so the components of the first pass are
+# subtracted twice in every major iteration, and with -multiscale and -parallel-deconvolution together it
+# does not finish. Set to True for a WSClean version in which both are fixed.
+USE_RM_DECONVOLUTION = False
+
+
+def rm_deconvolution_available():
+    """Whether the Q/U imaging uses WSClean -rm-deconvolution (see USE_RM_DECONVOLUTION)."""
+    return USE_RM_DECONVOLUTION and wsclean_has_option('-rm-deconvolution')
+
 
 def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscale, robust, niter,
                           datacolumn, fitsmask=None, uvmin=None, uvmax=None, ncpu=None, multiscale=False,
-                          multiscale_bias=0.6, multiscale_maxscales=MULTISCALE_MAXSCALES, rm_deconvolution=False):
+                          multiscale_bias=0.6, multiscale_maxscales=MULTISCALE_MAXSCALES, rm_deconvolution=False,
+                          parallel_deconvolution=0, parallel_gridding=1):
     """
     WSClean command for the Q/U model (no primary-beam correction: the model is predicted as imaged).
     With several output channels, each CLEAN component gets a Faraday-thin spectrum (-fit-rm), and with
-    rm_deconvolution the peaks are found in Faraday depth (-rm-deconvolution).
+    rm_deconvolution the peaks are found in Faraday depth (-rm-deconvolution), except with multiscale
+    and parallel_deconvolution together.
     With multiscale, at most multiscale_maxscales scales are used: the large scales of a polarised
     model are poorly constrained.
+    parallel_deconvolution (sub-image size in pixels, 0 = off) and parallel_gridding follow the
+    Stokes-I imaging (--paralleldeconvolution, --parallelgridding).
     """
-    cmd = 'wsclean -no-update-model-required -pol QU -join-polarizations '
+    cmd = 'wsclean -no-update-model-required -reorder -parallel-reordering 4 -pol QU -join-polarizations '
     if channelsout > 1:
         # -fit-rm: the spectrum of each component is a Faraday-thin lambda^2 sinusoid
         cmd += '-join-channels -squared-channel-joining -fit-rm '
-        if rm_deconvolution:  # peak finding in Faraday depth (WSClean versions that have it)
+        # peak finding in Faraday depth (WSClean versions that have it); WSClean 3.8 hangs with
+        # -rm-deconvolution, -multiscale and -parallel-deconvolution together
+        if rm_deconvolution and not (multiscale and parallel_deconvolution > 0):
             cmd += '-rm-deconvolution '
     cmd += grid_options(divfreqs, channelsout)
     cmd += '-niter ' + str(int(niter)) + ' -mgain 0.8 -auto-threshold 3 -auto-mask 5 '
     if multiscale:
         cmd += ('-multiscale -multiscale-scale-bias ' + str(multiscale_bias)
                 + ' -multiscale-max-scales ' + str(int(multiscale_maxscales)) + ' ')
+    if parallel_deconvolution > 0:
+        cmd += '-parallel-deconvolution ' + str(int(parallel_deconvolution)) + ' '
+    if parallel_gridding > 1:
+        cmd += '-parallel-gridding ' + str(int(parallel_gridding)) + ' '
     cmd += '-size ' + str(int(imsize)) + ' ' + str(int(imsize)) + ' -scale ' + str(pixelscale) + 'arcsec '
     if isinstance(robust, str):
         cmd += '-weight ' + robust + ' '
@@ -195,11 +218,17 @@ def model_radius(radius=None, radius_hpbw=None, region=None, hpbw=None):
     return radius_hpbw * hpbw, '%.3f deg (%.2f x HPBW %.3f deg)' % (radius_hpbw * hpbw, radius_hpbw, hpbw)
 
 
-def predict_command(ms, name, divfreqs, channelsout, ncpu=None):
-    """WSClean predict of the I, Q, U, V model images (I and V zero) into MODEL_COLUMN."""
+def predict_command(ms, name, divfreqs, channelsout, ncpu=None, storagemanager=None):
+    """
+    WSClean predict of the I, Q, U, V model images (I and V zero) into MODEL_COLUMN.
+    storagemanager: WSClean -model-storage-manager of a new MODEL_COLUMN (for example 'sisco'),
+    None for the WSClean default.
+    """
     cmd = 'wsclean -predict -pol iquv ' + grid_options(divfreqs, channelsout)
     if ncpu is not None:
         cmd += '-j ' + str(ncpu) + ' '
+    if storagemanager is not None:
+        cmd += '-model-storage-manager ' + storagemanager + ' '
     cmd += '-model-column ' + MODEL_COLUMN + ' -gridder wgridder -name ' + name + ' ' + ms
     return cmd
 

@@ -34,7 +34,7 @@ facetselfcal.py --soltype-list "['scalarphase','scalarcomplexgain','polalign']" 
 | `--polalign-region` | None | DS9 region file; only the Q/U model inside it is kept. |
 | `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. |
 | `--polalign-phimax` | 100 | Largest \|Faraday depth\| (rad/m²) of the polarised sources the Q/U model represents; sets the number of model channels. See [Model channels](#model-channels). |
-| `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. |
+| `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. See [Number of model channels per band](#number-of-model-channels-per-band). |
 
 Entries of the per-soltype lists for `polalign`:
 
@@ -49,7 +49,8 @@ The Q/U model imaging uses `--imsize`, `--pixelscale`, `--robust`, `--niter`, `-
 `--uvmaxim` of the Stokes I imaging. It uses multiscale CLEAN in the cycles in which the Stokes I
 imaging does (`--multiscale`, `--multiscale-start`), with `--multiscalescalebias` and at most 4
 scales (`--multiscalemaxscales` when smaller): the large scales of a polarised model are poorly
-constrained.
+constrained. It also takes `--paralleldeconvolution` and `--parallelgridding` from the Stokes I
+imaging.
 
 ## Solution interval
 
@@ -83,10 +84,12 @@ Checked at the start of the run:
 Each cycle in which `polalign` is solved processes all MSs together:
 
 1. **Q/U model.** WSClean images Stokes Q and U (`-pol QU -join-polarizations -join-channels
-   -squared-channel-joining -fit-rm -rm-deconvolution`) on one channel grid for all MSs (see
+   -squared-channel-joining -fit-rm`) on one channel grid for all MSs (see
    [Model channels](#model-channels)). With `-fit-rm` the spectrum of each CLEAN component is a
-   Faraday-thin λ² sinusoid; `-rm-deconvolution` finds the CLEAN peaks in Faraday depth. It is used
-   when the WSClean version has the option.
+   Faraday-thin λ² sinusoid. WSClean's `-rm-deconvolution` (peak finding in Faraday depth) is not
+   used: in WSClean 3.8 it restarts the minor loop from an outdated residual after the auto-mask
+   threshold is reached, so CLEAN components are subtracted twice, and it does not finish with
+   multiscale CLEAN and parallel deconvolution together.
    - The first `polalign` cycle images one MS: the `--polalign-reference` MS, or the first MS with
      `mean`.
    - Later cycles image all MSs, from the data column of the Stokes I imaging. That column contains
@@ -98,7 +101,11 @@ Each cycle in which `polalign` is solved processes all MSs together:
    output channel without unflagged data).
 3. **Predict.** The Q/U model, with zero Stokes I and V, is predicted into the scratch column
    `MODEL_POLALIGN` of each MS. This column is corrupted with the solutions solved earlier in the
-   same cycle, as the model of the other soltypes is.
+   same cycle, as the model of the other soltypes is. When the run compresses its model columns
+   with Sisco (`--modelstoragemanager`), `MODEL_POLALIGN` is stored with Sisco in its full mode
+   (all four correlations; the Stokes I and diagonal modes would drop the polarised signal).
+   Sisco is lossless, so the solutions do not change; the column takes several times less disk
+   space, and the predict, the corruption and the solve take somewhat longer.
 4. **Solve.** The PolAlign DP3 step (`submods/polalign.py`) compares `DATA` with `MODEL_POLALIGN`
    and collects, per solution cell, the sums of the least-squares fit of the rotation
    (`submods/polalign_fit.py`). The data pass through unchanged. Channels outside the frequency
@@ -147,6 +154,50 @@ frequencies it is usually set by the number of MS channels.
 WSClean needs data of every imaged MS in every output channel, so a channel without data of one MS
 (at the band edges of an MS with a smaller band, or in a gap between bands) is merged with a
 neighbour.
+
+### Number of model channels per band
+
+The number of channels follows from the frequency range of the MSs alone. For common bands with the
+default `--polalign-phimax 100` (n for `--polalign-phimax 20` in brackets), before the cap at the MS
+channel count and before merging channels without data:
+
+| Telescope and band | Frequency range (MHz) | λ² span (m²) | n, `phimax` 100 (20) |
+|---|---|---|---|
+| MeerKAT UHF | 544–1088 | 0.228 | 46 (10) |
+| MeerKAT L | 856–1712 | 0.092 | 19 (4) |
+| MeerKAT S, one 875 MHz sub-band | 1750–2625 (S0) to 2625–3500 (S4) | 0.016–0.006 | 4–2 (1) |
+| VLA P | 224–480 | 1.40 | 281 (57) |
+| VLA L | 1000–2000 | 0.067 | 14 (3) |
+| VLA S | 2000–4000 | 0.017 | 4 (1) |
+| VLA C and higher | 4000–8000 | 0.004 | 1 (1) |
+| ATCA 16 cm | 1100–3100 | 0.065 | 13 (3) |
+| uGMRT band 2 | 120–250 | 4.80 | 961 (193) |
+| uGMRT band 3 | 250–500 | 1.08 | 216 (44) |
+| uGMRT band 4 | 550–850 | 0.173 | 35 (7) |
+| uGMRT band 5 | 1050–1450 | 0.039 | 8 (2) |
+| LOFAR HBA | 120–168 | 3.06 | 612 (123) |
+| LOFAR HBA | 110–190 | 4.94 | 988 (198) |
+| LOFAR LBA | 42–66 | 30.3 | 6064 (1213) |
+
+A narrower band in the MSs gives proportionally fewer channels (the λ² span of the band sets n).
+
+- **Centimetre bands** (MeerKAT L and S, VLA L and higher, ATCA, uGMRT band 5): a few to about
+  20 channels. With one channel the model is a single Q/U image without a spectrum (`-fit-rm`
+  needs several channels): the polarisation angle of a source at `phimax` changes by at most
+  0.5 rad over the band.
+- **Decimetre bands** (MeerKAT UHF, uGMRT band 4): tens of channels.
+- **Metre bands** (LOFAR HBA, VLA P, uGMRT bands 2 and 3): hundreds of channels at the default
+  `phimax`, often more than the MS has after averaging, so the number of MS channels sets it.
+- **LOFAR LBA**: thousands of channels at the default `phimax`; the number of MS channels sets it.
+
+WSClean keeps Q and U images for every output channel, so memory use and deconvolution time grow
+with n × the number of image pixels. When that is too much, use a lower `--polalign-phimax` or
+set the number directly with `--polalign-channelsout`. `phimax` only has to exceed the |RM| of the
+polarised sources that carry the solve; for a field with one polarised source (LOFAR long
+baselines, for example), that is the |RM| of that source: for a source at
+|RM| = 20 rad/m², `--polalign-phimax 30` gives 184 channels over 120–168 MHz. A source above
+`phimax` stays in the model, but depolarises within the model channels and adds little to the
+solve.
 
 ## Model radius and region
 

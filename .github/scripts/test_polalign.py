@@ -349,6 +349,29 @@ def test_model_imaging_multiscale():
     assert '-rm-deconvolution' not in model_imaging_command(*multichan)
     assert '-fit-rm -rm-deconvolution ' in model_imaging_command(*multichan, rm_deconvolution=True)
     assert '-rm-deconvolution' not in model_imaging_command(*common, rm_deconvolution=True)  # one channel
+    assert '-parallel-deconvolution' not in model_imaging_command(*common)
+    assert '-parallel-gridding' not in model_imaging_command(*common, parallel_gridding=1)
+    cmd = model_imaging_command(*multichan, parallel_deconvolution=1200, parallel_gridding=4)
+    assert '-parallel-deconvolution 1200 ' in cmd and '-parallel-gridding 4 ' in cmd and ' -reorder ' in cmd
+    assert '-rm-deconvolution' in model_imaging_command(*multichan, rm_deconvolution=True, multiscale=True)
+    assert '-rm-deconvolution' in model_imaging_command(*multichan, rm_deconvolution=True, parallel_deconvolution=1200)
+    import submods.polalign_run as pr
+    assert pr.rm_deconvolution_available() == (pr.USE_RM_DECONVOLUTION and pr.wsclean_has_option('-rm-deconvolution'))
+    # WSClean hangs with all three
+    assert '-rm-deconvolution' not in model_imaging_command(*multichan, rm_deconvolution=True, multiscale=True,
+                                                            parallel_deconvolution=1200)
+
+
+def test_predict_channel_options():
+    """polalign_run.predict_command: shared grid, or only -channels-out without division frequencies."""
+    from submods.polalign_run import predict_command
+    assert '-channel-division-frequencies 1100000000,1300000000 -channels-out 3 ' in \
+        predict_command('a.ms', 'm', [1.1e9, 1.3e9], 3)
+    cmd = predict_command('a.ms', 'm', [], 8)
+    assert '-channels-out 8 ' in cmd and '-channel-division-frequencies' not in cmd
+    assert '-channels-out' not in predict_command('a.ms', 'm', [], 1)
+    assert '-model-storage-manager' not in cmd
+    assert '-model-storage-manager sisco ' in predict_command('a.ms', 'm', [], 8, storagemanager='sisco')
 
 
 def test_model_channel_grid():
@@ -437,3 +460,23 @@ def test_diagnostic_plots_and_report_section(tmp_path):
     assert html.count('<img ') == 6
     assert '../solution_plots_a.ms/polalign1_selfcalcycle003_lambda2_nolosoto.png' in html
     assert _polalign_section(tmp_path / "empty", site, names) == ""
+
+
+def test_input_check_refuses_dde_and_two_radii():
+    """input_checks.check_polalign: polalign is direction independent; one radius option only."""
+    from submods.input_checks import check_polalign
+    base = {'polalign_radius': None, 'polalign_radius_hpbw': None, 'soltype_list': ['scalarphase', 'polalign'],
+            'DDE': True, 'stack': False}
+    try:
+        check_polalign(dict(base), ['a.ms', 'b.ms'])
+    except Exception as err:
+        assert '--DDE' in str(err)
+    else:
+        raise AssertionError('polalign with --DDE was accepted')
+    try:
+        check_polalign(dict(base, DDE=False, soltype_list=['scalarphase'], polalign_radius=0.3,
+                            polalign_radius_hpbw=0.5), ['a.ms'])
+    except Exception as err:
+        assert '--polalign-radius-hpbw' in str(err)
+    else:
+        raise AssertionError('both radius options were accepted')
