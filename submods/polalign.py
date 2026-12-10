@@ -283,7 +283,9 @@ class PolAlign(Step):
                        rm=[None if not np.isfinite(r) else float(r) for r in fit['rm']],
                        rm_err=[None if not np.isfinite(r) else float(r) for r in fit['rm_err']],
                        time=times.tolist(), chi2=fit['chi2'], chi2_free=fit['chi2_free'], nvis=fit['nvis'],
-                       sigma2=fit['sigma2'], niter=fit['niter'], feedtype=self.feedtype)
+                       sigma2=fit['sigma2'], niter=fit['niter'], feedtype=self.feedtype,
+                       err_scale_psi0=float(fit['err_scale_psi0']),
+                       err_scale=[float(x) for x in fit['err_scale']], downweighted=float(fit['downweighted']))
         with open(self.h5parm + '.fit.json', 'w') as f:
             json.dump(summary, f, indent=1)
         rm = fit['rm'][np.isfinite(fit['rm'])]

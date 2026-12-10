@@ -349,6 +349,7 @@ from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel
                                   model_radius as polalign_model_radius,
                                   MULTISCALE_MAXSCALES as POLALIGN_MULTISCALE_MAXSCALES,
                                   model_imaging_command as polalign_model_imaging_command,
+                                  wsclean_has_option,
                                   ms_channel_frequencies, predict_command as polalign_predict_command,
                                   reference_index as polalign_reference_index,
                                   solve_command as polalign_solve_command)
@@ -2196,7 +2197,8 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
                                        args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
                                        uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
                                        multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
-                                       multiscale_maxscales=maxscales), log=True)
+                                       multiscale_maxscales=maxscales,
+                                       rm_deconvolution=wsclean_has_option('-rm-deconvolution')), log=True)
 
     # off-axis sources are left out of the model
     with table(mslist_pa[0] + '/FIELD', ack=False) as t:
@@ -7653,6 +7655,11 @@ def main():
     if not args['keepmodelcolumns']:
         remove_model_columns(mslist)
         remove_wrnnls_scratch_columns(mslist, keep_residual=args['createresidualdatacolumn'])
+
+    # polalign scratch model column, left only by an interrupted polalign solve
+    for ms in mslist:
+        if mscolexist(ms, POLALIGN_MODEL_COLUMN):
+            remove_column_ms(ms, POLALIGN_MODEL_COLUMN)
 
     # CLEAN UP SOME FILES TO AVOID CLUTTER
     Path('polconv.py').unlink(missing_ok=True)

@@ -112,12 +112,29 @@ def grid_options(divfreqs, channelsout):
             + ' -channels-out ' + str(channelsout) + ' ')
 
 
+def wsclean_has_option(option):
+    """Whether the WSClean on the path lists option (for example '-rm-deconvolution') in its help."""
+    if option not in _WSCLEAN_OPTIONS:
+        import subprocess
+        try:
+            text = subprocess.run(['wsclean', '--help'], capture_output=True, text=True, timeout=60)
+            _WSCLEAN_OPTIONS[option] = (option + '\n') in (text.stdout + text.stderr) or \
+                (option + ' ') in (text.stdout + text.stderr)
+        except (OSError, subprocess.SubprocessError):
+            _WSCLEAN_OPTIONS[option] = False
+    return _WSCLEAN_OPTIONS[option]
+
+
+_WSCLEAN_OPTIONS = {}
+
+
 def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscale, robust, niter,
                           datacolumn, fitsmask=None, uvmin=None, uvmax=None, ncpu=None, multiscale=False,
-                          multiscale_bias=0.6, multiscale_maxscales=MULTISCALE_MAXSCALES):
+                          multiscale_bias=0.6, multiscale_maxscales=MULTISCALE_MAXSCALES, rm_deconvolution=False):
     """
     WSClean command for the Q/U model (no primary-beam correction: the model is predicted as imaged).
-    With several output channels, each CLEAN component gets a Faraday-thin spectrum (-fit-rm).
+    With several output channels, each CLEAN component gets a Faraday-thin spectrum (-fit-rm), and with
+    rm_deconvolution the peaks are found in Faraday depth (-rm-deconvolution).
     With multiscale, at most multiscale_maxscales scales are used: the large scales of a polarised
     model are poorly constrained.
     """
@@ -125,6 +142,8 @@ def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscal
     if channelsout > 1:
         # -fit-rm: the spectrum of each component is a Faraday-thin lambda^2 sinusoid
         cmd += '-join-channels -squared-channel-joining -fit-rm '
+        if rm_deconvolution:  # peak finding in Faraday depth (WSClean versions that have it)
+            cmd += '-rm-deconvolution '
     cmd += grid_options(divfreqs, channelsout)
     cmd += '-niter ' + str(int(niter)) + ' -mgain 0.8 -auto-threshold 3 -auto-mask 5 '
     if multiscale:
@@ -286,7 +305,10 @@ def summarise(mslist, fits_, gauge, outfile):
             'rm_mean': float(rm_mean), 'rm_mean_err': float(rm_mean_err),
             'rm': [None if not np.isfinite(r) else float(r) for r in fit['rm']],
             'rm_err': [None if not np.isfinite(r) else float(r) for r in fit['rm_err']],
-            'chi2_over_chi2_free': float(fit['chi2'] / fit['chi2_free']) if fit['chi2_free'] > 0 else None}
+            'chi2_over_chi2_free': float(fit['chi2'] / fit['chi2_free']) if fit['chi2_free'] > 0 else None,
+            'err_scale_psi0': float(fit['err_scale_psi0']),
+            'err_scale': [float(x) for x in fit['err_scale']],
+            'downweighted': float(fit['downweighted'])}
     with open(outfile, 'w') as f:
         json.dump(out, f, indent=1)
     return out
@@ -315,6 +337,106 @@ def plot_solutions(sumsfile, fit, gauge, outfile, title=''):
         a.tick_params(direction='in', top=True, right=True)
     fig.tight_layout()
     fig.savefig(outfile, dpi=100)
+    plt.close(fig)
+
+
+def _scistyle(ax):
+    ax.tick_params(which='both', direction='in', top=True, right=True)
+    ax.minorticks_on()
+
+
+def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
+    """
+    Measured rotation against lambda^2 per solution interval, per frequency group of the robust fit,
+    with the fit psi0 + RM_t lambda^2 (relative to the model, before the frame shift). Down-weighted
+    groups are open symbols. With more intervals than maxpanels, evenly spaced intervals are shown.
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    d = np.load(sumsfile)
+    t = (d['time'] - d['time'][0]) / 3600.
+    res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
+    glam2 = (C_LIGHT / gfreq) ** 2
+    nt = len(t)
+    blocks = np.arange(nt) if nt <= maxpanels else np.unique(np.round(np.linspace(0, nt - 1, maxpanels)).astype(int))
+    ncol = min(8, len(blocks))
+    nrow = int(np.ceil(len(blocks) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(2.2 * ncol + 0.6, 1.9 * nrow + 0.8), sharex=True, sharey=True,
+                             squeeze=False)
+    l2 = np.linspace(glam2.min(), glam2.max(), 50)
+    rm = fit['rm']
+    ylo, yhi = 0., 0.
+    for k, ax in enumerate(axes.flat):
+        if k >= len(blocks):
+            ax.axis('off')
+            continue
+        b = blocks[k]
+        _scistyle(ax)
+        if not np.isfinite(rm[b]):
+            ax.set_title('%.2f h: no solution' % t[b], fontsize=8)
+            continue
+        model = np.degrees(fit['psi0'] + rm[b] * l2)
+        ax.plot(l2, model, '-', color='tab:red', lw=1)
+        meas = np.degrees(fit['psi0'] + rm[b] * glam2 + res[b])
+        ok = np.isfinite(res[b]) & (fit['group_info'][b] > 0)
+        kept = ok & (w[b] >= 0.5)
+        ax.plot(glam2[kept], meas[kept], 'o', ms=3, color='tab:blue')
+        ax.plot(glam2[ok & ~kept], meas[ok & ~kept], 'o', ms=3, mfc='none', color='tab:blue')
+        ax.set_title('%.2f h  RM %.2f' % (t[b], rm[b]), fontsize=8)
+        ylo, yhi = min(ylo, np.nanmin(meas[ok]) if ok.any() else 0.), max(yhi, np.nanmax(meas[ok]) if ok.any() else 0.)
+        ax.tick_params(labelsize=7)
+    pad = 0.1 * (yhi - ylo) + 2.
+    axes.flat[0].set_ylim(ylo - pad, yhi + pad)
+    for ax in axes[-1]:
+        ax.set_xlabel(r'$\lambda^2$ (m$^2$)', fontsize=8)
+    for ax in axes[:, 0]:
+        ax.set_ylabel('rotation (deg)', fontsize=8)
+    fig.suptitle(title + r'  rotation w.r.t. the model per frequency group and fit $\psi_0$ + RM(t) $\lambda^2$ '
+                 r'($\psi_0$ = %.2f$^\circ$); open: down-weighted' % np.degrees(fit['psi0']), fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(outfile, dpi=90)
+    plt.close(fig)
+
+
+def plot_weights(sumsfile, fit, outfile, title=''):
+    """
+    Robust weights per solution interval and frequency group (top) and the angle residual per
+    frequency group, averaged over time with the robust weights (bottom).
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    d = np.load(sumsfile)
+    t = (d['time'] - d['time'][0]) / 3600.
+    res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
+    fig, ax = plt.subplots(2, 1, figsize=(8, 6.5), gridspec_kw=dict(height_ratios=(1.3, 1)))
+    dt = np.median(np.diff(t)) if len(t) > 1 else 1.
+    df = np.median(np.diff(gfreq)) if len(gfreq) > 1 else 1.
+    extent = (gfreq[0] / 1e6 - 0.5 * df / 1e6, gfreq[-1] / 1e6 + 0.5 * df / 1e6, t[0] - 0.5 * dt, t[-1] + 0.5 * dt)
+    has_data = (fit['group_info'] > 0) & np.isfinite(fit['rm'])[:, None]
+    show = np.where(has_data, w, np.nan)
+    im = ax[0].imshow(show, aspect='auto', origin='lower', extent=extent, vmin=0, vmax=1, cmap='viridis',
+                      interpolation='nearest')
+    ax[0].set_facecolor('0.85')  # no data
+    fig.colorbar(im, ax=ax[0], label='robust weight')
+    ax[0].set_ylabel('time (h)')
+    ax[0].set_title(title + '  down-weighted: %.0f%% of the weight' % (100. * fit['downweighted']))
+    ok = np.isfinite(res) & has_data
+    for weighted, style, label in ((False, 'o', 'all intervals'), (True, 's', 'robust weights')):
+        ww = np.where(ok, w if weighted else 1., 0.)
+        z = np.sum(ww * np.exp(2j * np.where(ok, res, 0.)), axis=0)
+        mean = np.where(np.abs(z) > 0, np.degrees(0.5 * np.angle(z)), np.nan)
+        ax[1].plot(gfreq / 1e6, mean, style, ms=4, mfc='none' if not weighted else None, label=label)
+    ax[1].axhline(0, color='0.5', lw=0.8)
+    ax[1].set_xlabel('frequency (MHz)')
+    ax[1].set_ylabel('mean residual (deg)')
+    ax[1].legend(fontsize=8)
+    ax[1].set_xlim(extent[0], extent[1])
+    for a in ax:
+        _scistyle(a)
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=90)
     plt.close(fig)
 
 
@@ -349,7 +471,11 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
     out = summarise(mslist, fits_, gauge, summaryfile) if summaryfile is not None else None
     if plotdir is not None:
         for ms, sumsfile, fit in zip(mslist, sums, fits_):
-            plot_solutions(sumsfile, fit, gauge, plotdir(ms), title=os.path.basename(ms))
+            plotfile = plotdir(ms)
+            plot_solutions(sumsfile, fit, gauge, plotfile, title=os.path.basename(ms))
+            base = plotfile[:-len('_nolosoto.png')] if plotfile.endswith('_nolosoto.png') else plotfile[:-4]
+            plot_lambda2(sumsfile, fit, base + '_lambda2_nolosoto.png', title=os.path.basename(ms))
+            plot_weights(sumsfile, fit, base + '_weights_nolosoto.png', title=os.path.basename(ms))
     return out
 
 

@@ -40,7 +40,7 @@ Entries of the per-soltype lists for `polalign`:
 
 | Option | Use for `polalign` |
 | --- | --- |
-| `--solint-list` | Time interval of the RM solutions. |
+| `--solint-list` | Time interval of the RM solutions. See [Solution interval](#solution-interval). |
 | `--nchan-list` | Number of channels combined per cell of the fit. The frequency dependence is always `psi0 + RM lambda^2`. |
 | `--soltypecycles-list` | First cycle of the `polalign` solve. |
 | `--smoothnessconstraint-list` | Not used. |
@@ -50,6 +50,22 @@ The Q/U model imaging uses `--imsize`, `--pixelscale`, `--robust`, `--niter`, `-
 imaging does (`--multiscale`, `--multiscale-start`), with `--multiscalescalebias` and at most 4
 scales (`--multiscalemaxscales` when smaller): the large scales of a polarised model are poorly
 constrained.
+
+## Solution interval
+
+The `--solint-list` entry of `polalign` sets the time interval of the RM solutions. A solve on an
+interval is equivalent to imaging Stokes Q and U from the data of that interval alone and fitting
+`psi0 + RM lambda^2` to the polarised sources in it (with `psi0` shared by all intervals of an MS).
+The interval therefore needs enough polarised flux within the model radius for a well-determined
+rotation, and it should be short compared with the time over which the ionospheric RM changes.
+
+- MeerKAT L-band, a field with several polarised sources: 10–30 minutes.
+- LOFAR long baselines, with typically a single polarised source as the alignment source: up to the
+  full observation, which gives one `psi0` and one RM per observation. With a very bright polarised
+  source the interval can be shorter than the observation.
+
+The RM errors in the json file and the report show whether an interval is long enough: when they are
+comparable to the RM changes between intervals, lengthen the interval.
 
 ## Requirements
 
@@ -67,9 +83,10 @@ Checked at the start of the run:
 Each cycle in which `polalign` is solved processes all MSs together:
 
 1. **Q/U model.** WSClean images Stokes Q and U (`-pol QU -join-polarizations -join-channels
-   -squared-channel-joining -fit-rm`) on one channel grid for all MSs (see
+   -squared-channel-joining -fit-rm -rm-deconvolution`) on one channel grid for all MSs (see
    [Model channels](#model-channels)). With `-fit-rm` the spectrum of each CLEAN component is a
-   Faraday-thin λ² sinusoid.
+   Faraday-thin λ² sinusoid; `-rm-deconvolution` finds the CLEAN peaks in Faraday depth. It is used
+   when the WSClean version has the option.
    - The first `polalign` cycle images one MS: the `--polalign-reference` MS, or the first MS with
      `mean`.
    - Later cycles image all MSs, from the data column of the Stokes I imaging. That column contains
@@ -88,11 +105,30 @@ Each cycle in which `polalign` is solved processes all MSs together:
    range of the imaged MSs are left out: there the predict extends the outermost model channel,
    which is wrong for sources with a large intrinsic RM. The solutions at those frequencies follow
    from the fitted `psi0 + RM lambda^2`. The scratch column is removed after the solve.
-5. **Fit.** For each MS, `psi0` and `RM(t)` are fitted to the sums. A solution interval without
-   enough data gets an RM interpolated in time from its neighbours.
+5. **Fit.** For each MS, `psi0` and `RM(t)` are fitted to the sums (see [Fit](#fit)). A solution
+   interval without enough data gets an RM interpolated in time from its neighbours.
 6. **Frame and output.** The absolute frame is fixed over all MSs (see
    [Absolute frame](#absolute-frame)) and one h5parm per MS is written: a `rotation000` table for a
    linear MS, a `phase000` table with RR = +beta and LL = −beta for a circular MS.
+
+## Fit
+
+The fit maximises the least-squares objective of all visibilities over `psi0` (one per MS) and
+`RM(t)` (one per solution interval), starting from a grid search in RM over ±`--polalign-rmmax`.
+
+**Robust weighting.** The frequency blocks of the solve are combined into 24 groups of equal width in
+frequency. For every (interval, group) the angle residual with respect to `psi0 + RM(t) lambda^2` is
+divided by its expected noise. Groups far from the fit are down-weighted with Tukey's biweight (cut-off
+4.685 times the robust scatter of all standardised residuals) and the fit is repeated, up to five
+times. This removes RFI that affects part of the band in some intervals, and frequency ranges whose
+angle does not follow `psi0 + RM lambda^2` (for example from a different calibration of the
+observations in that range). With Gaussian noise alone about 10% of the weight is removed.
+
+**Uncertainties.** The uncertainties follow from the noise of the visibilities, raised by the
+scatter of the group residuals when it exceeds that noise: per interval for `RM(t)`, over all
+intervals for `psi0`. The factor (the error scale) is 1 when `psi0 + RM lambda^2` describes the data
+down to the noise; well above 1 means structure in frequency that the model does not describe, which
+then enters the uncertainties.
 
 ## Model channels
 
@@ -156,8 +192,13 @@ polarisation calibrator), that observation is the natural reference.
 | File | Content |
 | --- | --- |
 | `polalign/polalign_model_selfcalcycleNNN-*` | Q/U model images (Stokes I and V zero). |
-| `polalign/polalign_selfcalcycleNNN.json` | Frame offsets and, per MS: `psi0` and its error, the time-averaged RM and its error, the RM and its error per interval, and the χ² of the fit relative to a free angle per cell (close to 1 when `psi0 + RM lambda^2` describes the data). The log shows the same numbers. |
+| `polalign/polalign_selfcalcycleNNN.json` | Frame offsets and, per MS: `psi0` and its error, the time-averaged RM and its error, the RM and its error per interval, the error scales (`err_scale_psi0`, `err_scale` per interval), the fraction of the weight removed by the robust fit (`downweighted`), and the χ² of the fit relative to a free angle per cell. The log shows `psi0` and the mean RM. |
 | `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_nolosoto.png` | RM(t) and the rotation at the band edges. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_lambda2_nolosoto.png` | Measured rotation against λ² per interval and frequency group, with the fit; down-weighted groups open. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_weights_nolosoto.png` | Robust weights per interval and frequency group, and the mean angle residual per group. |
+
+The HTML report shows these numbers per cycle and the plots of the latest cycle in the section
+*Polarisation-angle alignment* of the calibration page.
 
 ## Limitations
 
@@ -165,8 +206,7 @@ polarisation calibrator), that observation is the natural reference.
   stations and direction-dependent instrumental polarisation are not modelled.
 - Stokes I leakage into Q and U that is left after calibration is not in the model. Where polarised
   sources are also bright in Stokes I, it adds a small bias.
-- The solve needs enough polarised flux within the model radius. The errors in the json file show
-  whether the solution interval is long enough; when they are large, lengthen the `--solint-list`
-  entry of `polalign`.
+- The solve needs enough polarised flux within the model radius (see
+  [Solution interval](#solution-interval)).
 - Sources with |Faraday depth| above `--polalign-phimax` depolarise within a model channel and add
   little to the solve. For fields with such sources, raise `--polalign-phimax`.

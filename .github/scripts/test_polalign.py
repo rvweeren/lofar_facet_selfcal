@@ -112,6 +112,40 @@ def test_uncertainties_are_calibrated():
     assert 0.8 < np.std(pull_r) < 1.2 and abs(np.mean(pull_r)) < 0.2
 
 
+def test_robust_fit_rejects_rfi_cells():
+    """Cells rotated by RFI in part of the band and some time blocks are down-weighted."""
+    rng = np.random.default_rng(11)
+    sim = simulate(rng, 'linear', nt=8, nf=48, nbl=100)
+    S = sim['S'].copy()
+    bad = np.zeros(S.shape, bool)
+    bad[2, 3:9] = bad[5, 30:34] = True
+    S[bad] *= np.exp(2j * np.radians(40.))  # 40 deg extra rotation
+    plain = fit_psi0_rm(S, sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5, robust=False)
+    rob = fit_psi0_rm(S, sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+    assert abs(plain['rm'][2] - sim['rm'][2]) > 5 * rob['rm_err'][2]  # the RFI biases the plain fit
+    assert np.all(np.abs(rob['rm'] - sim['rm']) < 4 * rob['rm_err'])
+    assert abs(rob['psi0'] - sim['psi0']) < 4 * rob['psi0_err']
+    assert rob['group_weight'][2].min() < 0.1 and 0 < rob['downweighted'] < 0.2
+
+
+def test_error_scale_follows_frequency_structure():
+    """Structure in frequency that psi0 + RM lambda^2 does not describe enlarges the uncertainties."""
+    rng = np.random.default_rng(12)
+    pull, scales = [], []
+    for _ in range(30):
+        sim = simulate(rng, 'linear', nt=6, nf=48, nbl=100)
+        # a smooth, time-independent angle error of a few degrees across the band
+        wiggle = np.radians(4.) * np.sin(np.linspace(0, 6 * np.pi, 48) + rng.uniform(0, 2 * np.pi))
+        S = sim['S'] * np.exp(2j * wiggle)[None, :]
+        fit = fit_psi0_rm(S, sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5, robust=False)
+        pull.extend((fit['rm'] - sim['rm']) / fit['rm_err'])
+        scales.append(np.median(fit['err_scale']))
+    # unscaled, the pulls spread by about the median scale; a smooth pattern projects onto the RM
+    # slope somewhat more than white noise of the same size
+    assert np.median(scales) > 2.
+    assert np.std(pull) < 2.
+
+
 def test_fixed_psi0():
     sim = simulate(np.random.default_rng(4), 'linear', psi0=0.)
     fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], fitpsi0=False)
@@ -312,6 +346,9 @@ def test_model_imaging_multiscale():
     assert '-fit-rm' not in model_imaging_command(*common)  # one output channel
     multichan = (['a.ms'], 'm', [1.1e9, 1.3e9], 3) + common[4:]
     assert '-join-channels -squared-channel-joining -fit-rm ' in model_imaging_command(*multichan)
+    assert '-rm-deconvolution' not in model_imaging_command(*multichan)
+    assert '-fit-rm -rm-deconvolution ' in model_imaging_command(*multichan, rm_deconvolution=True)
+    assert '-rm-deconvolution' not in model_imaging_command(*common, rm_deconvolution=True)  # one channel
 
 
 def test_model_channel_grid():
@@ -368,3 +405,35 @@ def test_mask_model(tmp_path):
     assert q[50, 50] == 1 and q[50, 75] == 0 and q[50, 69] == 1 and np.all(np.isfinite(q))
     for pol in ('I', 'V'):
         assert np.all(fits.getdata(name + '-0000-' + pol + '-model.fits') == 0)
+
+
+def test_diagnostic_plots_and_report_section(tmp_path):
+    """summarise + the three plots of polalign_run, and the polalign section of calibration.html."""
+    pytest.importorskip("matplotlib")
+    from submods.polalign_run import plot_lambda2, plot_solutions, plot_weights, summarise
+    from facetselfcal.report import _polalign_section
+    rng = np.random.default_rng(21)
+    run = tmp_path / "run"
+    (run / "polalign").mkdir(parents=True)
+    fits, names = [], ['a.ms', 'b.ms']
+    for name in names:
+        sim = simulate(rng, 'linear', nt=6, nf=40, nbl=50)
+        fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+        sumsfile = str(tmp_path / (name + '.sums.npz'))
+        freqs = C_LIGHT / np.sqrt(sim['lam2'])
+        np.savez(sumsfile, sum=sim['S'], freqs=freqs, chan_freqs=freqs, time=np.arange(6) * 600.)
+        plotdir = run / ("solution_plots_" + name)
+        plotdir.mkdir()
+        plot_solutions(sumsfile, fit, (0., 0.), str(plotdir / "polalign1_selfcalcycle003_nolosoto.png"))
+        plot_lambda2(sumsfile, fit, str(plotdir / "polalign1_selfcalcycle003_lambda2_nolosoto.png"))
+        plot_weights(sumsfile, fit, str(plotdir / "polalign1_selfcalcycle003_weights_nolosoto.png"))
+        fits.append(fit)
+    out = summarise(names, fits, (0.01, 0.2), str(run / "polalign" / "polalign_selfcalcycle003.json"))
+    assert set(out['ms']['a.ms']) >= {'err_scale', 'err_scale_psi0', 'downweighted', 'rm', 'rm_err'}
+    site = run / "html_overview"
+    site.mkdir()
+    html = _polalign_section(run, site, names)
+    assert 'id="polalign"' in html and html.count('<tr>') == 3  # header + 2 MSs
+    assert html.count('<img ') == 6
+    assert '../solution_plots_a.ms/polalign1_selfcalcycle003_lambda2_nolosoto.png' in html
+    assert _polalign_section(tmp_path / "empty", site, names) == ""
