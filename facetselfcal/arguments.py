@@ -812,7 +812,7 @@ def build_parser():
                  help='For soltype treemfphasediff: solve all core stations (CS*) as one station (they see the same ionosphere). Core stations in an --antennaconstraint group stay in that group.',
                  default=True)
     calibrationparser.add_argument('--polalign-reference',
-                                   help="For soltype polalign: what fixes the absolute polarisation angle and RM, which the alignment leaves free. 'mean' sets the weighted mean of the angle offsets and of the time-averaged RMs over all MSs to zero; the name of one of the MSs sets its angle offset and time-averaged RM to zero. The first polalign cycle takes its polarised model from this MS ('mean': from the first MS). The default is 'mean'.",
+                                   help="For soltype polalign: what fixes the absolute polarisation angle and RM, which the alignment leaves free. 'mean' sets the weighted mean of the angle offsets and of the time-averaged RMs over all groups (see --polalign-groups) to zero; the name of one of the MSs sets the angle offset and time-averaged RM of its group to zero. The first polalign cycle takes its polarised model from the MSs of this group ('mean': the group of the first MS). The default is 'mean'.",
                                    type=str,
                                    default='mean')
     polalign_radius = calibrationparser.add_mutually_exclusive_group(required=False)
@@ -836,6 +836,14 @@ def build_parser():
                                    help='For soltype polalign: largest |Faraday depth| in rad/m^2 of the polarised sources the Q/U model represents. It sets the number of model channels: a source at this Faraday depth depolarises by 4%% within one model channel. At most the largest number of channels of one MS is used. The default is 100.',
                                    type=float,
                                    default=100.)
+    calibrationparser.add_argument('--polalign-groups',
+                                   help="For soltype polalign: which MSs belong to one observation and share one angle offset psi0 (MSs split in time, for example per scan, or in frequency). 'auto': MSs with the same telescope, project, observer and schedule in their OBSERVATION table (and LOFAR observation ID) whose data are at most 6 hours apart. 'ms': every MS separately. Or a list with one label per MS, e.g. \"[0,0,0,1,1]\": MSs with the same label form a group. The RM is solved per solution interval of each MS; MSs of a group that cover the same time share it. The default is 'auto'.",
+                                   type=str,
+                                   default='auto')
+    calibrationparser.add_argument('--polalign-psi0-solint',
+                                   help="For soltype polalign: solution interval of the angle offset psi0, as minutes or with a unit ('60min', '1h'). Each group is split into intervals of about this length with equal amounts of data. None gives one psi0 per group. The default is None.",
+                                   type=str,
+                                   default=None)
     calibrationparser.add_argument('--polalign-channelsout',
                                    help='For soltype polalign: number of output channels of the Q/U model, instead of the number set by --polalign-phimax. The default is None.',
                                    type=int,

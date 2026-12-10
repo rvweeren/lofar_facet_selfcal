@@ -349,6 +349,8 @@ from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel
                                   model_radius as polalign_model_radius,
                                   MULTISCALE_MAXSCALES as POLALIGN_MULTISCALE_MAXSCALES,
                                   model_imaging_command as polalign_model_imaging_command,
+                                  observation_groups as polalign_observation_groups,
+                                  parse_duration as polalign_parse_duration,
                                   rm_deconvolution_available as polalign_rm_deconvolution_available,
                                   ms_channel_frequencies, predict_command as polalign_predict_command,
                                   reference_index as polalign_reference_index,
@@ -2150,10 +2152,12 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     """
     Polarisation-angle alignment (soltype polalign) of all MSs together (see submods/polalign_run.py).
 
-    Images the Q/U model (the first polalign cycle from the --polalign-reference MS or the first MS,
-    later cycles from all MSs), keeps it within --polalign-radius / --polalign-region, predicts it into
-    every MS, corrupts it with the solutions solved earlier in this cycle, runs the PolAlign DP3 step
-    on DATA and writes the h5parms after the common gauge fix.
+    Groups the MSs by observation (--polalign-groups), images the Q/U model (the first polalign cycle
+    from the group of the --polalign-reference MS or of the first MS, later cycles from all MSs), keeps
+    it within --polalign-radius / --polalign-region, predicts it into every MS, corrupts it with the
+    solutions solved earlier in this cycle, runs the PolAlign DP3 step on DATA, fits psi0 per group
+    (per --polalign-psi0-solint) and RM per solution interval, and writes the h5parms after the common
+    gauge fix.
 
     Parameters
     ----------
@@ -2171,10 +2175,15 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     os.makedirs('polalign', exist_ok=True)
     # Q/U model: the first polalign cycle from one MS, later cycles from all MSs (their corrected data
     # include the alignment of the previous cycle)
+    # MSs of one observation (split in time or frequency) form a group with one psi0
+    msgroup = polalign_observation_groups(mslist_pa, args['polalign_groups'])
+    for g in sorted(set(msgroup)):
+        members = [os.path.basename(ms) for ms, mg in zip(mslist_pa, msgroup) if mg == g]
+        terminal_print('polalign: group %d: %s' % (g, ', '.join(members)))
     first = selfcalcycle <= min(soltypecycles_list[soltypenumber][job[0]] for job in jobs)
-    if first:
+    if first:  # the MSs of one observation: one frame, so they can be imaged together
         ref = 0 if args['polalign_reference'] == 'mean' else polalign_reference_index(mslist_pa, args['polalign_reference'])
-        imlist = [mslist_pa[ref]]
+        imlist = [ms for ms, mg in zip(mslist_pa, msgroup) if mg == msgroup[ref]]
     else:
         imlist = mslist_pa
     datacolumn = 'CORRECTED_DATA' if all(mscolexist(ms, 'CORRECTED_DATA') for ms in imlist) else 'DATA'
@@ -2243,13 +2252,17 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     summary = polalign_gauge_and_write(mslist_pa, parmdbs, reference=args['polalign_reference'],
                                        rmmax=args['polalign_rmmax'],
                                        summaryfile='polalign/polalign_selfcalcycle' + cycle + '.json',
-                                       plotdir=plotfile)
+                                       plotdir=plotfile, msgroup=msgroup,
+                                       psi0_solint=polalign_parse_duration(args['polalign_psi0_solint']))
     terminal_print('polalign: gauge psi0 %.2f deg, RM %.3f rad/m^2 (subtracted from all MSs)'
                    % (summary['gauge_psi0_deg'], summary['gauge_rm']))
     for ms in mslist_pa:
         r = summary['ms'][os.path.basename(ms)]
-        terminal_print('polalign: %s psi0 %.2f +- %.2f deg, mean RM %.3f +- %.3f rad/m^2 (before the gauge)'
-                       % (os.path.basename(ms), r['psi0_deg'], r['psi0_err_deg'], r['rm_mean'], r['rm_mean_err']))
+        terminal_print('polalign: %s (group %d) psi0 %.2f +- %.2f deg%s, mean RM %.3f +- %.3f rad/m^2 '
+                       '(before the gauge)'
+                       % (os.path.basename(ms), r['group'], r['psi0_deg'], r['psi0_err_deg'],
+                          ' (mean of %d psi0 intervals)' % r['n_psi0'] if r.get('n_psi0', 1) > 1 else '',
+                          r['rm_mean'], r['rm_mean_err']))
 
 
 def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,

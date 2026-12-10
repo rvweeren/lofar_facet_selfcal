@@ -140,64 +140,84 @@ ROBUST_TUKEY_C = 4.685  # Tukey biweight constant, in units of the robust scatte
 ROBUST_NITER = 5
 
 
-def _newton(S, lam2, valid, psi0, rm, fitpsi0, rmstep, niter):
+def _newton(S, lam2, valid_rm, rm_of_row, psi_of_rm, psi0, rm, fitpsi0, rmstep, niter):
     """
-    Newton iterations of the objective sum_t,f Re(S_tf exp(-2i (psi0 + RM_t lambda2_f))) for psi0
-    and RM_t. psi0 couples all time blocks: the Hessian is an arrow matrix, solved with the Schur
-    complement. Returns psi0, rm, number of iterations.
+    Newton iterations of the objective sum_rows,f Re(S_rf exp(-2i (psi0_j + RM_k lambda2_rf))), with
+    k = rm_of_row[r] and j = psi_of_rm[k]. Every RM parameter belongs to one psi0 parameter, so the
+    Hessian is block-arrow shaped per psi0 parameter and is solved with the Schur complement.
+    Returns psi0 (J,), rm (K,), number of iterations.
     """
     rm = rm.copy()
+    psi0 = psi0.copy()
+    K, J = len(rm), len(psi0)
+    psi_of_row = psi_of_rm[rm_of_row]
     it = 0
     for it in range(1, niter + 1):
-        beta = psi0 + rm[:, None] * lam2[None, :]
+        beta = psi0[psi_of_row][:, None] + rm[rm_of_row][:, None] * lam2
         z = S * np.exp(-2j * beta)  # Re(z) is the objective per cell
         g_cell = 2 * z.imag  # d Re(z) / d beta
         h_cell = 4 * z.real  # -d2 Re(z) / d beta2
-        g_rm = np.sum(g_cell * lam2, axis=1)
-        h_rm = np.sum(h_cell * lam2 ** 2, axis=1)
-        h_rm = np.where(valid & (h_rm > 0), h_rm, np.inf)
+        g_rm = np.bincount(rm_of_row, weights=np.sum(g_cell * lam2, axis=1), minlength=K)
+        h_rm = np.bincount(rm_of_row, weights=np.sum(h_cell * lam2 ** 2, axis=1), minlength=K)
+        h_rm = np.where(valid_rm & (h_rm > 0), h_rm, np.inf)
         if fitpsi0:
-            g_p = np.sum(g_cell)
-            h_pp = np.sum(h_cell)
-            h_prm = np.sum(h_cell * lam2, axis=1)
-            schur = h_pp - np.sum(h_prm ** 2 / h_rm)
-            dpsi = (g_p - np.sum(h_prm * g_rm / h_rm)) / schur if schur > 0 else 0.
-            drm = (g_rm - h_prm * dpsi) / h_rm
+            g_p = np.bincount(psi_of_row, weights=np.sum(g_cell, axis=1), minlength=J)
+            h_pp = np.bincount(psi_of_row, weights=np.sum(h_cell, axis=1), minlength=J)
+            h_prm = np.bincount(rm_of_row, weights=np.sum(h_cell * lam2, axis=1), minlength=K)
+            schur = h_pp - np.bincount(psi_of_rm, weights=h_prm ** 2 / h_rm, minlength=J)
+            num = g_p - np.bincount(psi_of_rm, weights=h_prm * g_rm / h_rm, minlength=J)
+            dpsi = np.where(schur > 0, num / np.where(schur > 0, schur, 1.), 0.)
+            drm = (g_rm - h_prm * dpsi[psi_of_rm]) / h_rm
         else:
-            dpsi = 0.
+            dpsi = np.zeros(J)
             drm = g_rm / h_rm
-        drm = np.clip(np.where(valid, drm, 0.), -rmstep, rmstep)
+        drm = np.clip(np.where(valid_rm, drm, 0.), -rmstep, rmstep)
         psi0 += np.clip(dpsi, -0.1, 0.1)
         rm += drm
-        if abs(dpsi) < 1e-9 and np.all(np.abs(drm) < 1e-9):
+        if np.all(np.abs(dpsi) < 1e-9) and np.all(np.abs(drm) < 1e-9):
             break
     return psi0, rm, it
 
 
-def frequency_groups(lam2, ngroup=ROBUST_NGROUP):
+def frequency_groups(lam2, ngroup=ROBUST_NGROUP, valid=None):
     """
     Group index (0 .. n-1) of every frequency block: at most ngroup groups of equal width in
-    frequency over the band.
+    frequency over the band. lam2 may be 2-D (one row per time block); valid marks the cells with
+    data (the band is taken over those), the others get group 0.
     """
-    freq = C_LIGHT / np.sqrt(np.asarray(lam2, dtype=float))
-    ngroup = int(min(ngroup, len(freq)))
+    lam2 = np.asarray(lam2, dtype=float)
+    valid = np.ones(lam2.shape, dtype=bool) if valid is None else np.asarray(valid, dtype=bool)
+    freq = C_LIGHT / np.sqrt(np.where(valid & (lam2 > 0), lam2, np.nan))
+    fv = freq[np.isfinite(freq)]
+    if fv.size == 0:
+        return np.zeros(lam2.shape, dtype=int), 1
+    nuniq = len(np.unique(fv))
+    ngroup = int(min(ngroup, nuniq))
     if ngroup < 2:
-        return np.zeros(len(freq), dtype=int), 1
-    edges = np.linspace(freq.min(), freq.max(), ngroup + 1)[1:-1]
-    idx = np.searchsorted(edges, freq, side='right')
-    used, idx = np.unique(idx, return_inverse=True)
-    return idx, len(used)
+        return np.zeros(lam2.shape, dtype=int), 1
+    edges = np.linspace(fv.min(), fv.max(), ngroup + 1)[1:-1]
+    idx = np.searchsorted(edges, np.where(np.isfinite(freq), freq, fv.min()), side='right')
+    used, inv = np.unique(idx[np.isfinite(freq)], return_inverse=True)
+    out = np.zeros(lam2.shape, dtype=int)
+    out[np.isfinite(freq)] = inv
+    return out, len(used)
 
 
 def group_residuals(S, lam2, psi0, rm, groups, ngroup):
     """
-    Angle residual (rad) of every (time block, frequency group) with respect to psi0 + RM_t lambda^2,
-    and its information 4 |S_group| (the inverse variance of the residual per unit noise variance).
+    Angle residual (rad) of every (row, frequency group) with respect to psi0 + RM lambda^2, and its
+    information 4 |S_group| (the inverse variance of the residual per unit noise variance). S, lam2
+    and groups are (nrow, nfreq), psi0 and rm per row (or psi0 a scalar); lam2 and groups may also be
+    1-D (the same for every row).
     """
-    z = S * np.exp(-2j * (psi0 + np.nan_to_num(rm)[:, None] * lam2[None, :]))
+    S = np.asarray(S)
+    lam2 = np.broadcast_to(np.asarray(lam2, dtype=float), S.shape)
+    groups = np.broadcast_to(np.asarray(groups), S.shape)
+    psi0 = np.broadcast_to(np.asarray(psi0, dtype=float), (S.shape[0],))
+    z = S * np.exp(-2j * (psi0[:, None] + np.nan_to_num(rm)[:, None] * lam2))
     zg = np.zeros((S.shape[0], ngroup), dtype=complex)
     for g in range(ngroup):
-        zg[:, g] = z[:, groups == g].sum(axis=1)
+        zg[:, g] = np.sum(np.where(groups == g, z, 0.), axis=1)
     return 0.5 * np.angle(zg), 4 * np.abs(zg)
 
 
@@ -206,89 +226,120 @@ def tukey_weights(u):
     return np.where(np.abs(u) < 1, (1 - u ** 2) ** 2, 0.)
 
 
-def fit_psi0_rm(S, lam2, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None, niter=50, fitpsi0=True,
-                psi0_init=None, robust=True, ngroup=ROBUST_NGROUP):
+def fit_joint(S, lam2, rm_of_row, psi_of_rm, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None, niter=50,
+              fitpsi0=True, psi0_init=None, robust=True, ngroup=ROBUST_NGROUP):
     """
-    Joint least-squares fit of beta(t, nu) = psi0 + RM_t lambda^2 to the cell sums.
+    Joint least-squares fit of beta = psi0_j + RM_k lambda^2 to cell sums of one or more MSs.
 
-    Maximises sum_t,f Re(S_tf exp(-2i (psi0 + RM_t lambda2_f))), which is the least-squares fit to
-    all visibilities. psi0 is one value for all time blocks, RM_t one value per time block.
+    Every row of S is one solution interval of one MS. Row r has RM parameter k = rm_of_row[r] (rows
+    of MSs that cover the same time can share one), and RM parameter k has psi0 parameter
+    j = psi_of_rm[k] (one psi0 for all rows, or one per psi0 interval). Maximises
+    sum Re(S exp(-2i beta)), which is the least-squares fit to all visibilities.
 
     With robust, the frequency blocks are combined in frequency groups (frequency_groups). The angle
-    residual of every (time block, group) is standardised by its noise, and groups far from the fit
-    are down-weighted with Tukey's biweight (cut-off ROBUST_TUKEY_C times the robust scatter of all
+    residual of every (row, group) is standardised by its noise, and groups far from the fit are
+    down-weighted with Tukey's biweight (cut-off ROBUST_TUKEY_C times the robust scatter of all
     standardised residuals), iterated ROBUST_NITER times. This removes, for example, RFI that affects
-    part of the band in some time blocks.
+    part of the band in some intervals.
 
     The uncertainties follow from the residual noise of the visibilities. They are scaled up when the
-    group residuals scatter more than that noise (reduced chi^2 of the group residuals above 1, per
-    time block for RM_t and over all blocks for psi0): structure in frequency that psi0 + RM lambda^2
+    group residuals scatter more than that noise (reduced chi^2 of the group residuals above 1, per RM
+    parameter for RM and per psi0 parameter for psi0): structure in frequency that psi0 + RM lambda^2
     does not describe then enters the uncertainties.
 
     Parameters
     ----------
     S : np.ndarray
-        Complex cell sums, shape (ntime, nfreq).
+        Complex cell sums, shape (nrow, nfreq); cells without data are 0 (rows of MSs with fewer
+        frequency blocks are padded with 0).
     lam2 : np.ndarray
-        lambda^2 (m^2) of the frequency blocks, shape (nfreq,).
+        lambda^2 (m^2) of the cells, shape (nrow, nfreq) or (nfreq,); NaN for padding cells.
+    rm_of_row : np.ndarray
+        RM parameter (0 .. K-1) of every row.
+    psi_of_rm : np.ndarray
+        psi0 parameter (0 .. J-1) of every RM parameter, shape (K,).
     mpow, dpow, nvis : np.ndarray, optional
-        Model and data power and the number of visibilities per cell (ntime, nfreq), for the
-        residual chi^2 and the uncertainties. Without them no uncertainties are given.
+        Model and data power and the number of visibilities per cell (nrow, nfreq), for the residual
+        chi^2 and the uncertainties. Without them no uncertainties are given.
     rmmax : float, optional
-        Search range of RM_t (rad/m^2), the RM of the data with respect to the model. Default 10.
+        Search range of RM (rad/m^2), the RM of the data with respect to the model. Default 10.
     rmstep : float, optional
         Grid step of the RM search, default a tenth of the RM resolution of the band.
     niter : int, optional
         Maximum number of Newton iterations. Default 50.
     fitpsi0 : bool, optional
         Fit psi0 (default); False keeps it at psi0_init (default 0).
-    psi0_init : float, optional
-        Start (or fixed) value of psi0 in radians.
+    psi0_init : float or np.ndarray, optional
+        Start (or fixed) value of psi0 in radians, one value or one per psi0 parameter.
     robust : bool, optional
-        Down-weight outlying (time block, frequency group) cells. Default True.
+        Down-weight outlying (row, frequency group) cells. Default True.
     ngroup : int, optional
         Number of frequency groups of the robust weighting and the error scaling. Default 24.
 
     Returns
     -------
     dict
-        psi0 (rad), rm (ntime,), psi0_err, rm_err (NaN without power sums), valid (ntime,) time
-        blocks with data, chi2, chi2_free (each cell its own beta), nvis, sigma2 (residual per unit
-        weight), beta_cell (0.5 arg S, NaN for empty cells), niter, group_weight (ntime, ngroup)
-        robust weights, group_residual (ntime, ngroup) angle residuals (rad), group_info (ntime, ngroup)
-        their information 4 |S_group| (0 for groups without data), group_freq (ngroup,)
-        mean frequency (Hz) of the groups, err_scale (ntime,) and err_scale_psi0 (factors applied to
-        the uncertainties), downweighted (fraction of the group weight removed).
+        Per psi0 parameter: psi0 (rad), psi0_err, err_scale_psi0, valid_psi. Per RM parameter: rm
+        (NaN without data), rm_err, err_scale, valid_rm. Per row: group_weight, group_residual (rad),
+        group_info (4 |S_group|, 0 without data) (nrow, ngroup), beta_cell (nrow, nfreq; 0.5 arg S,
+        NaN for empty cells). Overall: group_freq (ngroup,) mean frequency (Hz) of the groups, chi2,
+        chi2_free (each cell its own beta), nvis, sigma2 (residual per unit weight), objective, niter,
+        downweighted (fraction of the group weight removed).
     """
     S = np.asarray(S, dtype=complex)
-    lam2 = np.asarray(lam2, dtype=float)
-    nt, nf = S.shape
+    if S.ndim != 2:
+        raise ValueError('fit_joint: S should be 2-D (rows, frequency blocks)')
+    lam2 = np.array(np.broadcast_to(np.asarray(lam2, dtype=float), S.shape))
+    known = np.isfinite(lam2) & (lam2 > 0)  # frequency blocks of the MSs (NaN: padding)
+    rm_of_row = np.asarray(rm_of_row, dtype=int)
+    psi_of_rm = np.asarray(psi_of_rm, dtype=int)
+    K = len(psi_of_rm)
+    J = int(psi_of_rm.max()) + 1 if K else 1
     absS = np.abs(S)
-    valid_cell = np.isfinite(S) & (absS > 0)
+    valid_cell = np.isfinite(S) & (absS > 0) & np.isfinite(lam2)
     S = np.where(valid_cell, S, 0.)
-    valid = np.any(valid_cell, axis=1)
-    span = np.ptp(lam2) if nf > 1 else 0.
-    if span <= 0 and np.any(valid):
-        raise ValueError('fit_psi0_rm: needs more than one frequency (lambda^2) to separate psi0 and RM')
+    lam2_all = np.where(known, lam2, 0.)
+    lam2 = np.where(valid_cell, lam2, 0.)
+    valid_row = np.any(valid_cell, axis=1)
+    valid_rm = np.bincount(rm_of_row, weights=valid_row.astype(float), minlength=K) > 0
+    valid_psi = np.bincount(psi_of_rm, weights=valid_rm.astype(float), minlength=J) > 0
+    lv = lam2[valid_cell]
+    span = np.ptp(lv) if lv.size > 1 else 0.
+    if span <= 0 and np.any(valid_row):
+        raise ValueError('fit_joint: needs more than one frequency (lambda^2) to separate psi0 and RM')
     if rmstep is None:
         rmstep = 0.1 * np.pi / span  # RM resolution ~ pi / span(lambda^2) for a rotation of 2 RM lambda^2
     grid = np.arange(-rmmax, rmmax + 0.5 * rmstep, rmstep)
 
-    # start: per time block the RM of the largest |sum_f S exp(-2i RM lambda^2)| (independent of psi0)
-    phasor = np.exp(-2j * grid[:, None] * lam2[None, :])  # (ngrid, nf)
-    amp = np.abs(S @ phasor.T)  # (nt, ngrid)
-    rm = np.where(valid, grid[np.argmax(amp, axis=1)], 0.)
-    psi0 = 0. if psi0_init is None else float(psi0_init)
-    if fitpsi0 and psi0_init is None:
-        psi0 = 0.5 * np.angle(np.sum(S * np.exp(-2j * rm[:, None] * lam2[None, :])))
-    psi0, rm, it = _newton(S, lam2, valid, psi0, rm, fitpsi0, rmstep, niter)
+    # start: per RM parameter the RM of the largest |sum S exp(-2i RM lambda^2)| (independent of psi0)
+    amp = np.zeros((K, len(grid)), dtype=complex)
+    for i, g in enumerate(grid):
+        amp[:, i] = np.bincount(rm_of_row, weights=np.sum(S * np.exp(-2j * g * lam2), axis=1).real, minlength=K) \
+            + 1j * np.bincount(rm_of_row, weights=np.sum(S * np.exp(-2j * g * lam2), axis=1).imag, minlength=K)
+    rm = np.where(valid_rm, grid[np.argmax(np.abs(amp), axis=1)], 0.)
+    if psi0_init is None:
+        psi0 = np.zeros(J)
+        if fitpsi0:
+            zrow = np.sum(S * np.exp(-2j * rm[rm_of_row][:, None] * lam2), axis=1)
+            psi_of_row = psi_of_rm[rm_of_row]
+            zp = np.bincount(psi_of_row, weights=zrow.real, minlength=J) \
+                + 1j * np.bincount(psi_of_row, weights=zrow.imag, minlength=J)
+            psi0 = 0.5 * np.angle(zp)
+    else:
+        psi0 = np.array(np.broadcast_to(np.asarray(psi0_init, dtype=float), (J,)))
+    psi0, rm, it = _newton(S, lam2, valid_rm, rm_of_row, psi_of_rm, psi0, rm, fitpsi0, rmstep, niter)
 
-    # robust reweighting of (time block, frequency group) cells
-    groups, ng = frequency_groups(lam2, ngroup)
-    wgroup = np.ones((nt, ng))
+    # robust reweighting of (row, frequency group) cells
+    groups, ng = frequency_groups(np.where(known, lam2_all, np.nan), ngroup, valid=known)
+    nrow = S.shape[0]
+    wgroup = np.ones((nrow, ng))
+
+    def row_params(psi0, rm):
+        return psi0[psi_of_rm[rm_of_row]], rm[rm_of_row]
+
     if robust and ng >= 4:
         for _ in range(ROBUST_NITER):
-            res, info = group_residuals(S, lam2, psi0, rm, groups, ng)
+            res, info = group_residuals(S, lam2, *row_params(psi0, rm), groups, ng)
             u = res * np.sqrt(info)
             ok = info > 0
             if np.sum(ok) < 4:
@@ -297,29 +348,33 @@ def fit_psi0_rm(S, lam2, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None
             if not scale > 0:
                 break
             wnew = np.where(ok, tukey_weights(u / (ROBUST_TUKEY_C * scale)), 0.)
-            # a time block keeps at least its best group (all-zero weights would drop the block)
-            for t in np.flatnonzero(valid & ok.any(axis=1) & (wnew.sum(axis=1) == 0)):
-                wnew[t, np.argmax(np.where(ok[t], info[t], -1))] = 1.
+            # a row keeps at least its best group (all-zero weights would drop the interval)
+            for r in np.flatnonzero(valid_row & ok.any(axis=1) & (wnew.sum(axis=1) == 0)):
+                wnew[r, np.argmax(np.where(ok[r], info[r], -1))] = 1.
             if np.allclose(wnew, wgroup, atol=1e-3):
                 break
             wgroup = wnew
-            psi0, rm, it2 = _newton(S * wgroup[:, groups], lam2, valid, psi0, rm, fitpsi0, rmstep, niter)
+            wc = np.take_along_axis(wgroup, groups, axis=1)
+            psi0, rm, it2 = _newton(S * wc, lam2, valid_rm, rm_of_row, psi_of_rm, psi0, rm, fitpsi0, rmstep, niter)
             it += it2
-    wcell = wgroup[:, groups]
+    wcell = np.take_along_axis(wgroup, groups, axis=1)
     Sw = S * wcell
-    psi0 = float(_wrap(psi0))
-    beta = psi0 + rm[:, None] * lam2[None, :]
+    psi0 = _wrap(psi0)
+    psi_row, rm_row = row_params(psi0, rm)
+    beta = psi_row[:, None] + rm_row[:, None] * lam2
     obj = np.sum((Sw * np.exp(-2j * beta)).real)
     beta_cell = np.where(valid_cell, 0.5 * np.angle(S), np.nan)
-    res, info = group_residuals(S, lam2, psi0, rm, groups, ng)
-    group_freq = np.array([np.mean(C_LIGHT / np.sqrt(lam2[groups == g])) for g in range(ng)])
+    res, info = group_residuals(S, lam2, psi_row, rm_row, groups, ng)
+    freq_cell = np.where(known, C_LIGHT / np.sqrt(np.where(known, lam2_all, 1.)), np.nan)
+    group_freq = np.array([np.nanmean(np.where(groups == g, freq_cell, np.nan)) for g in range(ng)])
     wsum_all = np.sum(np.where(info > 0, info, 0.))
     downweighted = float(np.sum(np.where(info > 0, (1 - wgroup) * info, 0.)) / wsum_all) if wsum_all > 0 else 0.
 
-    out = dict(psi0=psi0, rm=np.where(valid, rm, np.nan), valid=valid, beta_cell=beta_cell, niter=it,
-               psi0_err=np.nan, rm_err=np.full(nt, np.nan), chi2=np.nan, chi2_free=np.nan, nvis=np.nan,
-               sigma2=np.nan, objective=obj, group_weight=wgroup, group_residual=res, group_info=info, group_freq=group_freq,
-               err_scale=np.ones(nt), err_scale_psi0=1., downweighted=downweighted)
+    out = dict(psi0=psi0, rm=np.where(valid_rm, rm, np.nan), valid_rm=valid_rm, valid_psi=valid_psi,
+               beta_cell=beta_cell, niter=it, psi0_err=np.full(J, np.nan), rm_err=np.full(K, np.nan),
+               chi2=np.nan, chi2_free=np.nan, nvis=np.nan, sigma2=np.nan, objective=obj, group_weight=wgroup,
+               group_residual=res, group_info=info, group_freq=group_freq, err_scale=np.ones(K),
+               err_scale_psi0=np.ones(J), downweighted=downweighted)
     if mpow is not None and dpow is not None and nvis is not None:
         mpow, dpow, nvis = (np.where(valid_cell, np.asarray(a, dtype=float), 0.) * wcell for a in (mpow, dpow, nvis))
         chi2 = np.sum(dpow + mpow) - 2 * obj
@@ -328,18 +383,20 @@ def fit_psi0_rm(S, lam2, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None
         # residuals P and Pbar per visibility: 4 n real numbers. With H = -Hessian of the objective,
         # the Hessian of chi^2 is 2 H, so Cov = sigma_r^2 (J^T W J)^-1 = sigma_r^2 H^-1, sigma_r^2 the
         # residual variance per real number and unit weight
-        npar = int(np.sum(valid)) + (1 if fitpsi0 else 0)
+        npar = int(np.sum(valid_rm)) + (int(np.sum(valid_psi)) if fitpsi0 else 0)
         sigma2_real = chi2 / max(4 * n - npar, 1)
         z = Sw * np.exp(-2j * beta)
         h_cell = 4 * z.real
-        npar = nt + 1 if fitpsi0 else nt
+        npar = K + J if fitpsi0 else K
         H = np.zeros((npar, npar))
-        idx = np.arange(nt)
-        H[idx, idx] = np.sum(h_cell * lam2 ** 2, axis=1)
+        idx = np.arange(K)
+        H[idx, idx] = np.bincount(rm_of_row, weights=np.sum(h_cell * lam2 ** 2, axis=1), minlength=K)
         if fitpsi0:
-            H[nt, nt] = np.sum(h_cell)
-            H[idx, nt] = H[nt, idx] = np.sum(h_cell * lam2, axis=1)
-        use = np.concatenate([valid, [True]]) if fitpsi0 else valid
+            jdx = K + np.arange(J)
+            H[jdx, jdx] = np.bincount(psi_of_rm[rm_of_row], weights=np.sum(h_cell, axis=1), minlength=J)
+            cross = np.bincount(rm_of_row, weights=np.sum(h_cell * lam2, axis=1), minlength=K)
+            H[idx, K + psi_of_rm] = H[K + psi_of_rm, idx] = cross
+        use = np.concatenate([valid_rm, valid_psi]) if fitpsi0 else valid_rm
         cov = np.full((npar, npar), np.nan)
         try:
             cov[np.ix_(use, use)] = sigma2_real * np.linalg.inv(H[np.ix_(use, use)])
@@ -347,23 +404,58 @@ def fit_psi0_rm(S, lam2, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None
             pass
         # error scaling: reduced chi^2 of the (weighted) group residuals, which are N(0, 1) in units
         # of sqrt(sigma2_real / info) when psi0 + RM lambda^2 describes the data down to the noise
-        scale_t = np.ones(nt)
-        scale_all = 1.
+        scale_k = np.ones(K)
+        scale_j = np.ones(J)
         if sigma2_real > 0 and ng >= 3:
             ok = info > 0
             r2 = np.where(ok, wgroup * res ** 2 * info / sigma2_real, 0.)
-            dof_t = np.sum(np.where(ok, wgroup, 0.), axis=1) - 1.  # one RM per block
-            chi2_t = np.sum(r2, axis=1)
-            dof_all = np.sum(dof_t[valid]) - (1. if fitpsi0 else 0.)
-            if dof_all > 0:
-                scale_all = float(np.sqrt(max(1., np.sum(chi2_t[valid]) / dof_all)))
-            scale_t = np.where(dof_t >= 2, np.sqrt(np.maximum(1., chi2_t / np.maximum(dof_t, 1e-9))), scale_all)
-        D = np.concatenate([scale_t, [scale_all]]) if fitpsi0 else scale_t
+            chi2_k = np.bincount(rm_of_row, weights=np.sum(r2, axis=1), minlength=K)
+            dof_k = np.bincount(rm_of_row, weights=np.sum(np.where(ok, wgroup, 0.), axis=1), minlength=K) - 1.
+            chi2_j = np.bincount(psi_of_rm, weights=np.where(valid_rm, chi2_k, 0.), minlength=J)
+            dof_j = np.bincount(psi_of_rm, weights=np.where(valid_rm, dof_k, 0.), minlength=J) - (1. if fitpsi0 else 0.)
+            scale_j = np.where(dof_j > 0, np.sqrt(np.maximum(1., chi2_j / np.maximum(dof_j, 1e-9))), 1.)
+            scale_k = np.where(dof_k >= 2, np.sqrt(np.maximum(1., chi2_k / np.maximum(dof_k, 1e-9))),
+                               scale_j[psi_of_rm])
+        D = np.concatenate([scale_k, scale_j]) if fitpsi0 else scale_k
         cov = cov * D[:, None] * D[None, :]
         out.update(chi2=float(chi2), chi2_free=float(chi2_free), nvis=float(n), sigma2=float(2 * sigma2_real),
-                   rm_err=np.sqrt(np.abs(np.diag(cov)[:nt])),
-                   psi0_err=float(np.sqrt(abs(cov[nt, nt]))) if fitpsi0 else 0.,
-                   err_scale=scale_t, err_scale_psi0=scale_all)
+                   rm_err=np.sqrt(np.abs(np.diag(cov)[:K])),
+                   psi0_err=np.sqrt(np.abs(np.diag(cov)[K:])) if fitpsi0 else np.zeros(J),
+                   err_scale=scale_k, err_scale_psi0=scale_j)
+    return out
+
+
+def fit_psi0_rm(S, lam2, mpow=None, dpow=None, nvis=None, rmmax=10., rmstep=None, niter=50, fitpsi0=True,
+                psi0_init=None, robust=True, ngroup=ROBUST_NGROUP):
+    """
+    Fit of beta(t, nu) = psi0 + RM_t lambda^2 to the cell sums of one MS: one psi0 for all time
+    blocks, one RM per time block (fit_joint with one row per time block).
+
+    Parameters
+    ----------
+    S : np.ndarray
+        Complex cell sums, shape (ntime, nfreq).
+    lam2 : np.ndarray
+        lambda^2 (m^2) of the frequency blocks, shape (nfreq,).
+    mpow, dpow, nvis, rmmax, rmstep, niter, fitpsi0, psi0_init, robust, ngroup
+        See fit_joint.
+
+    Returns
+    -------
+    dict
+        As fit_joint, with psi0, psi0_err and err_scale_psi0 as numbers, rm, rm_err and err_scale per
+        time block and valid (ntime,) the time blocks with data.
+    """
+    S = np.asarray(S, dtype=complex)
+    nt = S.shape[0]
+    out = fit_joint(S, lam2, np.arange(nt), np.zeros(nt, dtype=int), mpow=mpow, dpow=dpow, nvis=nvis,
+                    rmmax=rmmax, rmstep=rmstep, niter=niter, fitpsi0=fitpsi0, psi0_init=psi0_init,
+                    robust=robust, ngroup=ngroup)
+    out['psi0'] = float(out['psi0'][0])
+    out['psi0_err'] = float(out['psi0_err'][0])
+    out['err_scale_psi0'] = float(out['err_scale_psi0'][0])
+    out['valid'] = out.pop('valid_rm')
+    out.pop('valid_psi')
     return out
 
 
@@ -427,7 +519,13 @@ def fill_rm_gaps(times, rm):
 
 
 def beta_model(psi0, rm, lam2):
-    """beta(t, nu) = psi0 + RM_t lambda^2, shape (ntime, nfreq); NaN RM_t gives NaN rows."""
+    """
+    beta(t, nu) = psi0 + RM_t lambda^2, shape (ntime, nfreq); psi0 one value or one per time block.
+    NaN RM_t gives NaN rows.
+    """
+    psi0 = np.asarray(psi0, dtype=float)
+    if psi0.ndim:
+        psi0 = psi0[:, None]
     return psi0 + np.asarray(rm, dtype=float)[:, None] * np.asarray(lam2, dtype=float)[None, :]
 
 
@@ -477,38 +575,238 @@ def fit_from_sums(sumsfile, rmmax=10., fitpsi0=True, psi0_init=None):
                        fitpsi0=fitpsi0, psi0_init=psi0_init)
 
 
-def align_and_write(sumsfiles, h5parms, reference='mean', rmmax=10., fitpsi0=True, direction='pointing'):
+def block_durations(sums):
+    """Duration (s) of every solution interval in a sums file (from time_edges, else the spacing)."""
+    if 'time_edges' in sums:
+        edges = np.asarray(sums['time_edges'], dtype=float)
+        return edges[:, 1] - edges[:, 0]
+    t = np.asarray(sums['time'], dtype=float)
+    return np.full(len(t), np.median(np.diff(t)) if len(t) > 1 else 0.)
+
+
+def parameter_maps(times, durations, weights, msgroup, psi0_solint=None):
     """
-    Fit every observation from the sums of its PolAlign run, fix the common gauge over all of them
-    (gauge_offsets) and write one h5parm per observation, on the full channel grid of its MS.
+    RM and psi0 parameters of the solution intervals of several MSs.
+
+    Within a group, the intervals of MSs that cover the same time (MSs split in frequency) share an
+    RM: an interval joins an RM parameter whose time is within half the shorter of the two intervals,
+    if that parameter has no interval of the same MS yet. Intervals of MSs at other times (MSs split
+    in time) get their own RM parameters, so an RM never spans the gap between two MSs. psi0 is one
+    parameter per group, or with psi0_solint (seconds) one per psi0 interval: the RM parameters of a
+    group, in time order, are split into round(time span / psi0_solint) contiguous parts with equal
+    amounts of data (weights), so that no psi0 interval is left with little data.
 
     Parameters
     ----------
-    sumsfiles : list of str
-        <h5parm>.sums.npz files written by the PolAlign DP3 step, one per observation.
-    h5parms : list of str
-        Output h5parms, one per observation (may be the h5parms of the PolAlign runs).
-    reference : str or int, optional
-        'mean' (default) or the index of the reference observation, see gauge_offsets.
-    rmmax : float, optional
-        RM search range (rad/m^2) of the fits. Default 10.
-    fitpsi0 : bool, optional
-        Fit psi0 per observation (default).
-    direction : str, optional
-        Direction name in the h5parms. Default 'pointing'.
+    times, durations, weights : list of np.ndarray
+        Per MS: centre time (s), duration (s) and amount of data (for example the number of
+        visibilities) of every solution interval.
+    msgroup : list of int
+        Group of every MS.
+    psi0_solint : float or None, optional
+        psi0 interval in seconds; None gives one psi0 per group.
 
     Returns
     -------
     tuple
-        list of fit_psi0_rm results (before the gauge shift), (psi0_c, rm_c) the subtracted offsets.
+        rm_of_row (list per MS: global RM parameter of every interval), psi_of_rm (K,) global psi0
+        parameter of every RM parameter, group_of_psi (J,) group of every psi0 parameter.
     """
-    fits = [fit_from_sums(f, rmmax=rmmax, fitpsi0=fitpsi0) for f in sumsfiles]
-    psi_c, rm_c = gauge_offsets(fits, reference=reference)
+    rm_of_row = [np.zeros(len(t), dtype=int) for t in times]
+    psi_of_rm, group_of_psi = [], []
+    nrm = 0
+    for g in sorted(set(msgroup)):
+        rows = [(float(t), float(d), float(w), m, i) for m in range(len(times)) if msgroup[m] == g
+                for i, (t, d, w) in enumerate(zip(times[m], durations[m], weights[m]))]
+        rows.sort()
+        params = []  # [time, duration, set of MSs, weight]
+        for t, d, w, m, i in rows:
+            match = None
+            for k in range(len(params) - 1, -1, -1):
+                tp, dp, mss, _ = params[k]
+                if t - tp > max(d, dp):
+                    break
+                if m not in mss and abs(t - tp) < 0.5 * min(d, dp):
+                    match = k
+                    break
+            if match is None:
+                params.append([t, d, {m}, w])
+                match = len(params) - 1
+            else:
+                params[match][2].add(m)
+                params[match][3] += w
+            rm_of_row[m][i] = nrm + match
+        tp = np.array([p[0] for p in params])
+        wp = np.array([p[3] for p in params], dtype=float)
+        npsi = 1
+        if psi0_solint is not None and psi0_solint > 0 and len(params) > 1:
+            span = (tp[-1] + 0.5 * params[-1][1]) - (tp[0] - 0.5 * params[0][1])
+            npsi = max(1, int(round(span / psi0_solint)))
+        if npsi > 1:
+            wpos = np.where(wp > 0, wp, 0.)
+            total = wpos.sum()
+            if total > 0:
+                mid = np.cumsum(wpos) - 0.5 * wpos
+                part = np.minimum(npsi - 1, np.floor(mid / total * npsi)).astype(int)
+            else:
+                part = np.minimum(npsi - 1, (np.arange(len(params)) * npsi) // len(params))
+            _, part = np.unique(part, return_inverse=True)
+        else:
+            part = np.zeros(len(params), dtype=int)
+        psi_of_rm.extend(len(group_of_psi) + part)
+        group_of_psi.extend([g] * (int(part.max()) + 1))
+        nrm += len(params)
+    return rm_of_row, np.array(psi_of_rm, dtype=int), np.array(group_of_psi, dtype=int)
+
+
+def _circular_mean(psi, err):
+    """Inverse-variance weighted mean of angles defined modulo pi, and its uncertainty."""
+    psi, err = np.asarray(psi, dtype=float), np.asarray(err, dtype=float)
+    ok = np.isfinite(psi)
+    if not np.any(ok):
+        return np.nan, np.nan
+    if np.all(np.isfinite(err[ok]) & (err[ok] > 0)):
+        w = 1. / err[ok] ** 2
+        return float(0.5 * np.angle(np.sum(w * np.exp(2j * psi[ok])))), float(1. / np.sqrt(np.sum(w)))
+    return float(0.5 * np.angle(np.sum(np.exp(2j * psi[ok])))), np.nan
+
+
+def fit_groups(sumsfiles, msgroup, psi0_solint=None, rmmax=10., fitpsi0=True):
+    """
+    Fit the MSs of every group together from the sums of their PolAlign runs (fit_joint): psi0 shared
+    by the group (per psi0 interval with psi0_solint), RM per solution interval, shared only by MSs
+    that cover the same time (parameter_maps).
+
+    Parameters
+    ----------
+    sumsfiles : list of str
+        <h5parm>.sums.npz files of the PolAlign DP3 step, one per MS.
+    msgroup : list of int
+        Group of every MS.
+    psi0_solint : float or None, optional
+        psi0 interval in seconds; None gives one psi0 per group.
+    rmmax : float, optional
+        RM search range (rad/m^2). Default 10.
+    fitpsi0 : bool, optional
+        Fit psi0 (default).
+
+    Returns
+    -------
+    tuple
+        fits (list per MS of dicts as fit_psi0_rm, with psi0 the weighted mean over the MS's psi0
+        intervals and in addition psi0_t, psi0_err_t per solution interval, group, n_psi0 and
+        n_ms_group) and groupfits (dict per group: psi0, psi0_err, rm, rm_err for gauge_offsets).
+    """
+    sums = [np.load(f) for f in sumsfiles]
+    times = [np.asarray(d['time'], dtype=float) for d in sums]
+    durations = [block_durations(d) for d in sums]
+    weights = [np.sum(np.asarray(d['nvis'], dtype=float), axis=1) for d in sums]
+    rm_of_row, psi_of_rm, group_of_psi = parameter_maps(times, durations, weights, msgroup, psi0_solint)
+    fits = [None] * len(sums)
+    groupfits = {}
+    for g in sorted(set(msgroup)):
+        members = [m for m in range(len(sums)) if msgroup[m] == g]
+        nf = max(sums[m]['sum'].shape[1] for m in members)
+        nrow = sum(sums[m]['sum'].shape[0] for m in members)
+        S = np.zeros((nrow, nf), dtype=complex)
+        lam2 = np.full((nrow, nf), np.nan)
+        mpow, dpow, nvis = np.zeros((nrow, nf)), np.zeros((nrow, nf)), np.zeros((nrow, nf))
+        rows, r0 = {}, 0
+        for m in members:
+            d = sums[m]
+            nt, f = d['sum'].shape
+            S[r0:r0 + nt, :f] = d['sum']
+            lam2[r0:r0 + nt, :f] = (C_LIGHT / np.asarray(d['freqs'], dtype=float)) ** 2
+            mpow[r0:r0 + nt, :f], dpow[r0:r0 + nt, :f], nvis[r0:r0 + nt, :f] = d['mpow'], d['dpow'], d['nvis']
+            rows[m] = slice(r0, r0 + nt)
+            r0 += nt
+        rm_global = np.concatenate([rm_of_row[m] for m in members])
+        rm_ids = np.unique(rm_global)
+        rm_local = np.searchsorted(rm_ids, rm_global)
+        psi_ids = np.unique(psi_of_rm[rm_ids])
+        psi_local = np.searchsorted(psi_ids, psi_of_rm[rm_ids])
+        jf = fit_joint(S, lam2, rm_local, psi_local, mpow=mpow, dpow=dpow, nvis=nvis, rmmax=rmmax,
+                       fitpsi0=fitpsi0)
+        gpsi, gpsi_err = _circular_mean(np.where(jf['valid_psi'], jf['psi0'], np.nan), jf['psi0_err'])
+        groupfits[g] = dict(psi0=gpsi, psi0_err=gpsi_err, rm=jf['rm'], rm_err=jf['rm_err'], n_psi0=len(psi_ids),
+                            psi0_t=jf['psi0'], psi0_err_t=jf['psi0_err'], members=members)
+        for m in members:
+            sl = rows[m]
+            k = rm_local[sl]
+            j = psi_local[k]
+            nt, f = sums[m]['sum'].shape
+            used = np.unique(j[jf['valid_rm'][k]]) if np.any(jf['valid_rm'][k]) else np.unique(j)
+            mpsi, mpsi_err = _circular_mean(jf['psi0'][used], jf['psi0_err'][used])
+            info, wg = jf['group_info'][sl], jf['group_weight'][sl]
+            isum = np.sum(np.where(info > 0, info, 0.))
+            fits[m] = dict(
+                psi0=mpsi, psi0_err=mpsi_err, psi0_t=jf['psi0'][j], psi0_err_t=jf['psi0_err'][j],
+                rm=jf['rm'][k], rm_err=jf['rm_err'][k], valid=jf['valid_rm'][k], err_scale=jf['err_scale'][k],
+                err_scale_psi0=float(np.max(jf['err_scale_psi0'][used])), group_weight=wg,
+                group_residual=jf['group_residual'][sl], group_info=info, group_freq=jf['group_freq'],
+                beta_cell=jf['beta_cell'][sl, :f], chi2=jf['chi2'], chi2_free=jf['chi2_free'], nvis=jf['nvis'],
+                sigma2=jf['sigma2'], niter=jf['niter'], objective=jf['objective'],
+                downweighted=float(np.sum(np.where(info > 0, (1 - wg) * info, 0.)) / isum) if isum > 0 else 0.,
+                group=g, n_psi0=len(psi_ids), n_ms_group=len(members))
+    return fits, groupfits
+
+
+def _fill_psi0(times, psi0_t):
+    """psi0 per solution interval with intervals without a solution filled as in fill_rm_gaps
+    (interpolated as 2 psi0 unwrapped, psi0 being defined modulo pi)."""
+    psi0_t = np.asarray(psi0_t, dtype=float)
+    ok = np.isfinite(psi0_t)
+    if np.all(ok):
+        return psi0_t
+    unwrapped = np.full(len(psi0_t), np.nan)
+    unwrapped[ok] = 0.5 * np.unwrap(2 * psi0_t[ok])
+    return fill_rm_gaps(times, unwrapped)
+
+
+def align_and_write(sumsfiles, h5parms, reference='mean', rmmax=10., fitpsi0=True, direction='pointing',
+                    msgroup=None, psi0_solint=None):
+    """
+    Fit the MSs from the sums of their PolAlign runs (fit_groups), fix the common gauge over all groups
+    (gauge_offsets) and write one h5parm per MS, on the full channel grid of the MS.
+
+    Parameters
+    ----------
+    sumsfiles : list of str
+        <h5parm>.sums.npz files written by the PolAlign DP3 step, one per MS.
+    h5parms : list of str
+        Output h5parms, one per MS (may be the h5parms of the PolAlign runs).
+    reference : str or int, optional
+        'mean' (default): the gauge is the weighted mean over the groups. An index into sumsfiles:
+        the group of that MS is the reference.
+    rmmax : float, optional
+        RM search range (rad/m^2) of the fits. Default 10.
+    fitpsi0 : bool, optional
+        Fit psi0 (default).
+    direction : str, optional
+        Direction name in the h5parms. Default 'pointing'.
+    msgroup : list of int or None, optional
+        Group of every MS (MSs of one observation); None: every MS is its own group.
+    psi0_solint : float or None, optional
+        psi0 interval in seconds; None gives one psi0 per group.
+
+    Returns
+    -------
+    tuple
+        fits per MS (fit_groups, before the gauge shift), (psi0_c, rm_c) the subtracted offsets,
+        groupfits.
+    """
+    if msgroup is None:
+        msgroup = list(range(len(sumsfiles)))
+    fits, groupfits = fit_groups(sumsfiles, msgroup, psi0_solint=psi0_solint, rmmax=rmmax, fitpsi0=fitpsi0)
+    order = sorted(groupfits)
+    ref = 'mean' if reference == 'mean' else order.index(msgroup[int(reference)])
+    psi_c, rm_c = gauge_offsets([groupfits[g] for g in order], reference=ref)
     for sumsfile, h5parm, fit in zip(sumsfiles, h5parms, fits):
         d = np.load(sumsfile)
         freqs = d['chan_freqs']
         rm = fill_rm_gaps(d['time'], fit['rm']) - rm_c
-        beta = beta_model(fit['psi0'] - psi_c, rm, (C_LIGHT / freqs) ** 2)
+        psi0 = _fill_psi0(d['time'], np.where(fit['valid'], fit['psi0_t'], np.nan)) - psi_c
+        beta = beta_model(psi0, rm, (C_LIGHT / freqs) ** 2)
         write_h5parm(h5parm, beta, d['time'], freqs, list(d['ant_names']), d['ant_positions'],
                      list(d['phase_center']), str(d['feedtype']), direction=direction)
-    return fits, (psi_c, rm_c)
+    return fits, (psi_c, rm_c), groupfits

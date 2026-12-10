@@ -172,6 +172,7 @@ class PolAlign(Step):
         self.tblock = balanced_blocks(n_times, self.solint)
         self.n_tblock = self.tblock[-1] + 1
         self.slot_times = float(dpinfo.first_time) + float(dpinfo.time_interval) * np.arange(n_times)
+        self.slot_interval = float(dpinfo.time_interval)
 
         shape = (self.n_tblock, self.n_fblock)
         self.sum = np.zeros(shape, dtype=np.complex128)
@@ -267,15 +268,23 @@ class PolAlign(Step):
 
         self.mstable.close()
         times = self.solution_times()
+        edges = np.array([[self.slot_times[self.tblock == tb][0] - 0.5 * self.slot_interval,
+                           self.slot_times[self.tblock == tb][-1] + 0.5 * self.slot_interval]
+                          for tb in range(self.n_tblock)])
         np.savez(self.h5parm + '.sums.npz', sum=self.sum, dpow=self.dpow, mpow=self.mpow, nvis=self.nvis,
-                 freqs=self.freqs_sol, lam2=self.lam2_sol, time=times, feedtype=self.feedtype,
+                 freqs=self.freqs_sol, lam2=self.lam2_sol, time=times, time_edges=edges, feedtype=self.feedtype,
                  ant_names=np.array(self.ant_names), ant_positions=self.ant_positions,
                  phase_center=np.array(self.phase_center), chan_freqs=self.freqs)
         if not np.any(np.abs(self.sum) > 0):
             sys.exit("PolAlign: no data with a polarised model, nothing to solve (is " + self.modelcolumn +
                      " polarised?)")
-        fit = fit_psi0_rm(self.sum, self.lam2_sol, mpow=self.mpow, dpow=self.dpow, nvis=self.nvis,
-                          rmmax=self.rmmax, fitpsi0=self.fitpsi0)
+        try:
+            fit = fit_psi0_rm(self.sum, self.lam2_sol, mpow=self.mpow, dpow=self.dpow, nvis=self.nvis,
+                              rmmax=self.rmmax, fitpsi0=self.fitpsi0)
+        except ValueError as e:  # one frequency block: psi0 and RM follow only from a fit with other MSs
+            print('PolAlign: sums written to ' + self.h5parm + '.sums.npz, no fit of this MS alone (' + str(e)
+                  + ')', flush=True)
+            return
         beta = beta_model(fit['psi0'], fill_rm_gaps(times, fit['rm']), self.lam2_sol)
         write_h5parm(self.h5parm, beta, times, self.freqs_sol, self.ant_names, self.ant_positions,
                      self.phase_center, self.feedtype)

@@ -9212,12 +9212,18 @@ def _polalign_section(run_root, site_dir, ms_inputs):
             rms = [value for value in fit.get("rm") or [] if value is not None]
             rm_range = ("{:+.2f} .. {:+.2f}".format(min(rms) - gauge_rm, max(rms) - gauge_rm) if rms else "-")
             scales = [value for value in fit.get("err_scale") or [] if value is not None]
+            psi0_cell = "{} ± {}".format(num(fit.get("psi0_deg") - gauge_psi if fit.get("psi0_deg") is not None
+                                             else None, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))
+            psi_t = [value for value, rm in zip(fit.get("psi0_t_deg") or [], fit.get("rm") or [])
+                     if value is not None and rm is not None]
+            if (fit.get("n_psi0") or 1) > 1 and psi_t:
+                psi0_cell += " (range {:+.1f} .. {:+.1f})".format(min(psi_t) - gauge_psi, max(psi_t) - gauge_psi)
             rows.append(
-                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"
                 "<td>{}</td><td>{}</td></tr>".format(
                     cycle, _escape(_configured_ms_label(ms_name, ms_inputs)),
-                    _escape("{} ± {}".format(num(fit.get("psi0_deg") - gauge_psi if fit.get("psi0_deg") is not None
-                                                 else None, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))),
+                    num(fit.get("group"), "{}"),
+                    _escape(psi0_cell),
                     _escape("{} ± {}".format(num(fit.get("rm_mean") - gauge_rm if fit.get("rm_mean") is not None
                                                  else None, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))),
                     _escape(rm_range),
@@ -9229,7 +9235,7 @@ def _polalign_section(run_root, site_dir, ms_inputs):
             )
     table = (
         '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Cycle</th>'
-        '<th scope="col">Measurement set</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
+        '<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
         '<th scope="col">Mean RM (rad/m²)</th><th scope="col">RM(t) range</th>'
         '<th scope="col">Error scale ψ<sub>0</sub> / RM</th><th scope="col">Down-weighted</th>'
         '<th scope="col">Frame offset ψ / RM</th></tr></thead>'
@@ -9237,9 +9243,11 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     )
     explanation = (
         "<p>Per measurement set the rotation ψ<sub>0</sub> + RM(t) λ² that is applied, common to all "
-        "antennas, solved against a Stokes Q/U model of the field. ψ<sub>0</sub> and the mean RM are given "
-        "after the frame offset (the last column), which is subtracted from all measurement sets so that the "
-        "error-weighted mean, or the reference measurement set, is zero.</p>"
+        "antennas, solved against a Stokes Q/U model of the field. The measurement sets of one group (one "
+        "observation) share ψ<sub>0</sub>; with a ψ<sub>0</sub> solution interval the table gives its "
+        "weighted mean and its range. ψ<sub>0</sub> and the mean RM are given after the frame offset (the "
+        "last column), which is subtracted from all measurement sets so that the error-weighted mean over "
+        "the groups, or the group of the reference measurement set, is zero.</p>"
         "<p><strong>Error scale:</strong> the factor by which the uncertainties from the visibility noise are "
         "raised because the residual angles of the frequency groups scatter more than that noise (ψ<sub>0</sub> "
         "over all intervals / median over the RM intervals). Well above 1 means structure in frequency that "

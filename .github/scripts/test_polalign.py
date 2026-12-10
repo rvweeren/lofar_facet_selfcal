@@ -480,3 +480,126 @@ def test_input_check_refuses_dde_and_two_radii():
         assert '--polalign-radius-hpbw' in str(err)
     else:
         raise AssertionError('both radius options were accepted')
+
+
+def _save_sums(path, sim, tsl, fsl, times, freqs, edges=None):
+    """Write part of a simulation as a PolAlign sums file."""
+    out = dict(sum=sim['S'][tsl, fsl], mpow=sim['mpow'][tsl, fsl], dpow=sim['dpow'][tsl, fsl],
+               nvis=sim['nvis'][tsl, fsl], freqs=freqs[fsl], lam2=sim['lam2'][fsl], time=times[tsl],
+               chan_freqs=freqs[fsl], feedtype='linear', ant_names=np.array(['A', 'B']),
+               ant_positions=np.zeros((2, 3)), phase_center=np.array([0.1, 0.5]))
+    if edges is not None:
+        out['time_edges'] = edges[tsl]
+    np.savez(path, **out)
+    return str(path)
+
+
+def test_grouped_fit_equals_unsplit_fit(tmp_path):
+    """MSs of one observation split in time or in frequency give the fit of the unsplit MS."""
+    from submods.polalign_fit import fit_groups
+    sim = simulate(np.random.default_rng(21), 'linear', nt=9, nf=24, nbl=100)
+    freqs = C_LIGHT / np.sqrt(sim['lam2'])
+    times = 1e9 + 600. * np.arange(9)
+    edges = np.stack([times - 300., times + 300.], axis=1)
+    ref = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+    tsplit = [_save_sums(tmp_path / ('t%d.npz' % i), sim, sl, slice(None), times, freqs, edges)
+              for i, sl in enumerate([slice(0, 3), slice(3, 7), slice(7, 9)])]
+    fits, groupfits = fit_groups(tsplit, [0, 0, 0], rmmax=5)
+    assert np.allclose([f['psi0'] for f in fits], ref['psi0'], atol=1e-10)
+    assert np.allclose(np.concatenate([f['rm'] for f in fits]), ref['rm'], atol=1e-10)
+    assert np.isclose(groupfits[0]['psi0_err'], ref['psi0_err'], rtol=1e-8) and len(groupfits[0]['rm']) == 9
+    fsplit = [_save_sums(tmp_path / ('f%d.npz' % i), sim, slice(None), sl, times, freqs, edges)
+              for i, sl in enumerate([slice(0, 10), slice(10, 24)])]
+    fits, groupfits = fit_groups(fsplit, [0, 0], rmmax=5)
+    assert len(groupfits[0]['rm']) == 9  # the two MSs share the RM of each interval
+    assert np.allclose(fits[0]['rm'], ref['rm'], atol=1e-10) and np.allclose(fits[1]['rm'], ref['rm'], atol=1e-10)
+    assert np.isclose(fits[0]['psi0'], ref['psi0'], atol=1e-10)
+    # each MS its own group: its own psi0
+    fits, groupfits = fit_groups(tsplit, [0, 1, 2], rmmax=5)
+    assert len(groupfits) == 3 and len({round(f['psi0'], 8) for f in fits}) == 3
+
+
+def test_parameter_maps():
+    """RM shared only by MSs at the same time; psi0 intervals with equal amounts of data."""
+    from submods.polalign_fit import parameter_maps
+    t = 600. * np.arange(6)
+    d = np.full(6, 600.)
+    w = np.ones(6)
+    # two MSs split in frequency (same times) and a third one later in time, one group
+    rm_of_row, psi_of_rm, group_of_psi = parameter_maps([t, t, t + 7200.], [d, d, d], [w, w, w], [0, 0, 0])
+    assert np.array_equal(rm_of_row[0], rm_of_row[1]) and not set(rm_of_row[2]) & set(rm_of_row[0])
+    assert len(psi_of_rm) == 12 and np.all(psi_of_rm == 0) and list(group_of_psi) == [0]
+    # two groups: own psi0 each
+    rm_of_row, psi_of_rm, group_of_psi = parameter_maps([t, t + 7200.], [d, d], [w, w], [0, 1])
+    assert list(group_of_psi) == [0, 1] and set(psi_of_rm[rm_of_row[1]]) == {1}
+    # psi0 interval of 30 min over 1 h of data: two parts of three intervals
+    rm_of_row, psi_of_rm, _ = parameter_maps([t], [d], [w], [0], psi0_solint=1800.)
+    assert list(psi_of_rm) == [0, 0, 0, 1, 1, 1]
+    # with a gap (two MSs of 30 min, 2 h apart) and a 1 h psi0 interval: parts follow the data
+    rm_of_row, psi_of_rm, _ = parameter_maps([t[:3], t[:3] + 9000.], [d[:3], d[:3]], [w[:3], w[:3]], [0, 0],
+                                             psi0_solint=3600.)
+    assert len(set(psi_of_rm)) == 3 and np.all(np.bincount(psi_of_rm) == 2)
+
+
+def test_psi0_solint_recovers_drift(tmp_path):
+    """A psi0 that drifts in time is recovered with --polalign-psi0-solint; one psi0 puts it into RM."""
+    from submods.polalign_fit import fit_groups
+    nt = 12
+    psi_true = np.radians(np.linspace(10., -10., nt))
+    sim = simulate(np.random.default_rng(22), 'linear', nt=nt, nf=32, nbl=200, psi0=psi_true,
+                   rm=np.full(nt, 0.5), noise=0.02)
+    freqs = C_LIGHT / np.sqrt(sim['lam2'])
+    times = 1e9 + 600. * np.arange(nt)
+    f = [_save_sums(tmp_path / 'a.npz', sim, slice(None), slice(None), times, freqs)]
+    one, _ = fit_groups(f, [0], rmmax=5)
+    var, gf = fit_groups(f, [0], psi0_solint=1200., rmmax=5)
+    assert gf[0]['n_psi0'] == 6
+    true_part = psi_true.reshape(6, 2).mean(axis=1)
+    assert np.all(np.abs(gf[0]['psi0_t'] - true_part) < 5 * gf[0]['psi0_err_t'] + np.radians(1.))
+    assert np.all(np.abs(var[0]['rm'] - 0.5) < 5 * var[0]['rm_err'] + 0.15)
+    assert np.ptp(one[0]['rm']) > 3 * np.ptp(var[0]['rm'])  # with one psi0 the drift goes into RM
+
+
+def test_observation_groups(monkeypatch):
+    """Automatic groups: same observation metadata and data close in time; manual labels; 'ms'."""
+    import submods.polalign_run as pr
+    keys = {'a': ('MeerKAT', 'SB1'), 'b': ('MeerKAT', 'SB1'), 'c': ('MeerKAT', 'SB2'), 'd': ('MeerKAT', 'SB1')}
+    ranges = {'a': (0., 1200.), 'b': (1800., 3000.), 'c': (0., 3000.), 'd': (90000., 91000.)}
+    monkeypatch.setattr(pr, '_observation_key', lambda ms: keys[ms])
+    monkeypatch.setattr(pr, '_time_range', lambda ms: ranges[ms])
+    assert pr.observation_groups(['a', 'b', 'c', 'd']) == [0, 0, 1, 2]
+    assert pr.observation_groups(['a', 'b', 'c', 'd'], 'ms') == [0, 1, 2, 3]
+    assert pr.observation_groups(['a', 'b', 'c', 'd'], '[5, 5, 7, 7]') == [0, 0, 1, 1]
+    with pytest.raises(ValueError):
+        pr.observation_groups(['a', 'b'], [0])
+
+
+def test_parse_duration():
+    from submods.polalign_run import parse_duration
+    assert parse_duration(None) is None and parse_duration('none') is None
+    assert parse_duration('60') == 3600. and parse_duration(30) == 1800.
+    assert parse_duration('60min') == 3600. and parse_duration('1h') == 3600. and parse_duration('900s') == 900.
+    with pytest.raises(ValueError):
+        parse_duration('soon')
+
+
+def test_grouped_h5parm_follows_psi0_t(tmp_path):
+    """The h5parm of a grouped fit with psi0 intervals holds psi0_t + RM lambda^2 after the gauge."""
+    from losoto.h5parm import h5parm as H5parm
+    from submods.polalign_fit import align_and_write
+    nt = 8
+    sim = simulate(np.random.default_rng(23), 'linear', nt=nt, nf=16, nbl=100,
+                   psi0=np.radians(np.linspace(5., -5., nt)))
+    freqs = C_LIGHT / np.sqrt(sim['lam2'])
+    times = 1e9 + 600. * np.arange(nt)
+    files = [_save_sums(tmp_path / ('s%d.npz' % i), sim, sl, slice(None), times, freqs)
+             for i, sl in enumerate([slice(0, 4), slice(4, 8)])]
+    h5s = [str(tmp_path / 'a.h5'), str(tmp_path / 'b.h5')]
+    fits, (psi_c, rm_c), groupfits = align_and_write(files, h5s, rmmax=5, msgroup=[0, 0], psi0_solint=1200.)
+    assert abs(psi_c - groupfits[0]['psi0']) < 1e-12  # one group: its own mean is the frame
+    for h5, fit, sl in zip(h5s, fits, [slice(0, 4), slice(4, 8)]):
+        H = H5parm(h5, readonly=True)
+        vals = H.getSolset('sol000').getSoltab('rotation000').getValues(retAxesVals=False)[:, :, 0, 0]
+        H.close()
+        expect = (fit['psi0_t'] - psi_c)[:, None] + (fit['rm'] - rm_c)[:, None] * sim['lam2'][None, :]
+        assert np.allclose(vals, expect, atol=1e-10)

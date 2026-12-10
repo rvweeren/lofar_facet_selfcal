@@ -1,6 +1,7 @@
 """Input checks: command-line option validation (inputchecker), Measurement Set
 validity, antenna-factor and memory checks, primary-beam FoV and pointing
 checks, and model-type compatibility."""
+import ast
 import glob
 import math
 import os
@@ -1008,6 +1009,21 @@ def check_polalign(args, mslist):
             fail('--polalign-reference ' + args['polalign_reference'] + " is not one of the MSs (or 'mean')")
     if args['polalign_region'] is not None and not os.path.isfile(args['polalign_region']):
         fail('--polalign-region ' + args['polalign_region'] + ' does not exist')
+    from submods.polalign_run import parse_duration
+    try:
+        psi0_solint = parse_duration(args.get('polalign_psi0_solint'))
+    except ValueError as err:
+        fail('--polalign-psi0-solint: ' + str(err))
+    if psi0_solint is not None and psi0_solint <= 0:
+        fail('--polalign-psi0-solint should be positive')
+    groups = args.get('polalign_groups', 'auto')
+    if isinstance(groups, str) and groups.strip().lower() not in ('auto', 'ms'):
+        try:
+            labels = ast.literal_eval(groups.strip())
+        except (ValueError, SyntaxError):
+            labels = None
+        if not isinstance(labels, (list, tuple)) or len(labels) != len(mslist):
+            fail("--polalign-groups should be 'auto', 'ms' or a list with one label per MS (%d MSs)" % len(mslist))
     if args['polalign_radius'] is not None and args['polalign_radius'] <= 0:
         fail('--polalign-radius must be positive')
     if args['polalign_radius_hpbw'] is not None and args['polalign_radius_hpbw'] <= 0:

@@ -4,9 +4,11 @@ common gauge over all Measurement Sets.
 
 One polalign solve does, for all MSs together:
 
+0. Groups: the MSs of one observation (split in time or frequency) form a group, which shares psi0
+   (observation_groups).
 1. Q/U model: WSClean image in Stokes Q and U on a channel grid shared by all MSs (channels equally
-   spaced in lambda^2 over the frequency range of all MSs). The first polalign cycle images one MS
-   (the --polalign-reference MS, or the first MS), later cycles image all MSs together, from the
+   spaced in lambda^2 over the frequency range of all MSs). The first polalign cycle images one group
+   (that of the --polalign-reference MS, or of the first MS), later cycles image all MSs together, from the
    column that the Stokes I imaging uses (calibrated with the solutions of the previous cycle,
    polalign included).
 2. Off-axis exclusion: model pixels outside a radius from the phase centre, or outside a DS9 region,
@@ -15,14 +17,17 @@ One polalign solve does, for all MSs together:
 3. Per MS: WSClean -predict -pol iquv into a scratch column, corrupted with the solutions solved
    earlier in the same cycle (as DDECal sees MODEL_DATA), then the PolAlign DP3 step (polalign.py)
    on DATA, which accumulates the sums of the fit.
-4. Fit of psi0 + RM(t) lambda^2 per MS (polalign_fit.py), the common gauge over all MSs (weighted
-   mean, or a reference MS), and one h5parm per MS: rotation000 for linear feeds, phase000 (RR = +beta,
-   LL = -beta) for circular feeds.
+4. Fit of psi0 + RM(t) lambda^2 per group (polalign_fit.py): psi0 per group (or per psi0 interval),
+   RM per solution interval of each MS (shared by MSs of the group that cover the same time); the
+   common gauge over all groups (weighted mean, or the group of a reference MS), and one h5parm per
+   MS: rotation000 for linear feeds, phase000 (RR = +beta, LL = -beta) for circular feeds.
 """
+import ast
 import glob
 import json
 import math
 import os
+import re
 
 import numpy as np
 from astropy.io import fits
@@ -41,6 +46,106 @@ PHI_DLAM2 = 0.5
 DEFAULT_RADIUS_HPBW = 0.3
 # most multiscale scales in the Q/U model
 MULTISCALE_MAXSCALES = 4
+# automatic groups: MSs with the same observation metadata belong to one observation unless their data
+# are further apart in time than this (seconds)
+GROUP_MAXGAP = 6 * 3600.
+
+
+def parse_duration(value):
+    """
+    Duration in seconds from a number of minutes or a string with a unit ('60min', '1h', '900s');
+    None, 'none' or '' give None.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) * 60.
+    text = str(value).strip().lower()
+    if text in ('', 'none'):
+        return None
+    match = re.fullmatch(r'([0-9.]+(?:e[-+]?[0-9]+)?)\s*(s|sec|min|m|h|hr)?', text)
+    if match is None:
+        raise ValueError('cannot read the duration ' + repr(value) + " (use for example 60, '60min', '1h')")
+    number, unit = float(match.group(1)), match.group(2) or 'min'
+    return number * {'s': 1., 'sec': 1., 'min': 60., 'm': 60., 'h': 3600., 'hr': 3600.}[unit]
+
+
+def _observation_key(ms):
+    """Observation metadata of an MS (OBSERVATION table, first row) that identifies an observation."""
+    key = []
+    try:
+        with table(ms + '::OBSERVATION', ack=False) as t:
+            for col in ('TELESCOPE_NAME', 'PROJECT', 'OBSERVER', 'SCHEDULE', 'LOFAR_OBSERVATION_ID'):
+                if col in t.colnames() and t.nrows() > 0:
+                    try:
+                        value = t.getcell(col, 0)
+                    except RuntimeError:  # undefined cell
+                        value = ''
+                    key.append(str(list(value) if isinstance(value, (list, np.ndarray, dict)) else value))
+                else:
+                    key.append('')
+    except RuntimeError:
+        key = ['']
+    return tuple(key)
+
+
+def _time_range(ms):
+    """First and last time (s) of the data of an MS."""
+    with table(ms, ack=False) as t:
+        n = t.nrows()
+        first, last = t.getcell('TIME', 0), t.getcell('TIME', n - 1)
+    return min(first, last), max(first, last)
+
+
+def observation_groups(mslist, groups='auto', maxgap=GROUP_MAXGAP):
+    """
+    Group of every MS: the MSs of one observation (split in time or in frequency) form one group.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets.
+    groups : str or list, optional
+        'auto' (default): MSs with the same telescope, project, observer and schedule (and LOFAR
+        observation ID) in their OBSERVATION table are one group, unless their data are more than
+        maxgap apart in time. 'ms': every MS its own group. A list (or its string form) with one
+        label per MS: MSs with the same label are one group.
+    maxgap : float, optional
+        Largest time gap (s) within one automatic group.
+
+    Returns
+    -------
+    list of int
+        Group number of every MS, numbered in order of the first MS of each group.
+    """
+    n = len(mslist)
+    if isinstance(groups, str) and groups.strip().startswith('['):
+        groups = ast.literal_eval(groups.strip())
+    if groups is None or (isinstance(groups, str) and groups.lower() == 'auto'):
+        keys = [_observation_key(ms) for ms in mslist]
+        ranges = [_time_range(ms) for ms in mslist]
+        labels = [None] * n
+        cluster = 0
+        for key in dict.fromkeys(keys):
+            members = sorted((ranges[i][0], i) for i in range(n) if keys[i] == key)
+            end = None
+            for start, i in members:
+                if end is None or start > end + maxgap:
+                    cluster += 1
+                    end = ranges[i][1]
+                else:
+                    end = max(end, ranges[i][1])
+                labels[i] = cluster
+    elif isinstance(groups, str) and groups.lower() == 'ms':
+        labels = list(range(n))
+    else:
+        labels = list(groups)
+        if len(labels) != n:
+            raise ValueError('--polalign-groups has %d entries for %d MSs' % (len(labels), n))
+    order = {}
+    for label in labels:
+        order.setdefault(label, len(order))
+    return [order[label] for label in labels]
 
 
 def ms_channel_frequencies(mslist):
@@ -324,44 +429,71 @@ def mask_model(name, center, radius=None, region=None):
     return float(keep.mean())
 
 
-def summarise(mslist, fits_, gauge, outfile):
-    """Write the fit results (before the gauge shift) and the gauge offsets to a json file."""
-    out = {'gauge_psi0_deg': float(np.degrees(gauge[0])), 'gauge_rm': float(gauge[1]), 'ms': {}}
+def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None):
+    """
+    Write the fit results (before the gauge shift) and the gauge offsets to a json file: per MS and,
+    with groupfits, per group.
+    """
+    def num(x):
+        return None if x is None or not np.isfinite(x) else float(x)
+
+    out = {'gauge_psi0_deg': float(np.degrees(gauge[0])), 'gauge_rm': float(gauge[1]),
+           'psi0_solint_s': psi0_solint, 'ms': {}, 'groups': {}}
     for ms, fit in zip(mslist, fits_):
         rm_mean, rm_mean_err = mean_rm(fit)
-        out['ms'][os.path.basename(ms)] = {
-            'psi0_deg': float(np.degrees(fit['psi0'])), 'psi0_err_deg': float(np.degrees(fit['psi0_err'])),
-            'rm_mean': float(rm_mean), 'rm_mean_err': float(rm_mean_err),
-            'rm': [None if not np.isfinite(r) else float(r) for r in fit['rm']],
-            'rm_err': [None if not np.isfinite(r) else float(r) for r in fit['rm_err']],
+        entry = {
+            'group': int(fit.get('group', 0)),
+            'psi0_deg': num(np.degrees(fit['psi0'])), 'psi0_err_deg': num(np.degrees(fit['psi0_err'])),
+            'rm_mean': num(rm_mean), 'rm_mean_err': num(rm_mean_err),
+            'rm': [num(r) for r in fit['rm']],
+            'rm_err': [num(r) for r in fit['rm_err']],
             'chi2_over_chi2_free': float(fit['chi2'] / fit['chi2_free']) if fit['chi2_free'] > 0 else None,
             'err_scale_psi0': float(fit['err_scale_psi0']),
             'err_scale': [float(x) for x in fit['err_scale']],
             'downweighted': float(fit['downweighted'])}
+        if 'psi0_t' in fit:
+            entry['psi0_t_deg'] = [num(np.degrees(x)) for x in fit['psi0_t']]
+            entry['psi0_err_t_deg'] = [num(np.degrees(x)) for x in fit['psi0_err_t']]
+            entry['n_psi0'] = int(fit.get('n_psi0', 1))
+        out['ms'][os.path.basename(ms)] = entry
+    for g, gf in (groupfits or {}).items():
+        rm_mean, rm_mean_err = mean_rm(gf)
+        out['groups'][str(g)] = {
+            'ms': [os.path.basename(mslist[m]) for m in gf['members']],
+            'psi0_deg': num(np.degrees(gf['psi0'])), 'psi0_err_deg': num(np.degrees(gf['psi0_err'])),
+            'n_psi0': int(gf['n_psi0']), 'psi0_t_deg': [num(np.degrees(x)) for x in gf['psi0_t']],
+            'psi0_err_t_deg': [num(np.degrees(x)) for x in gf['psi0_err_t']],
+            'rm_mean': num(rm_mean), 'rm_mean_err': num(rm_mean_err)}
     with open(outfile, 'w') as f:
         json.dump(out, f, indent=1)
     return out
 
 
 def plot_solutions(sumsfile, fit, gauge, outfile, title=''):
-    """RM(t) (after the gauge shift) with its errors, and beta at the band edges, of one MS."""
+    """RM(t) and psi0(t) (after the gauge shift) with their errors, and beta at the band edges, of one MS."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
     t = (d['time'] - d['time'][0]) / 3600.
     rm = fit['rm'] - gauge[1]
-    fig, ax = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+    psi0_t = np.asarray(fit.get('psi0_t', np.full(len(t), fit['psi0'])), dtype=float) - gauge[0]
+    psi0_err_t = np.asarray(fit.get('psi0_err_t', np.full(len(t), fit['psi0_err'])), dtype=float)
+    psi0_t = np.where(np.isfinite(rm), psi0_t, np.nan)
+    fig, ax = plt.subplots(3, 1, figsize=(7, 8), sharex=True)
     ax[0].errorbar(t, rm, yerr=fit['rm_err'], fmt='o', ms=3)
     ax[0].set_ylabel('RM (rad m$^{-2}$)')
-    ax[0].set_title(title + '  psi0 = %.2f deg' % np.degrees(fit['psi0'] - gauge[0]))
+    ngroup = fit.get('n_ms_group', 1)
+    ax[0].set_title(title + ('  (group of %d MSs)' % ngroup if ngroup > 1 else ''))
+    ax[1].errorbar(t, np.degrees(psi0_t), yerr=np.degrees(psi0_err_t), fmt='o', ms=3)
+    ax[1].set_ylabel(r'$\psi_0$ (deg)')
     lam2 = (C_LIGHT / np.array([d['chan_freqs'].min(), d['chan_freqs'].max()])) ** 2
     for l2 in lam2:
-        ax[1].plot(t, np.degrees(fit['psi0'] - gauge[0] + rm * l2), 'o', ms=3,
+        ax[2].plot(t, np.degrees(psi0_t + rm * l2), 'o', ms=3,
                    label='%.0f MHz' % (C_LIGHT / np.sqrt(l2) / 1e6))
-    ax[1].set_ylabel('rotation (deg)')
-    ax[1].set_xlabel('time (h)')
-    ax[1].legend()
+    ax[2].set_ylabel('rotation (deg)')
+    ax[2].set_xlabel('time (h)')
+    ax[2].legend()
     for a in ax:
         a.tick_params(direction='in', top=True, right=True)
     fig.tight_layout()
@@ -395,6 +527,7 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
                              squeeze=False)
     l2 = np.linspace(glam2.min(), glam2.max(), 50)
     rm = fit['rm']
+    psi0_t = np.asarray(fit.get('psi0_t', np.full(nt, fit['psi0'])), dtype=float)
     ylo, yhi = 0., 0.
     for k, ax in enumerate(axes.flat):
         if k >= len(blocks):
@@ -405,9 +538,9 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
         if not np.isfinite(rm[b]):
             ax.set_title('%.2f h: no solution' % t[b], fontsize=8)
             continue
-        model = np.degrees(fit['psi0'] + rm[b] * l2)
+        model = np.degrees(psi0_t[b] + rm[b] * l2)
         ax.plot(l2, model, '-', color='tab:red', lw=1)
-        meas = np.degrees(fit['psi0'] + rm[b] * glam2 + res[b])
+        meas = np.degrees(psi0_t[b] + rm[b] * glam2 + res[b])
         ok = np.isfinite(res[b]) & (fit['group_info'][b] > 0)
         kept = ok & (w[b] >= 0.5)
         ax.plot(glam2[kept], meas[kept], 'o', ms=3, color='tab:blue')
@@ -422,7 +555,8 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
     for ax in axes[:, 0]:
         ax.set_ylabel('rotation (deg)', fontsize=8)
     fig.suptitle(title + r'  rotation w.r.t. the model per frequency group and fit $\psi_0$ + RM(t) $\lambda^2$ '
-                 r'($\psi_0$ = %.2f$^\circ$); open: down-weighted' % np.degrees(fit['psi0']), fontsize=9)
+                 + (r'($\psi_0$ = %.2f$^\circ$)' % np.degrees(fit['psi0']) if fit.get('n_psi0', 1) == 1
+                    else r'($\psi_0$ per interval)') + '; open: down-weighted', fontsize=9)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     fig.savefig(outfile, dpi=90)
     plt.close(fig)
@@ -469,9 +603,11 @@ def plot_weights(sumsfile, fit, outfile, title=''):
     plt.close(fig)
 
 
-def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=None, plotdir=None):
+def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=None, plotdir=None, msgroup=None,
+                    psi0_solint=None):
     """
-    Fit every MS from the sums of its PolAlign run, fix the common gauge and write the h5parms.
+    Fit the MSs from the sums of their PolAlign runs per group, fix the common gauge and write the
+    h5parms.
 
     Parameters
     ----------
@@ -488,6 +624,10 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
         json file for the fit summary.
     plotdir : callable or None, optional
         Function of an MS that gives the plot file of its solutions; None makes no plots.
+    msgroup : list of int or None, optional
+        Group of every MS (observation_groups); None: every MS its own group.
+    psi0_solint : float or None, optional
+        psi0 interval in seconds; None gives one psi0 per group.
 
     Returns
     -------
@@ -496,8 +636,10 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
     """
     ref = 'mean' if reference == 'mean' else reference_index(mslist, reference)
     sums = [h5 + '.sums.npz' for h5 in h5parms]
-    fits_, gauge = align_and_write(sums, h5parms, reference=ref, rmmax=rmmax, direction='[MODEL_DATA]')
-    out = summarise(mslist, fits_, gauge, summaryfile) if summaryfile is not None else None
+    fits_, gauge, groupfits = align_and_write(sums, h5parms, reference=ref, rmmax=rmmax, direction='[MODEL_DATA]',
+                                              msgroup=msgroup, psi0_solint=psi0_solint)
+    out = summarise(mslist, fits_, gauge, summaryfile, groupfits=groupfits, psi0_solint=psi0_solint) \
+        if summaryfile is not None else None
     if plotdir is not None:
         for ms, sumsfile, fit in zip(mslist, sums, fits_):
             plotfile = plotdir(ms)
