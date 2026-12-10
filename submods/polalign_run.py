@@ -34,7 +34,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from casacore.tables import table
 
-from submods.polalign_fit import C_LIGHT, align_and_write, mean_rm
+from submods.polalign_fit import C_LIGHT, align_and_write, mean_rm, parameter_maps
 
 MODEL_COLUMN = 'MODEL_POLALIGN'  # scratch column of the polarised model (not matched by MODEL_DATA*)
 # default largest |Faraday depth| (rad/m^2) of the polarised sources the model channels represent
@@ -146,6 +146,33 @@ def observation_groups(mslist, groups='auto', maxgap=GROUP_MAXGAP):
     for label in labels:
         order.setdefault(label, len(order))
     return [order[label] for label in labels]
+
+
+def changes_nothing(nintervals, time_ranges, msgroup):
+    """
+    Whether the alignment is zero by construction: all MSs form one group and together give one RM
+    (one solution interval per MS, and MSs that cover the same time), hence also one psi0. The
+    absolute frame sets the angle offset and the time-averaged RM of the only group to zero.
+
+    Parameters
+    ----------
+    nintervals : list of int
+        Number of RM solution intervals of every MS.
+    time_ranges : list of tuple
+        First and last time (s) of the data of every MS.
+    msgroup : list of int
+        Group of every MS.
+
+    Returns
+    -------
+    bool
+    """
+    if len(set(msgroup)) != 1 or max(nintervals) > 1:
+        return False
+    times = [np.array([0.5 * (a + b)]) for a, b in time_ranges]
+    durations = [np.array([max(b - a, 1.)]) for a, b in time_ranges]
+    rm_of_row, _, _ = parameter_maps(times, durations, [np.ones(1)] * len(time_ranges), msgroup)
+    return all(int(r[0]) == 0 for r in rm_of_row)
 
 
 def ms_channel_frequencies(mslist):

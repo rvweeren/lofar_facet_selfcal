@@ -1,7 +1,8 @@
 # Polarisation-angle alignment between observations (soltype `polalign`)
 
 Soltype `polalign` puts several observations of one field in the same polarisation-angle frame,
-for joint Stokes Q and U imaging. Per Measurement Set it solves for a rotation of the polarisation
+for joint Stokes Q and U imaging, and removes the change of the polarisation angle during an
+observation, also when there is only one (see [One observation](#one-observation)). Per Measurement Set it solves for a rotation of the polarisation
 angle that is the same for all antennas:
 
     beta(t, nu) = psi0 + RM(t) lambda^2
@@ -117,6 +118,28 @@ frequency-independent rotation of the data relative to the model in that interva
 polarised flux, keep one `psi0` per group. The `psi0` panel of the solution plot and the `psi0`
 range in the report show the drift.
 
+## One observation
+
+`polalign` also works with a single observation (one MS, or one group). The Q/U model is then the
+image of all its data, the solve measures the rotation of every solution interval relative to that
+time average, and the absolute frame (see [Absolute frame](#absolute-frame)) sets the angle offset
+and the time-averaged RM of the observation to zero. What is applied is the change of the RM during
+the observation, `RM(t)` minus its time average, and with `--polalign-psi0-solint` the drift of the
+angle offset around its mean.
+
+A changing ionospheric RM rotates the polarisation angle during the observation, so Q and U from
+different times partly cancel in an image of the full observation. This depolarisation grows with
+λ² and with the RM change. After the correction all solution intervals are in the frame of the time
+average, which restores the polarised flux. The time-averaged ionospheric RM and the mean angle
+offset stay in the data: the absolute angle needs a correction of the ionospheric RM or a
+polarisation calibrator. Changes faster than the solution interval stay as well.
+
+The model of the first `polalign` cycle comes from data that are not yet corrected, so it is
+somewhat depolarised itself. That lowers the S/N of the solve but does not bias it; the model of the
+next cycle comes from corrected data. A solution interval shorter than the observation is needed:
+with one interval for the whole observation there is nothing to correct, and the run stops at the
+start (see [Requirements](#requirements)).
+
 ## Requirements
 
 Checked at the start of the run:
@@ -127,6 +150,9 @@ Checked at the start of the run:
 - all four correlations in every MS, linear (XX, XY, YX, YY) or circular (RR, RL, LR, LL);
 - data in the sky frame (leakage and cross-hand phase calibrated, parallactic angle corrected). For
   MSs with the keyword `MEERKATCAL_FRAME` (made by `--meerkatcal`) its value must be `sky`.
+- more than one group, or more than one RM solution interval: with one group that gives a single
+  RM (one interval per MS, and MSs that cover the same time) the absolute frame sets the angle offset
+  and the RM to zero, so the solutions would not change the data.
 
 ## Processing
 

@@ -603,3 +603,17 @@ def test_grouped_h5parm_follows_psi0_t(tmp_path):
         H.close()
         expect = (fit['psi0_t'] - psi_c)[:, None] + (fit['rm'] - rm_c)[:, None] * sim['lam2'][None, :]
         assert np.allclose(vals, expect, atol=1e-10)
+
+
+def test_changes_nothing():
+    """polalign_run.changes_nothing: one group with a single RM interval is aligned to itself (zero)."""
+    from submods.polalign_run import changes_nothing
+    t0 = 5.0e9
+    one = [(t0, t0 + 3600.)]
+    assert changes_nothing([1], one, [0])
+    assert not changes_nothing([2], one, [0])                       # RM(t) within the observation
+    scans = [(t0, t0 + 1200.), (t0 + 1500., t0 + 2700.)]
+    assert not changes_nothing([1, 1], scans, [0, 0])               # MSs split in time: one RM each
+    bands = [(t0, t0 + 3600.), (t0, t0 + 3600.)]
+    assert changes_nothing([1, 1], bands, [0, 0])                   # split in frequency: one shared RM
+    assert not changes_nothing([1, 1], bands, [0, 1])               # two observations

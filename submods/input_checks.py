@@ -1033,6 +1033,22 @@ def check_polalign(args, mslist):
     if args['polalign_phimax'] <= 0:
         fail('--polalign-phimax must be positive')
 
+    # one group with a single RM interval: the absolute frame sets its psi0 and RM to zero
+    from submods.polalign_run import _time_range, changes_nothing, observation_groups
+    k = args['soltype_list'].index('polalign')
+    if k < len(args['solint_list']):
+        entry = args['solint_list'][k]
+        nintervals = []
+        for m, ms in enumerate(mslist):
+            solint = entry[m] if isinstance(entry, (list, tuple)) else entry
+            size, ntimes = format_solint(solint, ms, return_ntimes=True)
+            nintervals.append(int(math.ceil(ntimes / max(int(size), 1))))
+        if changes_nothing(nintervals, [_time_range(ms) for ms in mslist], observation_groups(mslist, groups)):
+            fail('soltype polalign would not change the data: the MSs form one group (one observation, see '
+                 '--polalign-groups) with a single solution interval, and the absolute frame sets the angle '
+                 'offset and RM of that group to zero. Use a --solint-list entry for polalign shorter than '
+                 'the observation, or add MSs of other observations.')
+
 
 def inputchecker(args, mslist):
     """
