@@ -1,0 +1,361 @@
+"""
+Polarisation-angle alignment (soltype 'polalign') in a facetselfcal run: polarised model, solve and
+common gauge over all Measurement Sets.
+
+One polalign solve does, for all MSs together:
+
+1. Q/U model: WSClean image in Stokes Q and U on a channel grid shared by all MSs (channels equally
+   spaced in lambda^2 over the frequency range of all MSs). The first polalign cycle images one MS
+   (the --polalign-reference MS, or the first MS), later cycles image all MSs together, from the
+   column that the Stokes I imaging uses (calibrated with the solutions of the previous cycle,
+   polalign included).
+2. Off-axis exclusion: model pixels outside a radius from the phase centre, or outside a DS9 region,
+   are set to zero, as are non-finite pixels (output channels without data). Zero Stokes I and V model
+   images are written next to the Q and U ones.
+3. Per MS: WSClean -predict -pol iquv into a scratch column, corrupted with the solutions solved
+   earlier in the same cycle (as DDECal sees MODEL_DATA), then the PolAlign DP3 step (polalign.py)
+   on DATA, which accumulates the sums of the fit.
+4. Fit of psi0 + RM(t) lambda^2 per MS (polalign_fit.py), the common gauge over all MSs (weighted
+   mean, or a reference MS), and one h5parm per MS: rotation000 for linear feeds, phase000 (RR = +beta,
+   LL = -beta) for circular feeds.
+"""
+import glob
+import json
+import math
+import os
+
+import numpy as np
+from astropy.io import fits
+from astropy.wcs import WCS
+from casacore.tables import table
+
+from submods.polalign_fit import C_LIGHT, align_and_write, mean_rm
+
+MODEL_COLUMN = 'MODEL_POLALIGN'  # scratch column of the polarised model (not matched by MODEL_DATA*)
+# default largest |Faraday depth| (rad/m^2) of the polarised sources the model channels represent
+PHIMAX_MODEL = 100.
+# phimax * (lambda^2 width of a model channel): 0.5 rad depolarises a source at phimax by 4% within a
+# model channel; the fitted rotation is not biased by the channel width
+PHI_DLAM2 = 0.5
+# default model radius in units of the primary-beam HPBW (half-power beam width)
+DEFAULT_RADIUS_HPBW = 0.3
+# most multiscale scales in the Q/U model
+MULTISCALE_MAXSCALES = 4
+
+
+def ms_channel_frequencies(mslist):
+    """Channel frequencies (Hz) of each Measurement Set of a list (one array per MS)."""
+    freqs = []
+    for ms in mslist:
+        with table(ms + '/SPECTRAL_WINDOW', ack=False) as t:
+            freqs.append(np.sort(np.ravel(t.getcol('CHAN_FREQ'))))
+    return freqs
+
+
+def channel_grid(chan_freqs, channelsout=None, phimax=PHIMAX_MODEL):
+    """
+    Output channels of the polarised model, shared by all MSs.
+
+    The channels are equally spaced in lambda^2 between the lowest and highest channel frequency of
+    all MSs. WSClean refuses an output channel without channels of the MS (in imaging and in a
+    predict), so output channels that miss the channels of one of the MSs (band edges of an MS with
+    a smaller band, a gap, or output channels narrower than the MS channels) are merged with a
+    neighbour.
+
+    Parameters
+    ----------
+    chan_freqs : list of array_like
+        Channel frequencies (Hz), one array per MS.
+    channelsout : int or None, optional
+        Number of output channels before merging; None sets it from phimax, at most the largest number
+        of channels of one MS.
+    phimax : float, optional
+        Largest |Faraday depth| (rad/m^2) of the model sources, when channelsout is None: the output
+        channels are PHI_DLAM2 / phimax wide in lambda^2.
+
+    Returns
+    -------
+    tuple
+        (division frequencies in Hz, ascending, for -channel-division-frequencies; number of channels).
+    """
+    chan_freqs = [np.unique(np.asarray(f, dtype=float)) for f in chan_freqs]
+    fmin = min(f.min() for f in chan_freqs)
+    fmax = max(f.max() for f in chan_freqs)
+    lam2_lo, lam2_hi = (C_LIGHT / fmax) ** 2, (C_LIGHT / fmin) ** 2
+    if channelsout is None:
+        nchanmax = max(len(f) for f in chan_freqs)
+        channelsout = int(min(max(2, math.ceil((lam2_hi - lam2_lo) * phimax / PHI_DLAM2)), nchanmax))
+    channelsout = int(channelsout)
+    if channelsout < 2:
+        return [], 1
+    lam2_edges = np.linspace(lam2_lo, lam2_hi, channelsout + 1)[1:-1]
+    divfreqs = list(np.sort(C_LIGHT / np.sqrt(lam2_edges)))
+    while divfreqs:  # merge output channels that miss the channels of an MS
+        empty = set()
+        for f in chan_freqs:
+            counts = np.bincount(np.searchsorted(divfreqs, f, side='right'), minlength=len(divfreqs) + 1)
+            empty.update(np.flatnonzero(counts == 0).tolist())
+        if not empty:
+            break
+        k = min(empty)
+        del divfreqs[k if k < len(divfreqs) else k - 1]
+    if not divfreqs:
+        return [], 1
+    return [float(f) for f in divfreqs], len(divfreqs) + 1
+
+
+def grid_options(divfreqs, channelsout):
+    """WSClean options of the shared channel grid."""
+    if channelsout < 2:
+        return ''
+    return ('-channel-division-frequencies ' + ','.join(str(int(round(f))) for f in divfreqs)
+            + ' -channels-out ' + str(channelsout) + ' ')
+
+
+def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscale, robust, niter,
+                          datacolumn, fitsmask=None, uvmin=None, uvmax=None, ncpu=None, multiscale=False,
+                          multiscale_bias=0.6, multiscale_maxscales=MULTISCALE_MAXSCALES):
+    """
+    WSClean command for the Q/U model (no primary-beam correction: the model is predicted as imaged).
+    With several output channels, each CLEAN component gets a Faraday-thin spectrum (-fit-rm).
+    With multiscale, at most multiscale_maxscales scales are used: the large scales of a polarised
+    model are poorly constrained.
+    """
+    cmd = 'wsclean -no-update-model-required -pol QU -join-polarizations '
+    if channelsout > 1:
+        # -fit-rm: the spectrum of each component is a Faraday-thin lambda^2 sinusoid
+        cmd += '-join-channels -squared-channel-joining -fit-rm '
+    cmd += grid_options(divfreqs, channelsout)
+    cmd += '-niter ' + str(int(niter)) + ' -mgain 0.8 -auto-threshold 3 -auto-mask 5 '
+    if multiscale:
+        cmd += ('-multiscale -multiscale-scale-bias ' + str(multiscale_bias)
+                + ' -multiscale-max-scales ' + str(int(multiscale_maxscales)) + ' ')
+    cmd += '-size ' + str(int(imsize)) + ' ' + str(int(imsize)) + ' -scale ' + str(pixelscale) + 'arcsec '
+    if isinstance(robust, str):
+        cmd += '-weight ' + robust + ' '
+    else:
+        cmd += '-weight briggs ' + str(robust) + ' '
+    if uvmin is not None:
+        cmd += '-minuv-l ' + str(uvmin) + ' '
+    if uvmax is not None:
+        cmd += '-maxuv-l ' + str(uvmax) + ' '
+    if fitsmask is not None:
+        cmd += '-fits-mask ' + fitsmask + ' '
+    if ncpu is not None:
+        cmd += '-j ' + str(ncpu) + ' '
+    cmd += '-gridder wgridder -data-column ' + datacolumn + ' -name ' + name + ' ' + ' '.join(mslist)
+    return cmd
+
+
+def model_radius(radius=None, radius_hpbw=None, region=None, hpbw=None):
+    """
+    Radius (degrees) within which the Q/U model is kept, and a description for the log.
+
+    Parameters
+    ----------
+    radius : float, optional
+        Radius in degrees (--polalign-radius).
+    radius_hpbw : float, optional
+        Radius in units of the primary-beam HPBW (--polalign-radius-hpbw).
+    region : str, optional
+        DS9 region (--polalign-region). Without a radius option it alone selects the model.
+    hpbw : float, optional
+        Primary-beam HPBW in degrees (the smallest of the MSs, at their central frequencies).
+
+    Returns
+    -------
+    tuple
+        (radius in degrees or None, description)
+    """
+    if radius is not None:
+        return radius, '%.3f deg' % radius
+    if radius_hpbw is None:
+        if region is not None:
+            return None, 'the region'
+        radius_hpbw = DEFAULT_RADIUS_HPBW
+    return radius_hpbw * hpbw, '%.3f deg (%.2f x HPBW %.3f deg)' % (radius_hpbw * hpbw, radius_hpbw, hpbw)
+
+
+def predict_command(ms, name, divfreqs, channelsout, ncpu=None):
+    """WSClean predict of the I, Q, U, V model images (I and V zero) into MODEL_COLUMN."""
+    cmd = 'wsclean -predict -pol iquv ' + grid_options(divfreqs, channelsout)
+    if ncpu is not None:
+        cmd += '-j ' + str(ncpu) + ' '
+    cmd += '-model-column ' + MODEL_COLUMN + ' -gridder wgridder -name ' + name + ' ' + ms
+    return cmd
+
+
+def solve_command(ms, h5parm, solint, nchan, rmmax, numthreads=None, freqrange=None):
+    """
+    DP3 command of the PolAlign step on DATA against MODEL_COLUMN (nothing is written to the MS).
+    freqrange (Hz, Hz): solve only on the channels inside it, the band covered by the model.
+    """
+    cmd = 'DP3 msin=' + ms + ' msin.datacolumn=DATA msout= steps=[pa] '
+    if numthreads is not None:
+        cmd += 'numthreads=' + str(numthreads) + ' '
+    cmd += ('pa.type=PythonDPPP pa.python.module=polalign pa.python.class=PolAlign '
+            'pa.h5parm=' + h5parm + ' pa.modelcolumn=' + MODEL_COLUMN + ' pa.solint=' + str(solint)
+            + ' pa.nchan=' + str(nchan) + ' pa.rmmax=' + str(rmmax))
+    if freqrange is not None:
+        cmd += ' pa.freqmin=%.1f pa.freqmax=%.1f' % (freqrange[0], freqrange[1])
+    return cmd
+
+
+def model_freqrange(chan_freqs_list):
+    """
+    Frequency range (Hz) of the MSs a Q/U model is imaged from, extended by half a channel at both
+    ends. Outside it the predict extrapolates the outer model channel, so it is left out of the solve.
+    """
+    lo, hi = [], []
+    for f in chan_freqs_list:
+        f = np.sort(np.asarray(f, dtype=float))
+        half = 0.5 * (f[1] - f[0]) if len(f) > 1 else 0.
+        half_hi = 0.5 * (f[-1] - f[-2]) if len(f) > 1 else 0.
+        lo.append(f[0] - half)
+        hi.append(f[-1] + half_hi)
+    return min(lo), max(hi)
+
+
+def _model_images(name):
+    """Q and U model images of a WSClean run (with and without output channels)."""
+    files = []
+    for pol in ('Q', 'U'):
+        files += sorted(glob.glob(name + '-[0-9][0-9][0-9][0-9]-' + pol + '-model.fits'))
+        if not glob.glob(name + '-[0-9][0-9][0-9][0-9]-' + pol + '-model.fits'):
+            files += glob.glob(name + '-' + pol + '-model.fits')
+    return files
+
+
+def mask_model(name, center, radius=None, region=None):
+    """
+    Keep the Q/U model only inside a radius from a centre and/or inside a DS9 region, set non-finite
+    pixels to zero, and write zero Stokes I and V model images next to the Q and U ones.
+
+    Parameters
+    ----------
+    name : str
+        WSClean image name of the Q/U model.
+    center : tuple of float
+        (RA, Dec) in degrees of the centre of the radius.
+    radius : float or None, optional
+        Radius in degrees; None keeps all pixels (unless region is given).
+    region : str or None, optional
+        DS9 region file; only pixels inside it are kept (together with the radius when both are given).
+
+    Returns
+    -------
+    float
+        Fraction of the pixels kept.
+    """
+    files = _model_images(name)
+    if not files:
+        raise RuntimeError('polalign: no Q/U model images found for ' + name)
+    hdr = fits.getheader(files[0])
+    ny, nx = fits.getdata(files[0]).shape[-2:]
+    keep = np.ones((ny, nx), dtype=bool)
+    if radius is not None:
+        wcs = WCS(hdr).celestial
+        y, x = np.mgrid[0:ny, 0:nx]
+        ra, dec = wcs.pixel_to_world_values(x, y)
+        ra0, dec0 = np.radians(center[0]), np.radians(center[1])
+        cosd = (np.sin(dec0) * np.sin(np.radians(dec))
+                + np.cos(dec0) * np.cos(np.radians(dec)) * np.cos(np.radians(ra) - ra0))
+        keep &= np.degrees(np.arccos(np.clip(cosd, -1., 1.))) <= radius
+    if region is not None:
+        import pyregion
+        keep &= pyregion.open(region).as_imagecoord(hdr).get_mask(shape=(ny, nx))
+    for f in files:
+        with fits.open(f, mode='update') as h:
+            h[0].data[~np.isfinite(h[0].data)] = 0.  # output channel without data
+            h[0].data[..., ~keep] = 0.
+        with fits.open(f) as h:
+            h[0].data[...] = 0.
+            for pol in ('I', 'V'):
+                out = f.replace('-Q-model.fits', '-' + pol + '-model.fits').replace('-U-model.fits', '-' + pol + '-model.fits')
+                h.writeto(out, overwrite=True)
+    return float(keep.mean())
+
+
+def summarise(mslist, fits_, gauge, outfile):
+    """Write the fit results (before the gauge shift) and the gauge offsets to a json file."""
+    out = {'gauge_psi0_deg': float(np.degrees(gauge[0])), 'gauge_rm': float(gauge[1]), 'ms': {}}
+    for ms, fit in zip(mslist, fits_):
+        rm_mean, rm_mean_err = mean_rm(fit)
+        out['ms'][os.path.basename(ms)] = {
+            'psi0_deg': float(np.degrees(fit['psi0'])), 'psi0_err_deg': float(np.degrees(fit['psi0_err'])),
+            'rm_mean': float(rm_mean), 'rm_mean_err': float(rm_mean_err),
+            'rm': [None if not np.isfinite(r) else float(r) for r in fit['rm']],
+            'rm_err': [None if not np.isfinite(r) else float(r) for r in fit['rm_err']],
+            'chi2_over_chi2_free': float(fit['chi2'] / fit['chi2_free']) if fit['chi2_free'] > 0 else None}
+    with open(outfile, 'w') as f:
+        json.dump(out, f, indent=1)
+    return out
+
+
+def plot_solutions(sumsfile, fit, gauge, outfile, title=''):
+    """RM(t) (after the gauge shift) with its errors, and beta at the band edges, of one MS."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    d = np.load(sumsfile)
+    t = (d['time'] - d['time'][0]) / 3600.
+    rm = fit['rm'] - gauge[1]
+    fig, ax = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+    ax[0].errorbar(t, rm, yerr=fit['rm_err'], fmt='o', ms=3)
+    ax[0].set_ylabel('RM (rad m$^{-2}$)')
+    ax[0].set_title(title + '  psi0 = %.2f deg' % np.degrees(fit['psi0'] - gauge[0]))
+    lam2 = (C_LIGHT / np.array([d['chan_freqs'].min(), d['chan_freqs'].max()])) ** 2
+    for l2 in lam2:
+        ax[1].plot(t, np.degrees(fit['psi0'] - gauge[0] + rm * l2), 'o', ms=3,
+                   label='%.0f MHz' % (C_LIGHT / np.sqrt(l2) / 1e6))
+    ax[1].set_ylabel('rotation (deg)')
+    ax[1].set_xlabel('time (h)')
+    ax[1].legend()
+    for a in ax:
+        a.tick_params(direction='in', top=True, right=True)
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=100)
+    plt.close(fig)
+
+
+def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=None, plotdir=None):
+    """
+    Fit every MS from the sums of its PolAlign run, fix the common gauge and write the h5parms.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets, in the order of h5parms.
+    h5parms : list of str
+        h5parms of the PolAlign runs (<h5parm>.sums.npz next to each); overwritten with the aligned
+        solutions.
+    reference : str, optional
+        'mean' or the name (or base name) of the reference MS.
+    rmmax : float, optional
+        RM search range of the fits (rad/m^2).
+    summaryfile : str or None, optional
+        json file for the fit summary.
+    plotdir : callable or None, optional
+        Function of an MS that gives the plot file of its solutions; None makes no plots.
+
+    Returns
+    -------
+    dict
+        The summary (see summarise).
+    """
+    ref = 'mean' if reference == 'mean' else reference_index(mslist, reference)
+    sums = [h5 + '.sums.npz' for h5 in h5parms]
+    fits_, gauge = align_and_write(sums, h5parms, reference=ref, rmmax=rmmax, direction='[MODEL_DATA]')
+    out = summarise(mslist, fits_, gauge, summaryfile) if summaryfile is not None else None
+    if plotdir is not None:
+        for ms, sumsfile, fit in zip(mslist, sums, fits_):
+            plot_solutions(sumsfile, fit, gauge, plotdir(ms), title=os.path.basename(ms))
+    return out
+
+
+def reference_index(mslist, reference):
+    """Index of the reference MS (full path or base name) in mslist."""
+    for i, ms in enumerate(mslist):
+        if os.path.normpath(ms) == os.path.normpath(reference) or os.path.basename(os.path.normpath(ms)) == os.path.basename(os.path.normpath(reference)):
+            return i
+    raise ValueError('--polalign-reference ' + reference + ' is not one of the MSs')

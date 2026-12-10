@@ -963,6 +963,61 @@ def check_wrnnls_ddpsfgrid(args):
         raise Exception(msg)
 
 
+def check_polalign(args, mslist):
+    """
+    Checks for soltype polalign (polarisation-angle alignment, see submods/polalign_run.py).
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    mslist : list of str
+        Measurement Sets.
+    """
+    def fail(msg):
+        terminal_print(msg)
+        raise Exception(msg)
+
+    # also when set in a config file, where argparse does not see the combination
+    if args['polalign_radius'] is not None and args['polalign_radius_hpbw'] is not None:
+        fail('--polalign-radius and --polalign-radius-hpbw cannot be combined: give one of them')
+    if 'polalign' not in args['soltype_list']:
+        return
+
+    if args['soltype_list'].count('polalign') > 1 or args['soltype_list'][-1] != 'polalign':
+        fail('soltype polalign can be used once, as the last entry of --soltype-list')
+    if args['DDE']:
+        fail('soltype polalign is direction independent: it cannot be combined with --DDE')
+    if args['stack']:
+        fail('soltype polalign cannot be combined with --stack')
+    if args['docircular'] or args['dolinear']:
+        fail('soltype polalign solves in the polarisation basis of the data: do not use --docircular or --dolinear')
+    for ms in mslist:
+        with table(ms + '/POLARIZATION', ack=False) as t:
+            corr_type = t.getcol('CORR_TYPE')[0]
+        if len(corr_type) != 4:
+            fail('soltype polalign needs all four correlations, ' + ms + ' has ' + str(len(corr_type)))
+        with table(ms, ack=False) as t:
+            frame = t.getkeyword('MEERKATCAL_FRAME') if 'MEERKATCAL_FRAME' in t.keywordnames() else 'sky'
+        if frame != 'sky':
+            fail('soltype polalign needs data in the sky frame (parallactic angle corrected), ' + ms
+                 + ' has MEERKATCAL_FRAME=' + str(frame))
+    if args['polalign_reference'] != 'mean':
+        names = [os.path.basename(os.path.normpath(ms)) for ms in mslist]
+        if os.path.basename(os.path.normpath(args['polalign_reference'])) not in names:
+            fail('--polalign-reference ' + args['polalign_reference'] + " is not one of the MSs (or 'mean')")
+    if args['polalign_region'] is not None and not os.path.isfile(args['polalign_region']):
+        fail('--polalign-region ' + args['polalign_region'] + ' does not exist')
+    if args['polalign_radius'] is not None and args['polalign_radius'] <= 0:
+        fail('--polalign-radius must be positive')
+    if args['polalign_radius_hpbw'] is not None and args['polalign_radius_hpbw'] <= 0:
+        fail('--polalign-radius-hpbw must be positive')
+    if args['polalign_channelsout'] is not None and args['polalign_channelsout'] < 1:
+        fail('--polalign-channelsout must be at least 1')
+    if args['polalign_phimax'] <= 0:
+        fail('--polalign-phimax must be positive')
+
+
 def inputchecker(args, mslist):
     """
     Check input validity.
@@ -980,6 +1035,7 @@ def inputchecker(args, mslist):
     check_mixed_telescope_options(args, telescopes)
     check_blcal_options(args, telescopes)
     check_wrnnls_ddpsfgrid(args)
+    check_polalign(args, mslist)
 
     if args['remove_outside_center_box'] is not None:
          # carry out checks to see if args['remove_outside_center_box'] is correctly set by user
@@ -1456,7 +1512,7 @@ def inputchecker(args, mslist):
                            'faradayrotation+scalar', 'faradayrotation+scalaramplitude',
                            'faradayrotation+scalarphase', 'leakage', 'leakageamplitude',
                            'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf',
-                           'treemfphasediff'] and soltype is not None:
+                           'treemfphasediff', 'polalign'] and soltype is not None:
             terminal_print('Invalid soltype input')
             raise Exception('Invalid soltype input')
 

@@ -229,6 +229,12 @@ jobs:
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polconv.py'
 
+      - name: Test polarisation-angle alignment solver (polalign DP3 step and fit)
+        run: |
+          singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
+          bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_polalign.py'
+
       - name: Test h5parm polarisation conversion (h5_helpers/polchange)
         run: |
           singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \

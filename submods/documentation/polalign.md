@@ -1,0 +1,172 @@
+# Polarisation-angle alignment between observations (soltype `polalign`)
+
+Soltype `polalign` puts several observations of one field in the same polarisation-angle frame,
+for joint Stokes Q and U imaging. Per Measurement Set it solves for a rotation of the polarisation
+angle that is the same for all antennas:
+
+    beta(t, nu) = psi0 + RM(t) lambda^2
+
+with one angle offset `psi0` per MS and one rotation measure `RM` per solution interval. The rotation
+describes the Faraday rotation of the ionosphere, which differs between observations and changes
+within one, and any angle offset left by the calibration. The model is a Stokes Q/U image of the
+field made by facetselfcal. The solutions are merged into the h5parm of the cycle and applied to
+`CORRECTED_DATA`, like those of the other soltypes.
+
+## Usage
+
+`polalign` is the last entry of `--soltype-list`. It starts after the Stokes I calibration has
+converged, for example:
+
+```bash
+facetselfcal.py --soltype-list "['scalarphase','scalarcomplexgain','polalign']" \
+    --solint-list "['1min','20min','10min']" --nchan-list "[1,1,1]" \
+    --soltypecycles-list "[0,2,3]" --smoothnessconstraint-list "[10.0,50.0,0.0]" \
+    obs1.ms obs2.ms obs3.ms
+```
+
+## Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--polalign-reference` | `mean` | Absolute frame: `mean` or the name of one MS. See [Absolute frame](#absolute-frame). |
+| `--polalign-radius-hpbw` | 0.3 | Radius around the phase centre within which the Q/U model is kept, in units of the half-power beam width (HPBW) of the primary beam. See [Model radius and region](#model-radius-and-region). |
+| `--polalign-radius` | None | The same radius in degrees. Cannot be combined with `--polalign-radius-hpbw`. |
+| `--polalign-region` | None | DS9 region file; only the Q/U model inside it is kept. |
+| `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. |
+| `--polalign-phimax` | 100 | Largest \|Faraday depth\| (rad/m²) of the polarised sources the Q/U model represents; sets the number of model channels. See [Model channels](#model-channels). |
+| `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. |
+
+Entries of the per-soltype lists for `polalign`:
+
+| Option | Use for `polalign` |
+| --- | --- |
+| `--solint-list` | Time interval of the RM solutions. |
+| `--nchan-list` | Number of channels combined per cell of the fit. The frequency dependence is always `psi0 + RM lambda^2`. |
+| `--soltypecycles-list` | First cycle of the `polalign` solve. |
+| `--smoothnessconstraint-list` | Not used. |
+
+The Q/U model imaging uses `--imsize`, `--pixelscale`, `--robust`, `--niter`, `--uvminim` and
+`--uvmaxim` of the Stokes I imaging. It uses multiscale CLEAN in the cycles in which the Stokes I
+imaging does (`--multiscale`, `--multiscale-start`), with `--multiscalescalebias` and at most 4
+scales (`--multiscalemaxscales` when smaller): the large scales of a polarised model are poorly
+constrained.
+
+## Requirements
+
+Checked at the start of the run:
+
+- `polalign` occurs once in `--soltype-list`, as the last entry;
+- direction-independent calibration: no `--DDE`;
+- no `--stack`, `--docircular` or `--dolinear`;
+- all four correlations in every MS, linear (XX, XY, YX, YY) or circular (RR, RL, LR, LL);
+- data in the sky frame (leakage and cross-hand phase calibrated, parallactic angle corrected). For
+  MSs with the keyword `MEERKATCAL_FRAME` (made by `--meerkatcal`) its value must be `sky`.
+
+## Processing
+
+Each cycle in which `polalign` is solved processes all MSs together:
+
+1. **Q/U model.** WSClean images Stokes Q and U (`-pol QU -join-polarizations -join-channels
+   -squared-channel-joining -fit-rm`) on one channel grid for all MSs (see
+   [Model channels](#model-channels)). With `-fit-rm` the spectrum of each CLEAN component is a
+   Faraday-thin λ² sinusoid.
+   - The first `polalign` cycle images one MS: the `--polalign-reference` MS, or the first MS with
+     `mean`.
+   - Later cycles image all MSs, from the data column of the Stokes I imaging. That column contains
+     the alignment of the previous cycle.
+
+   The model is not corrected for the primary beam and is predicted without it.
+2. **Model selection.** Model pixels outside the radius and/or region are set to zero (see
+   [Model radius and region](#model-radius-and-region)), and so are pixels without a model (an
+   output channel without unflagged data).
+3. **Predict.** The Q/U model, with zero Stokes I and V, is predicted into the scratch column
+   `MODEL_POLALIGN` of each MS. This column is corrupted with the solutions solved earlier in the
+   same cycle, as the model of the other soltypes is.
+4. **Solve.** The PolAlign DP3 step (`submods/polalign.py`) compares `DATA` with `MODEL_POLALIGN`
+   and collects, per solution cell, the sums of the least-squares fit of the rotation
+   (`submods/polalign_fit.py`). The data pass through unchanged. Channels outside the frequency
+   range of the imaged MSs are left out: there the predict extends the outermost model channel,
+   which is wrong for sources with a large intrinsic RM. The solutions at those frequencies follow
+   from the fitted `psi0 + RM lambda^2`. The scratch column is removed after the solve.
+5. **Fit.** For each MS, `psi0` and `RM(t)` are fitted to the sums. A solution interval without
+   enough data gets an RM interpolated in time from its neighbours.
+6. **Frame and output.** The absolute frame is fixed over all MSs (see
+   [Absolute frame](#absolute-frame)) and one h5parm per MS is written: a `rotation000` table for a
+   linear MS, a `phase000` table with RR = +beta and LL = −beta for a circular MS.
+
+## Model channels
+
+The output channels of the Q/U model are equally spaced in λ² over the frequency range of all MSs,
+so MSs with different channel layouts get the same model channels. Their number is
+
+    n = ceil(2 * phimax * (lambda^2_max - lambda^2_min))
+
+with `phimax` from `--polalign-phimax`, at most the largest number of channels of one MS (the MS
+channels set the Faraday depths the data themselves represent). In a channel of this width a source
+at Faraday depth `phimax` depolarises by 4%. The width of the model channels does not bias the
+fitted rotation; it lowers the S/N of the solve for sources at larger Faraday depths. The number of
+channels is proportional to the λ² span, so it grows quickly towards low frequencies; at low
+frequencies it is usually set by the number of MS channels.
+
+WSClean needs data of every imaged MS in every output channel, so a channel without data of one MS
+(at the band edges of an MS with a smaller band, or in a gap between bands) is merged with a
+neighbour.
+
+## Model radius and region
+
+Away from the pointing centre the primary beam adds instrumental polarisation that depends on the
+parallactic angle, so it differs between observations. A rotation common to all antennas cannot
+correct it, and sources with much of it pull the solution. Such sources are left out of the model.
+They stay in the data, where they add noise to the solve but no bias.
+
+The model is kept:
+
+| Options given | Model kept |
+| --- | --- |
+| none | within 0.3 HPBW |
+| `--polalign-radius-hpbw` or `--polalign-radius` | within that radius |
+| `--polalign-region` only | inside the region |
+| `--polalign-region` and a radius option | inside the region and within the radius |
+
+The instrumental polarisation grows with the distance from the centre in units of the HPBW, so a
+radius in HPBW suits every band and telescope. The HPBW is the approximate primary-beam width that
+facetselfcal uses for MeerKAT, the VLA, the GMRT and ASKAP, at the central frequency of each MS;
+with several MSs the smallest is used. Other telescopes get an HPBW of 1 degree: give
+`--polalign-radius` in degrees for them. A larger radius gives more polarised flux (more S/N) and
+more instrumental polarisation in the model.
+
+## Absolute frame
+
+The solve measures the rotation of each MS relative to the model. A rotation
+`psi_c + RM_c lambda^2` of all MSs and the model together leaves the fit unchanged, so the data do
+not determine it. `--polalign-reference` sets it:
+
+- `mean`: the error-weighted mean of the angle offsets, and of the time-averaged RMs, of all MSs is
+  zero.
+- the name of one MS: the angle offset and the time-averaged RM of that MS are zero.
+
+Every MS is solved, the reference included, so the RM variations within each observation are
+removed. The time-averaged ionospheric RM of the reference (or the mean over all MSs) stays in the
+data: polalign aligns the observations with each other, not with the absolute sky frame. When the
+absolute polarisation angle of one observation is known to be right (for example from its
+polarisation calibrator), that observation is the natural reference.
+
+## Output
+
+| File | Content |
+| --- | --- |
+| `polalign/polalign_model_selfcalcycleNNN-*` | Q/U model images (Stokes I and V zero). |
+| `polalign/polalign_selfcalcycleNNN.json` | Frame offsets and, per MS: `psi0` and its error, the time-averaged RM and its error, the RM and its error per interval, and the χ² of the fit relative to a free angle per cell (close to 1 when `psi0 + RM lambda^2` describes the data). The log shows the same numbers. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_nolosoto.png` | RM(t) and the rotation at the band edges. |
+
+## Limitations
+
+- The rotation is the same for all antennas and directions. Differential Faraday rotation between
+  stations and direction-dependent instrumental polarisation are not modelled.
+- Stokes I leakage into Q and U that is left after calibration is not in the model. Where polarised
+  sources are also bright in Stokes I, it adds a small bias.
+- The solve needs enough polarised flux within the model radius. The errors in the json file show
+  whether the solution interval is long enough; when they are large, lengthen the `--solint-list`
+  entry of `polalign`.
+- Sources with |Faraday depth| above `--polalign-phimax` depolarise within a model channel and add
+  little to the solve. For fields with such sources, raise `--polalign-phimax`.

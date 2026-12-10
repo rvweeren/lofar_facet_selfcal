@@ -343,6 +343,15 @@ from submods.skymodels import (set_MeerKAT_bandpass_skymodel,
 from submods.solints import (auto_determinesolints, format_nchan,
                              format_solint, setinitial_solint, tweak_solints,
                              tweak_solints_single)
+from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel_grid as polalign_channel_grid,
+                                  gauge_and_write as polalign_gauge_and_write, mask_model as polalign_mask_model,
+                                  model_freqrange as polalign_model_freqrange,
+                                  model_radius as polalign_model_radius,
+                                  MULTISCALE_MAXSCALES as POLALIGN_MULTISCALE_MAXSCALES,
+                                  model_imaging_command as polalign_model_imaging_command,
+                                  ms_channel_frequencies, predict_command as polalign_predict_command,
+                                  reference_index as polalign_reference_index,
+                                  solve_command as polalign_solve_command)
 from submods.smearing import (bandwidthsmearing,
                               compute_distance_to_pointingcenter,
                               report_bandwidth_smearing,
@@ -2136,6 +2145,104 @@ def prepare_DDE(imagebasename, selfcalcycle, mslist,
 # solves and applycal mark themselves; the work around them (model and smoothing steps,
 # merging, flagging and plotting the solutions) shows as solution processing
 @_track_resource_phase("solutions")
+def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
+    """
+    Polarisation-angle alignment (soltype polalign) of all MSs together (see submods/polalign_run.py).
+
+    Images the Q/U model (the first polalign cycle from the --polalign-reference MS or the first MS,
+    later cycles from all MSs), keeps it within --polalign-radius / --polalign-region, predicts it into
+    every MS, corrupts it with the solutions solved earlier in this cycle, runs the PolAlign DP3 step
+    on DATA and writes the h5parms after the common gauge fix.
+
+    Parameters
+    ----------
+    jobs : list of tuple
+        (msnumber, ms, parmdb, solint, nchan, earlier_parmdbs) per MS solved in this cycle.
+    selfcalcycle : int
+        Selfcal cycle.
+    soltypenumber : int
+        Index of polalign in --soltype-list.
+    soltypecycles_list : list
+        Start cycle per soltype and MS.
+    """
+    mslist_pa = [job[1] for job in jobs]
+    cycle = str(selfcalcycle).zfill(3)
+    os.makedirs('polalign', exist_ok=True)
+    # Q/U model: the first polalign cycle from one MS, later cycles from all MSs (their corrected data
+    # include the alignment of the previous cycle)
+    first = selfcalcycle <= min(soltypecycles_list[soltypenumber][job[0]] for job in jobs)
+    if first:
+        ref = 0 if args['polalign_reference'] == 'mean' else polalign_reference_index(mslist_pa, args['polalign_reference'])
+        imlist = [mslist_pa[ref]]
+    else:
+        imlist = mslist_pa
+    datacolumn = 'CORRECTED_DATA' if all(mscolexist(ms, 'CORRECTED_DATA') for ms in imlist) else 'DATA'
+    # model channels, each with channels of every MS (WSClean refuses empty output channels)
+    divfreqs, nout = polalign_channel_grid(ms_channel_frequencies(mslist_pa), channelsout=args['polalign_channelsout'],
+                                           phimax=args['polalign_phimax'])
+    # outside the band of the imaged MSs the predict extrapolates the model: left out of the solve
+    freqrange = polalign_model_freqrange(ms_channel_frequencies(imlist))
+    modelname = 'polalign/polalign_model_selfcalcycle' + cycle
+    for f in glob.glob(modelname + '-*.fits'):
+        os.remove(f)
+    # multiscale as in the Stokes I imaging of this cycle, with fewer scales
+    multiscale = bool(args['multiscale']) and selfcalcycle >= args['multiscale_start']
+    maxscales = POLALIGN_MULTISCALE_MAXSCALES
+    if args['multiscalemaxscales'] > 0:
+        maxscales = min(maxscales, int(args['multiscalemaxscales']))
+    terminal_print('polalign: Q/U model from ' + ', '.join(imlist) + ' (' + datacolumn + '), '
+                   + str(nout) + ' channels' + (', multiscale' if multiscale else ''))
+    run(polalign_model_imaging_command(imlist, modelname, divfreqs, nout, args['imsize'], args['pixelscale'],
+                                       args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
+                                       uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
+                                       multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
+                                       multiscale_maxscales=maxscales), log=True)
+
+    # off-axis sources are left out of the model
+    with table(mslist_pa[0] + '/FIELD', ack=False) as t:
+        phasedir = np.degrees(t.getcol('PHASE_DIR')[0, 0])
+    # primary-beam HPBW: the smallest of the MSs, each at its central frequency
+    hpbw = min(primary_beam_fwhm_deg(telescope_of(ms), 0.5 * (f.min() + f.max()))
+               for ms, f in zip(mslist_pa, ms_channel_frequencies(mslist_pa)))
+    radius, radius_text = polalign_model_radius(args['polalign_radius'], args['polalign_radius_hpbw'],
+                                                args['polalign_region'], hpbw)
+    kept = polalign_mask_model(modelname, (phasedir[0] % 360., phasedir[1]), radius=radius,
+                               region=args['polalign_region'])
+    terminal_print('polalign: model kept within ' + radius_text
+                   + (' and ' + args['polalign_region'] if radius is not None and args['polalign_region'] else '')
+                   + ' (%.1f%% of the pixels)' % (100. * kept))
+
+    parmdbs = []
+    for msnumber, ms, parmdb, solint, nchan, earlier in jobs:
+        run(polalign_predict_command(ms, modelname, divfreqs, nout, ncpu=args['ncpu_max_WSClean']), log=True)
+        if len(earlier) > 0:  # the solutions solved before in this cycle, as DDECal sees MODEL_DATA
+            applycal(ms, earlier, msincol=POLALIGN_MODEL_COLUMN, msoutcol=POLALIGN_MODEL_COLUMN, dysco=False,
+                     invert=False)
+        for f in [parmdb, parmdb + '.sums.npz', parmdb + '.fit.json']:
+            Path(f).unlink(missing_ok=True)
+        run(polalign_solve_command(ms, parmdb, int(format_solint(solint, ms)), format_nchan(nchan, ms),
+                                   args['polalign_rmmax'], numthreads=args['ncpu_max_DP3solve'],
+                                   freqrange=freqrange), log=True)
+        remove_column_ms(ms, POLALIGN_MODEL_COLUMN)
+        parmdbs.append(parmdb)
+
+    def plotfile(ms):
+        os.makedirs('solution_plots_' + os.path.basename(ms), exist_ok=True)
+        return ('solution_plots_' + os.path.basename(ms) + '/polalign' + str(soltypenumber)
+                + '_selfcalcycle' + cycle + '_nolosoto.png')
+
+    summary = polalign_gauge_and_write(mslist_pa, parmdbs, reference=args['polalign_reference'],
+                                       rmmax=args['polalign_rmmax'],
+                                       summaryfile='polalign/polalign_selfcalcycle' + cycle + '.json',
+                                       plotdir=plotfile)
+    terminal_print('polalign: gauge psi0 %.2f deg, RM %.3f rad/m^2 (subtracted from all MSs)'
+                   % (summary['gauge_psi0_deg'], summary['gauge_rm']))
+    for ms in mslist_pa:
+        r = summary['ms'][os.path.basename(ms)]
+        terminal_print('polalign: %s psi0 %.2f +- %.2f deg, mean RM %.3f +- %.3f rad/m^2 (before the gauge)'
+                       % (os.path.basename(ms), r['psi0_deg'], r['psi0_err_deg'], r['rm_mean'], r['rm_mean_err']))
+
+
 def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          soltypecycles_list, smoothnessconstraint_list,
                          smoothnessreffrequency_list, smoothnessspectralexponent_list,
@@ -2315,6 +2422,7 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
     for soltypenumber, soltype in enumerate(args['soltype_list']):
         # SOLVE LOOP OVER MS
         parmdbmslist = []
+        polalign_jobs = []  # polalign: all MSs are solved together after the loop (common gauge)
         for msnumber, ms in enumerate(mslist):
             # check we are above far enough in the selfcal to solve for the extra pertubation
             if selfcalcycle >= soltypecycles_list[soltypenumber][msnumber]:
@@ -2361,39 +2469,43 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                 if (soltypenumber >= 1) or (selfcalcycle > 0 and not args['keepusingstartingskymodel']): 
                     create_modeldata = False
 
-                runDPPPbase(ms, solint_list[soltypenumber][msnumber], nchan_list[soltypenumber][msnumber], parmdb,
-                            soltype,
-                            uvmin=solve_uvmin(ms),
-                            SMconstraint=smoothnessconstraint_list[soltypenumber][msnumber],
-                            SMconstraintreffreq=smoothnessreffrequency_list[soltypenumber][msnumber],
-                            SMconstraintspectralexponent=smoothnessspectralexponent_list[soltypenumber][msnumber],
-                            SMconstraintrefdistance=smoothnessrefdistance_list[soltypenumber][msnumber],
-                            antennaconstraint=antennaconstraint_list[soltypenumber][msnumber],
-                            resetsols=resetsols_list[soltypenumber][msnumber],
-                            resetdir=resetdir_list[soltypenumber][msnumber],
-                            restoreflags=args['restoreflags'], flagging=args['doflagging'], skymodel=skymodel,
-                            flagslowphases=args['doflagslowphases'], flagslowamprms=args['flagslowamprms'],
-                            flagslowphaserms=args['flagslowphaserms'],
-                            predictskywithbeam=predictskywithbeam, BLsmooth=BLsmooth_list[soltypenumber][msnumber],
-                            skymodelsource=skymodelsource,
-                            skymodelpointsource=skymodelpointsource, wscleanskymodel=wscleanskymodel,
-                            iontimefactor=args['iontimefactor'], ionfreqfactor=args['ionfreqfactor'], blscalefactor=args['blscalefactor'], 
-                            dejumpFR=args['dejumpFR'], uvminscalarphasediff=args['uvminscalarphasediff'],
-                            create_modeldata=create_modeldata,
-                            selfcalcycle=selfcalcycle, dysco=args['dysco'], blsmooth_chunking_size=args['blsmooth_chunking_size'],
-                            soltypenumber=soltypenumber, ampresetvalfactor=args['ampresetvalfactor'],
-                            flag_ampresetvalfactor=args['flag_ampresetvalfactor'],
-                            clipsolutions=args['clipsolutions'], clipsolhigh=args['clipsolhigh'],
-                            clipsollow=args['clipsollow'], uvmax=args['uvmax'], modeldatacolumns=modeldatacolumns,
-                            preapplyH5_dde=parmdbmergelist[msnumber], dde_skymodel=dde_skymodel,
-                            DDE_predict=DDE_predict, ncpu_max=args['ncpu_max_DP3solve'], soltype_list=args['soltype_list'],
-                            DP3_dual_single=args['single_dual_speedup'], soltypelist_includedir=soltypelist_includedir[soltypenumber][msnumber],
-                            normamps=normamps, modelstoragemanager=args['modelstoragemanager'], skymodelsetjy=skymodelsetjy,
-                            solve_msinnchan=solve_msinnchan_list[soltypenumber][msnumber],
-                            solve_msinstartchan=solve_msinstartchan_list[soltypenumber][msnumber],
-                            antenna_averaging_factors=antenna_averaging_factors_list[soltypenumber][msnumber],
-                            antenna_smoothness_factors=antenna_smoothness_factors_list[soltypenumber][msnumber], 
-                            auto_flag_antennas=args['auto_flag_antennas'])
+                if soltype == 'polalign':
+                    polalign_jobs.append((msnumber, ms, parmdb, solint_list[soltypenumber][msnumber],
+                                          nchan_list[soltypenumber][msnumber], list(parmdbmergelist[msnumber])))
+                else:
+                    runDPPPbase(ms, solint_list[soltypenumber][msnumber], nchan_list[soltypenumber][msnumber], parmdb,
+                                soltype,
+                                uvmin=solve_uvmin(ms),
+                                SMconstraint=smoothnessconstraint_list[soltypenumber][msnumber],
+                                SMconstraintreffreq=smoothnessreffrequency_list[soltypenumber][msnumber],
+                                SMconstraintspectralexponent=smoothnessspectralexponent_list[soltypenumber][msnumber],
+                                SMconstraintrefdistance=smoothnessrefdistance_list[soltypenumber][msnumber],
+                                antennaconstraint=antennaconstraint_list[soltypenumber][msnumber],
+                                resetsols=resetsols_list[soltypenumber][msnumber],
+                                resetdir=resetdir_list[soltypenumber][msnumber],
+                                restoreflags=args['restoreflags'], flagging=args['doflagging'], skymodel=skymodel,
+                                flagslowphases=args['doflagslowphases'], flagslowamprms=args['flagslowamprms'],
+                                flagslowphaserms=args['flagslowphaserms'],
+                                predictskywithbeam=predictskywithbeam, BLsmooth=BLsmooth_list[soltypenumber][msnumber],
+                                skymodelsource=skymodelsource,
+                                skymodelpointsource=skymodelpointsource, wscleanskymodel=wscleanskymodel,
+                                iontimefactor=args['iontimefactor'], ionfreqfactor=args['ionfreqfactor'], blscalefactor=args['blscalefactor'], 
+                                dejumpFR=args['dejumpFR'], uvminscalarphasediff=args['uvminscalarphasediff'],
+                                create_modeldata=create_modeldata,
+                                selfcalcycle=selfcalcycle, dysco=args['dysco'], blsmooth_chunking_size=args['blsmooth_chunking_size'],
+                                soltypenumber=soltypenumber, ampresetvalfactor=args['ampresetvalfactor'],
+                                flag_ampresetvalfactor=args['flag_ampresetvalfactor'],
+                                clipsolutions=args['clipsolutions'], clipsolhigh=args['clipsolhigh'],
+                                clipsollow=args['clipsollow'], uvmax=args['uvmax'], modeldatacolumns=modeldatacolumns,
+                                preapplyH5_dde=parmdbmergelist[msnumber], dde_skymodel=dde_skymodel,
+                                DDE_predict=DDE_predict, ncpu_max=args['ncpu_max_DP3solve'], soltype_list=args['soltype_list'],
+                                DP3_dual_single=args['single_dual_speedup'], soltypelist_includedir=soltypelist_includedir[soltypenumber][msnumber],
+                                normamps=normamps, modelstoragemanager=args['modelstoragemanager'], skymodelsetjy=skymodelsetjy,
+                                solve_msinnchan=solve_msinnchan_list[soltypenumber][msnumber],
+                                solve_msinstartchan=solve_msinstartchan_list[soltypenumber][msnumber],
+                                antenna_averaging_factors=antenna_averaging_factors_list[soltypenumber][msnumber],
+                                antenna_smoothness_factors=antenna_smoothness_factors_list[soltypenumber][msnumber], 
+                                auto_flag_antennas=args['auto_flag_antennas'])
                 if soltype in ['scalarphasediff', 'scalarphasediffFR', 'treemfphasediff'] \
                         and not args['phasediff_only'] and is_linear_ms(ms):
                     # linear data: apply (and merge) the RR-LL phase difference as a linear full-Jones matrix
@@ -2401,6 +2513,9 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                 parmdbmslist.append(parmdb)
                 parmdbmergelist[msnumber].append(parmdb)  # for h5_merge
                 _refresh_html_overview()  # show the new solution plot
+
+        if soltype == 'polalign' and len(polalign_jobs) > 0:
+            polalign_solve(polalign_jobs, selfcalcycle, soltypenumber, soltypecycles_list)
 
         # NORMALIZE amplitudes
         if normamps and (soltype in ['complexgain', 'scalarcomplexgain', 'rotation+diagonal',
@@ -6398,6 +6513,8 @@ def main():
     shutil.copy(submodpath + '/polconv.py', '.')
     shutil.copy(submodpath + '/parang.py', '.')
     shutil.copy(submodpath + '/xfsolve.py', '.')
+    shutil.copy(submodpath + '/polalign.py', '.')
+    shutil.copy(submodpath + '/polalign_fit.py', '.')
     shutil.copy(submodpath + '/blcal.py', '.')
     shutil.copy(submodpath + '/closurechi2.py', '.')
 
@@ -7541,6 +7658,8 @@ def main():
     Path('polconv.py').unlink(missing_ok=True)
     Path('parang.py').unlink(missing_ok=True)
     Path('xfsolve.py').unlink(missing_ok=True)
+    Path('polalign.py').unlink(missing_ok=True)
+    Path('polalign_fit.py').unlink(missing_ok=True)
     Path('blcal.py').unlink(missing_ok=True)
     Path('closurechi2.py').unlink(missing_ok=True)
 

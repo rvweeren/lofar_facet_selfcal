@@ -1,0 +1,370 @@
+"""
+Tests for the polarisation-angle alignment solver: submods/polalign_fit.py (estimator, psi0 + RM fit,
+uncertainties, gauge, h5parm) and submods/polalign.py (the DP3 Python step).
+
+The DP3 tests write a random polarised model and data rotated from it by a known
+beta = psi0 + RM_t lambda^2 into a copy of .github/data/test.ms (circular, and converted to linear with
+polconv.py), solve with the PolAlign step, apply the h5parm with DP3 applycal and check that the
+corrected data equal the model. This fixes the sign convention of rotation000 (linear) and
+phase000 (circular) end to end.
+
+Run inside the flocs container:  python -m pytest .github/scripts/test_polalign.py
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SUBMODS = REPO / "submods"
+MS = REPO / ".github" / "data" / "test.ms"
+sys.path.insert(0, str(REPO))
+
+from submods.polalign_fit import (beta_model, cell_terms, fill_rm_gaps, fit_psi0_rm, gauge_offsets,  # noqa: E402
+                                  polarised_vis, rotate_model, write_h5parm)
+
+C_LIGHT = 299792458.0
+# lin2circ on (XX, XY, YX, YY) -> (RR, RL, LR, LL), as in polconv.py
+LIN2CIRC = 0.5 * np.array([[1, -1j, 1j, 1],
+                           [1, 1j, 1j, -1],
+                           [1, -1j, -1j, -1],
+                           [1, 1j, -1j, 1]])
+
+
+def stokes_to_linear(i, q, u, v):
+    return np.stack([i + q, u + 1j * v, u - 1j * v, i - q], axis=-1)
+
+
+def random_model(rng, shape, pfrac=0.05):
+    def c(scale):
+        return scale * (rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    return stokes_to_linear(c(1.), c(pfrac), c(pfrac), c(0.001))
+
+
+def simulate(rng, feedtype, nt=5, nf=16, nbl=200, psi0=np.radians(12.), rm=None, noise=0.05):
+    freqs = np.linspace(0.9e9, 1.67e9, nf)
+    lam2 = (C_LIGHT / freqs) ** 2
+    rm = np.linspace(-0.5, 1.5, nt) if rm is None else rm
+    beta = beta_model(psi0, rm, lam2)
+    model = random_model(rng, (nt, nf, nbl))
+    data = rotate_model(model, beta[:, :, None], 'linear')
+    data = data + noise * (rng.normal(size=data.shape) + 1j * rng.normal(size=data.shape)) / np.sqrt(2)
+    if feedtype == 'circular':
+        model, data = model @ LIN2CIRC.T, data @ LIN2CIRC.T
+    s, dpow, mpow, n = cell_terms(data, model, np.ones(data.shape), np.zeros(data.shape, bool), feedtype)
+    return dict(S=s.sum(-1), dpow=dpow.sum(-1), mpow=mpow.sum(-1), nvis=n.sum(-1), lam2=lam2, psi0=psi0, rm=rm)
+
+
+@pytest.mark.parametrize("feedtype", ["linear", "circular"])
+def test_rotation_turns_p(feedtype):
+    """P = Q + iU of the rotated model is exp(2i beta) P, Pbar is exp(-2i beta) Pbar; I, V unchanged."""
+    rng = np.random.default_rng(0)
+    model = random_model(rng, (50,))
+    if feedtype == 'circular':
+        model = model @ LIN2CIRC.T
+    beta = 0.37
+    rot = rotate_model(model, beta, feedtype)
+    p, pb = polarised_vis(model, feedtype)
+    pr, pbr = polarised_vis(rot, feedtype)
+    np.testing.assert_allclose(pr, np.exp(2j * beta) * p, atol=1e-12)
+    np.testing.assert_allclose(pbr, np.exp(-2j * beta) * pb, atol=1e-12)
+    if feedtype == 'linear':
+        np.testing.assert_allclose(rot[:, 0] + rot[:, 3], model[:, 0] + model[:, 3], atol=1e-12)  # I
+        np.testing.assert_allclose(rot[:, 1] - rot[:, 2], model[:, 1] - model[:, 2], atol=1e-12)  # V
+    else:
+        np.testing.assert_allclose(rot[:, [0, 3]], model[:, [0, 3]], atol=1e-12)
+
+
+def test_circular_rotation_is_linear_rotation_converted():
+    """diag(e^{i beta}, e^{-i beta}) on circular data is R(beta) on the linear data converted with polconv."""
+    rng = np.random.default_rng(1)
+    model = random_model(rng, (40,))
+    beta = -0.61
+    np.testing.assert_allclose(rotate_model(model, beta, 'linear') @ LIN2CIRC.T,
+                               rotate_model(model @ LIN2CIRC.T, beta, 'circular'), atol=1e-12)
+
+
+@pytest.mark.parametrize("feedtype", ["linear", "circular"])
+def test_fit_recovers_psi0_and_rm(feedtype):
+    sim = simulate(np.random.default_rng(2), feedtype)
+    fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+    assert abs(fit['psi0'] - sim['psi0']) < 5 * fit['psi0_err']
+    assert np.all(np.abs(fit['rm'] - sim['rm']) < 5 * fit['rm_err'])
+    assert fit['psi0_err'] < np.radians(1.) and np.all(fit['rm_err'] < 0.2)
+
+
+def test_uncertainties_are_calibrated():
+    """The spread of psi0 and RM over noise realisations matches the reported uncertainties."""
+    rng = np.random.default_rng(3)
+    pull_p, pull_r = [], []
+    for _ in range(60):
+        sim = simulate(rng, 'linear', nbl=100)
+        fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+        pull_p.append((fit['psi0'] - sim['psi0']) / fit['psi0_err'])
+        pull_r.extend((fit['rm'] - sim['rm']) / fit['rm_err'])
+    assert 0.7 < np.std(pull_p) < 1.35 and abs(np.mean(pull_p)) < 0.4
+    assert 0.8 < np.std(pull_r) < 1.2 and abs(np.mean(pull_r)) < 0.2
+
+
+def test_fixed_psi0():
+    sim = simulate(np.random.default_rng(4), 'linear', psi0=0.)
+    fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], fitpsi0=False)
+    assert fit['psi0'] == 0. and fit['psi0_err'] == 0.
+    assert np.all(np.abs(fit['rm'] - sim['rm']) < 5 * fit['rm_err'])
+
+
+def test_empty_time_block():
+    """A time block without data gets RM NaN and does not disturb the others."""
+    sim = simulate(np.random.default_rng(5), 'linear')
+    for key in ('S', 'dpow', 'mpow', 'nvis'):
+        sim[key][2] = 0.
+    fit = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5)
+    assert np.isnan(fit['rm'][2]) and not fit['valid'][2]
+    keep = np.arange(len(sim['rm'])) != 2
+    assert np.all(np.abs(fit['rm'][keep] - sim['rm'][keep]) < 5 * fit['rm_err'][keep])
+
+
+def test_fill_rm_gaps():
+    t = np.array([0., 10., 20., 30., 40.])
+    np.testing.assert_allclose(fill_rm_gaps(t, [np.nan, 1., np.nan, 3., np.nan]), [1., 1., 2., 3., 3.])
+    with pytest.raises(ValueError):
+        fill_rm_gaps(t, np.full(5, np.nan))
+
+
+def test_gauge():
+    fits = [dict(psi0=0.10, psi0_err=0.01, rm=np.array([1.0, 1.2]), rm_err=np.array([0.1, 0.1])),
+            dict(psi0=0.30, psi0_err=0.01, rm=np.array([2.0, 2.0]), rm_err=np.array([0.1, 0.1]))]
+    psi_c, rm_c = gauge_offsets(fits, reference=1)
+    assert psi_c == pytest.approx(0.30) and rm_c == pytest.approx(2.0)
+    psi_c, rm_c = gauge_offsets(fits, reference='mean')
+    assert psi_c == pytest.approx(0.20, abs=1e-3) and rm_c == pytest.approx(1.55)
+    # psi0 is defined modulo pi: -89 deg and +89 deg average to 90 deg, not 0
+    fits[0]['psi0'], fits[1]['psi0'] = np.radians(-89.), np.radians(89.)
+    psi_c, _ = gauge_offsets(fits, reference='mean')
+    assert abs(abs(np.degrees(psi_c)) - 90.) < 1e-6
+
+
+@pytest.mark.parametrize("feedtype", ["linear", "circular"])
+def test_h5parm_layout(tmp_path, feedtype):
+    tables = pytest.importorskip("tables")
+    pytest.importorskip("losoto")
+    beta = np.array([[0.1, 0.2, np.nan], [0.3, 0.4, 0.5]])
+    h5 = str(tmp_path / f"{feedtype}.h5")
+    write_h5parm(h5, beta, np.array([1., 2.]), np.array([1e9, 1.2e9, 1.4e9]), ['a', 'b'],
+                 np.zeros((2, 3)), [0., 0.], feedtype)
+    with tables.open_file(h5) as H:
+        if feedtype == 'linear':
+            st = H.root.sol000.rotation000
+            assert st.val.attrs['AXES'].decode() == 'time,freq,ant,dir'
+            np.testing.assert_allclose(st.val[:, :, 1, 0], np.nan_to_num(beta))
+        else:
+            st = H.root.sol000.phase000
+            assert st.val.attrs['AXES'].decode() == 'time,freq,ant,dir,pol'
+            np.testing.assert_allclose(st.val[:, :, 1, 0, 0], np.nan_to_num(beta))
+            np.testing.assert_allclose(st.val[:, :, 1, 0, 1], -np.nan_to_num(beta))
+        assert st.weight[0, 2].max() == 0. and st.weight[1].min() == 1.
+
+
+# ----------------------------------------------------------------------------------------------
+# DP3 step
+
+DP3 = shutil.which('DP3')
+needs_dp3 = pytest.mark.skipif(DP3 is None, reason="DP3 not available")
+PSI0, RMS, SOLINT = 0.3, [0.5, 1.0, 1.5], 6  # test.ms has 18 time slots: 3 blocks of 6
+
+
+def run(cmd, workdir):
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(SUBMODS), os.environ.get("PYTHONPATH", "")]))
+    result = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, f"{' '.join(cmd)} failed:\n{log[-4000:]}"
+    return log
+
+
+@pytest.fixture(scope="module", params=["circular", "linear"])
+def simulated_ms(request, tmp_path_factory):
+    """
+    test.ms (circular) or its polconv circ2lin conversion, plain storage, channel frequencies 1.0 and
+    1.6 GHz (so that psi0 and RM separate), MODEL_POL = random polarised model, DATA = the model rotated
+    by beta = PSI0 + RM_t lambda^2 (RM_t per block of SOLINT time slots).
+    """
+    from casacore.tables import makecoldesc, maketabdesc, table
+    feedtype = request.param
+    workdir = tmp_path_factory.mktemp(f"polalign_{feedtype}")
+    ms = workdir / f"{feedtype}.ms"
+    cmd = [DP3, f"msin={MS}", f"msout={ms}", "msout.overwrite=true", "msout.scalarflags=false"]
+    if feedtype == 'linear':
+        cmd += ["steps=[pc]", "pc.type=PythonDPPP", "pc.python.module=polconv", "pc.python.class=PolConv",
+                "pc.circ2lin=1"]
+    else:
+        cmd += ["steps=[]"]
+    run(cmd, workdir)
+    with table(str(ms / "SPECTRAL_WINDOW"), readonly=False, ack=False) as t:
+        t.putcol('CHAN_FREQ', np.array([[1.0e9, 1.6e9]]))
+    if feedtype == 'linear':  # polconv converts the visibilities only, not the correlation labels
+        with table(str(ms / "POLARIZATION"), readonly=False, ack=False) as t:
+            t.putcol('CORR_TYPE', np.array([[9, 10, 11, 12]], dtype=np.int32))
+    with table(str(ms), readonly=False, ack=False) as t:
+        nrow = t.nrows()
+        times = t.getcol('TIME')
+        utimes = np.unique(times)
+        assert len(utimes) == SOLINT * len(RMS)
+        block = np.searchsorted(utimes, times) // SOLINT
+        lam2 = (C_LIGHT / np.array([1.0e9, 1.6e9])) ** 2
+        beta = PSI0 + np.array(RMS)[block][:, None] * lam2[None, :]
+        rng = np.random.default_rng(7)
+        model = random_model(rng, (nrow, 2), pfrac=0.1)
+        if feedtype == 'circular':
+            model = model @ LIN2CIRC.T
+        data = rotate_model(model, beta, feedtype)
+        description = t.getcoldesc('DATA')
+        description.pop("dataManagerGroup", None)
+        description.pop("dataManagerType", None)
+        t.addcols(maketabdesc(makecoldesc('MODEL_POL', description)),
+                  dminfo={"TYPE": "StandardStMan", "NAME": "plain_MODEL_POL", "SPEC": {}})
+        t.putcol('MODEL_POL', model.astype(np.complex64))
+        t.putcol('DATA', data.astype(np.complex64))
+        t.putcol('FLAG', np.zeros((nrow, 2, 4), bool))
+        t.putcol('WEIGHT_SPECTRUM', np.ones((nrow, 2, 4), np.float32))
+    return feedtype, ms, workdir
+
+
+@needs_dp3
+def test_dp3_polalign_solves_and_applycal_corrects(simulated_ms):
+    from casacore.tables import table
+    feedtype, ms, workdir = simulated_ms
+    h5 = workdir / "polalign.h5"
+    run([DP3, f"msin={ms}", "msout=", "steps=[pa]", "pa.type=PythonDPPP", "pa.python.module=polalign",
+         "pa.python.class=PolAlign", f"pa.h5parm={h5}", "pa.modelcolumn=MODEL_POL", f"pa.solint={SOLINT}",
+         "pa.rmmax=5"], workdir)
+    fit = json.load(open(str(h5) + '.fit.json'))
+    assert fit['feedtype'] == feedtype
+    assert fit['psi0_deg'] == pytest.approx(np.degrees(PSI0), abs=1e-3)
+    np.testing.assert_allclose(fit['rm'], RMS, atol=1e-4)
+    with table(str(ms), ack=False) as t:  # the step leaves DATA unchanged
+        assert 'CORRECTED_POL' not in t.colnames()
+    soltab = 'rotation000' if feedtype == 'linear' else 'phase000'
+    run([DP3, f"msin={ms}", "msout=.", "msout.datacolumn=CORRECTED_POL", "steps=[ac]", "ac.type=applycal",
+         f"ac.parmdb={h5}", f"ac.correction={soltab}"], workdir)
+    with table(str(ms), ack=False) as t:
+        corrected, model = t.getcol('CORRECTED_POL'), t.getcol('MODEL_POL')
+    np.testing.assert_allclose(corrected, model, atol=2e-5 * np.abs(model).max())
+
+
+def test_dp3_polalign_frequency_range(simulated_ms):
+    """Channels outside freqmin/freqmax do not enter the sums (a wrong model there is ignored)."""
+    from casacore.tables import makecoldesc, maketabdesc, table
+    feedtype, ms, workdir = simulated_ms
+    with table(str(ms), ack=False, readonly=False) as t:
+        if 'MODEL_BAD' not in t.colnames():
+            model = t.getcol('MODEL_POL')
+            model[:, 0, :] *= -1.  # P changes sign in the first channel: a 90 deg rotation
+            description = t.getcoldesc('MODEL_POL')
+            description.pop("dataManagerGroup", None)
+            description.pop("dataManagerType", None)
+            t.addcols(maketabdesc(makecoldesc('MODEL_BAD', description)),
+                      dminfo={"TYPE": "StandardStMan", "NAME": "plain_MODEL_BAD", "SPEC": {}})
+            t.putcol('MODEL_BAD', model)
+    sums = {}
+    for name, column, extra in [('good', 'MODEL_POL', []),
+                                ('range', 'MODEL_BAD', ["pa.freqmin=1.3e9", "pa.freqmax=1.7e9"])]:
+        h5 = workdir / f"polalign_{name}.h5"
+        run([DP3, f"msin={ms}", "msout=", "steps=[pa]", "pa.type=PythonDPPP", "pa.python.module=polalign",
+             "pa.python.class=PolAlign", f"pa.h5parm={h5}", f"pa.modelcolumn={column}",
+             f"pa.solint={SOLINT}", "pa.rmmax=5"] + extra, workdir)
+        sums[name] = np.load(str(h5) + '.sums.npz')
+    assert np.all(sums['range']['nvis'][:, 0] == 0) and np.all(sums['range']['sum'][:, 0] == 0)
+    assert np.all(sums['good']['nvis'][:, 0] > 0)
+    np.testing.assert_allclose(sums['range']['sum'][:, 1], sums['good']['sum'][:, 1], rtol=1e-6)
+
+
+def test_model_freqrange_and_solve_command():
+    from submods.polalign_run import model_freqrange, solve_command
+    lo, hi = model_freqrange([np.array([1.0e9, 1.1e9, 1.2e9]), np.array([0.95e9, 1.0e9])])
+    assert lo == pytest.approx(0.925e9) and hi == pytest.approx(1.25e9)
+    cmd = solve_command('a.ms', 'a.h5', 10, 1, 10., freqrange=(lo, hi))
+    assert 'pa.freqmin=925000000.0' in cmd and 'pa.freqmax=1250000000.0' in cmd
+    assert 'freqmin' not in solve_command('a.ms', 'a.h5', 10, 1, 10.)
+
+
+def test_model_radius():
+    from submods.polalign_run import DEFAULT_RADIUS_HPBW, model_radius
+    assert model_radius(hpbw=1.2)[0] == pytest.approx(DEFAULT_RADIUS_HPBW * 1.2)
+    assert model_radius(radius_hpbw=0.5, hpbw=1.2)[0] == pytest.approx(0.6)
+    assert model_radius(radius=0.2, radius_hpbw=0.5, hpbw=1.2)[0] == 0.2
+    assert model_radius(region='a.reg', hpbw=1.2)[0] is None
+    assert model_radius(radius_hpbw=0.5, region='a.reg', hpbw=1.2)[0] == pytest.approx(0.6)
+    assert 'HPBW' in model_radius(hpbw=1.2)[1]
+
+
+def test_model_imaging_multiscale():
+    from submods.polalign_run import model_imaging_command
+    common = (['a.ms'], 'm', [], 1, 1024, 1.5, -0.5, 1000, 'DATA')
+    assert '-multiscale' not in model_imaging_command(*common)
+    cmd = model_imaging_command(*common, multiscale=True, multiscale_bias=0.7, multiscale_maxscales=3)
+    assert '-multiscale -multiscale-scale-bias 0.7 -multiscale-max-scales 3 ' in cmd
+    assert '-fit-rm' not in model_imaging_command(*common)  # one output channel
+    multichan = (['a.ms'], 'm', [1.1e9, 1.3e9], 3) + common[4:]
+    assert '-join-channels -squared-channel-joining -fit-rm ' in model_imaging_command(*multichan)
+
+
+def test_model_channel_grid():
+    """polalign_run.channel_grid: channels equally spaced in lambda^2, none without channels of an MS."""
+    from submods.polalign_run import channel_grid
+
+    def nonempty(divfreqs, n, freqs):
+        return np.all(np.bincount(np.searchsorted(divfreqs, freqs, side='right'), minlength=n) > 0)
+
+    chans = np.linspace(900e6, 1670e6, 4096)
+    divfreqs, n = channel_grid([chans])
+    lam2 = np.concatenate([[(C_LIGHT / chans.max()) ** 2], np.sort((C_LIGHT / np.array(divfreqs)) ** 2),
+                           [(C_LIGHT / chans.min()) ** 2]])
+    assert len(divfreqs) == n - 1 and np.all(np.diff(divfreqs) > 0)
+    assert np.allclose(np.diff(lam2), np.diff(lam2)[0])
+    assert np.diff(lam2)[0] <= 0.5 / 100. + 1e-12  # phimax 100 rad/m^2: phimax * dlam2 <= 0.5 rad
+    assert n == int(np.ceil((lam2[-1] - lam2[0]) * 100. / 0.5))
+    assert channel_grid([chans], phimax=20.)[1] == int(np.ceil((lam2[-1] - lam2[0]) * 20. / 0.5))
+    assert channel_grid([chans[::512]])[1] <= 8  # at most the channels of one MS
+    assert channel_grid([chans], channelsout=5)[1] == 5
+    assert channel_grid([chans], channelsout=1) == ([], 1)
+    # a second MS with a smaller band: the edge channels are merged until they hold its channels
+    narrow = np.linspace(950e6, 1650e6, 1000)
+    divfreqs, n = channel_grid([chans, narrow])
+    assert nonempty(divfreqs, n, chans) and nonempty(divfreqs, n, narrow) and n > 10
+    # two bands with a gap
+    gap = np.concatenate([np.linspace(900e6, 1000e6, 50), np.linspace(1400e6, 1670e6, 50)])
+    divfreqs, n = channel_grid([gap])
+    assert nonempty(divfreqs, n, gap)
+    # few wide channels
+    wide = np.array([950e6, 1150e6, 1350e6, 1550e6])
+    divfreqs, n = channel_grid([wide], channelsout=4)
+    assert nonempty(divfreqs, n, wide)
+
+
+def test_mask_model(tmp_path):
+    """polalign_run.mask_model: keeps the model within the radius, zeroes NaNs, writes zero I and V."""
+    from astropy.io import fits
+    from submods.polalign_run import mask_model
+    n = 101
+    hdr = fits.Header()
+    hdr.update(NAXIS=4, NAXIS1=n, NAXIS2=n, NAXIS3=1, NAXIS4=1, CTYPE1='RA---SIN', CTYPE2='DEC--SIN',
+               CRVAL1=150., CRVAL2=30., CRPIX1=51, CRPIX2=51, CDELT1=-1. / 60, CDELT2=1. / 60,
+               CUNIT1='deg', CUNIT2='deg', CTYPE3='FREQ', CRVAL3=1.3e9, CRPIX3=1, CDELT3=1e6,
+               CTYPE4='STOKES', CRVAL4=2, CRPIX4=1, CDELT4=1)
+    name = str(tmp_path / 'm')
+    for pol in ('Q', 'U'):
+        data = np.ones((1, 1, n, n))
+        data[0, 0, 0, 0] = np.nan
+        fits.PrimaryHDU(data, hdr).writeto(name + '-0000-' + pol + '-model.fits')
+    kept = mask_model(name, (150., 30.), radius=20. / 60)
+    assert abs(kept - np.pi * 20 ** 2 / n ** 2) < 0.01
+    q = fits.getdata(name + '-0000-Q-model.fits')[0, 0]
+    assert q[50, 50] == 1 and q[50, 75] == 0 and q[50, 69] == 1 and np.all(np.isfinite(q))
+    for pol in ('I', 'V'):
+        assert np.all(fits.getdata(name + '-0000-' + pol + '-model.fits') == 0)
