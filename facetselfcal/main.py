@@ -205,6 +205,7 @@ from submods.image_utils import (  # noqa: F401
 from submods.h5_helpers.general_utils import make_utf8  # noqa: F401
 from submods.runtime_utils import (  # noqa: F401
     dp3_command_phases, dp3_workflow_step_kinds)
+from submods.runtime_utils import in_tmpdir, set_tmpdir, work_path
 from submods.split_irregular_timeaxis import split_ms  # noqa: F401
 from submods.solve_weights import (IMAGING_SOLVE_WEIGHT_COLUMN, imaging_weights_signature,
                                    write_imaging_solve_weights)
@@ -326,6 +327,7 @@ from submods.ms_info import (check_phaseup_station, checklongbaseline,
 from submods.ms_operations import (_write_stack_imaging_group_manifest,
                                    applycal_restart_di, archive, average,
                                    cleanup, concat_ms_wsclean_facetimaging,
+                                   copy_mslist_to_tmpdir,
                                    create_splitted_ms, get_startchan_nchan,
                                    makemslist, nested_mslistforimaging,
                                    phaseup, split_multidir_ms)
@@ -1510,7 +1512,7 @@ def check_frequency_averaging_steps(mslist, options):
     backup_will_create_copy = backup_will_run and options["start"] == 0
     setup_mslist = mslist
     if options["start"] > 0 and backup_will_run:
-        setup_mslist = [os.path.basename(ms) + ".copy" for ms in mslist]
+        setup_mslist = [work_path(os.path.basename(ms) + ".copy") for ms in mslist]
 
     backup_nchan = options["msinnchan"] if backup_will_create_copy else None
     backup_startchan = options["msinstartchan"] if backup_will_create_copy else 0
@@ -1700,7 +1702,7 @@ def check_frequency_averaging_steps(mslist, options):
         # On a restart average() does not run DP3 if the averaged MS exists already: it was made at
         # start=0, possibly with a channel selection that is not set now (that of --auto, for
         # example), so there is nothing to validate.
-        if options["start"] > 0 and os.path.isdir(os.path.basename(ms) + ".avg"):
+        if options["start"] > 0 and os.path.isdir(work_path(os.path.basename(ms) + ".avg")):
             continue
 
         for spw_id in active_spw_ids:
@@ -4780,7 +4782,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         # WSClean then zeroes the reordered model files before each predict, so no facet model leaks
         # into the next column.
         nfacets = len(r)
-        reorder_tmpdir = 'wsclean_reorder_ddpredict'
+        reorder_tmpdir = work_path('wsclean_reorder_ddpredict')
         reuse_reorder = reusereorder and singlefacetpredictspeedup and DDE_predict == 'WSCLEAN' and nfacets > 1
         if reuse_reorder:
             shutil.rmtree(reorder_tmpdir, ignore_errors=True)  # never reuse files of an interrupted run
@@ -6422,7 +6424,16 @@ def main():
             shutil.copy(h5parmdb, '.')
             args['preapplyH5_list'][h5parm_id] = h5parmdb.split('/')[-1]  # update input list to local location
 
+    # --tmpdir: work on copies of the input MSs there, WSClean temporary files go there too
+    if args['tmpdir'] is not None:
+        set_tmpdir(args['tmpdir'])
+        os.makedirs(args['tmpdir'], exist_ok=True)
+        inside = [ms for ms in args['ms'] if in_tmpdir(ms.rstrip('/'))]
+        if inside:
+            raise SystemExit('--tmpdir: the input MSs must not be in --tmpdir: ' + ', '.join(inside))
     mslist = _check_inputs(args)
+    if args['tmpdir'] is not None:
+        mslist = copy_mslist_to_tmpdir(mslist, start=args['start'])
 
     # Gunzip wscleanskymodels if needed
     if args['wscleanskymodel'] is not None and args['start'] == 0:

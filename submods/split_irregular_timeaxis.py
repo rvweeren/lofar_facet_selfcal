@@ -215,7 +215,8 @@ def mjd_to_mvtime(mjd_time):
     return mvtime_str
 
 
-def split_ms(ms_path, overwrite=False, prefix='', dysco=True, return_mslist=False, dryrun=False, metadata_compression=False):
+def split_ms(ms_path, overwrite=False, prefix='', dysco=True, return_mslist=False, dryrun=False, metadata_compression=False,
+             output_folder='split_measurements'):
     # Open the Measurement Set
     t = pt.table(ms_path, ack=False)
 
@@ -235,8 +236,6 @@ def split_ms(ms_path, overwrite=False, prefix='', dysco=True, return_mslist=Fals
     # Find the indices where time steps are irregular
     breakpoints, = np.where(diff_times_medsub > 0.2 * median_timestep)  # 20% tolerance
 
-    # Define the output folder
-    output_folder = 'split_measurements'
     os.makedirs(output_folder, exist_ok=True)
 
     # Add start and end times for the chunks (including the start and end times of the full MS)

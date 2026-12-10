@@ -252,6 +252,36 @@ jobs:
           "$FLOCS_IMAGE" \
           python /repo/facetselfcal.py --auto --testing --stop 2 --channelsout 2 --fitspectralpol 1 /repo/.github/data/test.ms
 
+      - name: Test --tmpdir helpers
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_tmpdir.py
+
+      - name: Run --auto with --tmpdir and a restart, check the working MSs and WSClean -temp-dir
+        run: |
+          set -euo pipefail
+          base="$(mktemp -d "$RUNNER_TEMP/facetselfcal-tmpdir.XXXXXX")"
+          trap 'rm -rf -- "$base"' EXIT
+          mkdir -p "$base/run" "$base/input"
+          cp -r .github/data/test.ms "$base/input/"
+          sif() {
+            singularity exec --bind "$(pwd):/repo" --bind "$base:/base" --pwd /base/run "$FLOCS_IMAGE" "$@"
+          }
+          sif python /repo/.github/scripts/check_tmpdir_run.py digest /base/input/test.ms /base/input.sha256
+          sif python /repo/facetselfcal.py --auto --testing --stop 1 --channelsout 2 --fitspectralpol 1 \
+            --tmpdir /base/tmp /base/input/test.ms
+          sif python /repo/.github/scripts/check_tmpdir_run.py check /base/run /base/tmp /base/input/test.ms /base/input.sha256
+          # a restart reuses the working MSs in --tmpdir
+          sif python /repo/facetselfcal.py --auto --testing --start 1 --stop 2 --channelsout 2 --fitspectralpol 1 \
+            --tmpdir /base/tmp /base/input/test.ms
+          sif python /repo/.github/scripts/check_tmpdir_run.py check /base/run /base/tmp /base/input/test.ms /base/input.sha256
+          # a restart without the working MSs must stop
+          if sif python /repo/facetselfcal.py --auto --testing --start 1 --stop 2 --channelsout 2 --fitspectralpol 1 \
+            --tmpdir /base/emptytmp /base/input/test.ms; then
+            echo "restart with an empty --tmpdir did not stop" >&2
+            exit 1
+          fi
+
       - name: Run self-calibration with config file
         run: |
           run_directory="$(mktemp -d "$RUNNER_TEMP/facetselfcal.XXXXXX")"
