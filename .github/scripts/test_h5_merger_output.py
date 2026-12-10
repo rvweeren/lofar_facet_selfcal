@@ -769,3 +769,92 @@ def test_output_in_input_is_refused(workdir, absolute_input):
     log = run_merger_expect_failure(workdir, [DIR2, in_name], target.name)
     assert "output h5 file cannot be in your input h5 files" in log
     assert target.exists() and target.read_bytes() == before
+
+
+# ---------------------------------------------------------------- compact axes (--compact_axes)
+
+def _nearest(axis, values):
+    return np.argmin(np.abs(np.asarray(values)[:, None] - np.asarray(axis)[None, :]), axis=1)
+
+
+def _block_centres(x, n):
+    return np.array([x[i:i + n].mean() for i in range(0, len(x), n)])
+
+
+def test_compact_axis_keeps_run_ends():
+    """compact_axis keeps the ends of every run with the same nearest solutions; nearest lookup on the
+    kept values gives every MS value the solutions of the full MS axis."""
+    sys.path.insert(0, str(REPO))
+    from submods.h5_merger import compact_axis
+    ms_axis = 100.0 + 8.0 * np.arange(41)
+    sol_axes = [_block_centres(ms_axis, 6), _block_centres(ms_axis, 11)]  # non-nesting, uneven last blocks
+    kept = compact_axis(ms_axis, sol_axes)
+    assert len(kept) < len(ms_axis) and kept[0] == ms_axis[0] and kept[-1] == ms_axis[-1]
+    via_kept = _nearest(kept, ms_axis)
+    for axis in sol_axes:
+        np.testing.assert_array_equal(_nearest(axis, kept)[via_kept], _nearest(axis, ms_axis))
+    # a solution axis on the MS grid (per-channel solutions) keeps every value
+    np.testing.assert_array_equal(compact_axis(ms_axis, sol_axes + [ms_axis]), ms_axis)
+    # solutions without variation along the axis: only the two ends
+    np.testing.assert_array_equal(compact_axis(ms_axis, [[150.0]]), ms_axis[[0, -1]])
+
+
+def _write_scalar(fn, soltype, times, freqs, values):
+    from losoto.h5parm import h5parm
+    names = [a.decode() for a in read_antennas(DIR1)]
+    H = h5parm(str(fn), readonly=False)
+    ss = H.makeSolset("sol000")
+    ss.obj.antenna.append([(n, [0.0, 0.0, 0.0]) for n in names])
+    ss.obj.source.append([("pointing", [0.0, 0.0])])
+    ss.makeSoltab(soltype, axesNames=["time", "freq", "ant", "dir"],
+                  axesVals=[times, freqs, names, ["pointing"]], vals=values, weights=np.ones_like(values))
+    H.close()
+    return fn
+
+
+def test_compact_axes_merge_matches_ms_grid(workdir):
+    """--compact_axes: nearest lookup on the compact output gives every MS time slot the gains of the
+    merge on the full MS grid, for non-nesting time intervals; tec keeps every MS channel."""
+    from casacore import tables as ct
+    with ct.table(str(MS), ack=False) as t:
+        ms_time = np.unique(t.getcol("TIME"))
+    with ct.table(f"{MS}::SPECTRAL_WINDOW", ack=False) as t:
+        ms_freq = t.getcol("CHAN_FREQ")[0]
+    rng = np.random.default_rng(11)
+    nant = len(read_antennas(DIR1))
+    ph_t, amp_t = _block_centres(ms_time, 4), _block_centres(ms_time, 5)
+    ph = _write_scalar(Path(workdir) / "compact_ph.h5", "phase", ph_t, ms_freq[:1],
+                       rng.uniform(-np.pi, np.pi, (len(ph_t), 1, nant, 1)))
+    amp = _write_scalar(Path(workdir) / "compact_amp.h5", "amplitude", amp_t, ms_freq[:1],
+                        rng.uniform(0.5, 1.5, (len(amp_t), 1, nant, 1)))
+    full = run_merger(workdir, "compact_full.h5", [ph, amp], "--ms", str(MS), "--merge_all_in_one")
+    comp = run_merger(workdir, "compact_comp.h5", [ph, amp], "--ms", str(MS), "--merge_all_in_one",
+                      "--compact_axes")
+    assert_valid_h5parm(comp)
+    g_full, g_comp = complex_gains(full), complex_gains(comp)
+    t_full, t_comp = read_soltab(full, "phase000")["time"], read_soltab(comp, "phase000")["time"]
+    np.testing.assert_allclose(t_full, ms_time)
+    assert len(t_comp) < len(t_full)
+    np.testing.assert_allclose(g_comp[_nearest(t_comp, ms_time)], g_full, rtol=1e-6, atol=1e-9)
+
+    # tec becomes a phase per channel: every MS channel is kept
+    from submods.h5_merger import _compact_time_freq
+    tec = Path(workdir) / "compact_tec.h5"
+    shutil.copy(ph, tec)
+    with tables.open_file(str(tec), "r+") as H:
+        H.root.sol000.phase000._f_rename("tec000")
+        H.root.sol000.tec000._v_attrs.TITLE = "tec"
+    many = np.linspace(ms_freq[0], ms_freq[0] + 1e6, 9)
+    _, freq_tec = _compact_time_freq([str(tec)], ms_time, many)
+    _, freq_ph = _compact_time_freq([str(ph)], ms_time, many)
+    np.testing.assert_array_equal(freq_tec, many)
+    np.testing.assert_array_equal(freq_ph, many[[0, -1]])
+
+
+def test_compact_axes_needs_ms_grid(workdir):
+    """--compact_axes is refused without --ms and with --time_res."""
+    log = run_merger_expect_failure(workdir, [DIR1], "compact_no_ms.h5", "--compact_axes")
+    assert "compact axes need the measurement sets" in log
+    log = run_merger_expect_failure(workdir, [DIR1], "compact_res.h5", "--ms", str(MS), "--compact_axes",
+                                    "--time_res", "10")
+    assert "compact axes need the measurement sets" in log

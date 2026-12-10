@@ -2647,20 +2647,12 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
             'Measurement Set:',
             ms,
         )
-        if args['reduce_h5size'] and ('tec' not in args['soltype_list']) \
-            and ('tecandphase' not in args['soltype_list']) \
-            and ('tec+phase' not in args['soltype_list']) \
-            and ('tec+delay' not in args['soltype_list']) \
-            and ('delay' not in args['soltype_list']) \
-            and ('tec+phase+delay' not in args['soltype_list']) \
-            and ('treemf' not in args['soltype_list']):
-            merge_h5(h5_out=parmdbmergename, h5_tables=parmdbmergelist[msnumber][::-1],
-                     merge_all_in_one=merge_all_in_one,
-                     propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis)
-        else:
-            merge_h5(h5_out=parmdbmergename, h5_tables=parmdbmergelist[msnumber][::-1], ms_files=ms,
-                     convert_tec=True, merge_all_in_one=merge_all_in_one,
-                     propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis)
+        # --reduce-h5size: only the MS times and channels that DP3 applycal (nearest) needs to give every
+        # slot and channel the solutions of the full MS grid (h5_merger compact_axes)
+        merge_h5(h5_out=parmdbmergename, h5_tables=parmdbmergelist[msnumber][::-1], ms_files=ms,
+                 convert_tec=True, merge_all_in_one=merge_all_in_one,
+                 propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis,
+                 compact_axes=args['reduce_h5size'])
         # add CS stations back for superstation (only LOFAR MSs are phased up)
         phasedup_ms = mslist_beforephaseup is not None and telescope_of(ms) == 'LOFAR'
         if phasedup_ms:
@@ -2673,7 +2665,8 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                                                     "addCS_selfcalcycle"), h5_tables=parmdbmergename,
                      ms_files=mslist_beforephaseup[msnumber], convert_tec=True,
                      merge_all_in_one=merge_all_in_one, single_pol=single_pol_merge,
-                     propagate_weights=True, add_cs=True, pol_basis=merge_basis)
+                     propagate_weights=True, add_cs=True, pol_basis=merge_basis,
+                     compact_axes=args['reduce_h5size'])
 
         # make LINEAR solutions from CIRCULAR (never do a single_pol merge here!)
         if ('scalarphasediff' in args['soltype_list']) or ('scalarphasediffFR' in args['soltype_list']) \
@@ -2690,7 +2683,8 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          h5_tables=parmdbmergename_pc,
                          ms_files=mslist_beforephaseup[msnumber], convert_tec=True,
                          merge_all_in_one=merge_all_in_one,
-                         propagate_weights=True, add_cs=True)
+                         propagate_weights=True, add_cs=True,
+                         compact_axes=args['reduce_h5size'])
 
         # lossless compression of the merged solutions and of the solve outputs merged into them,
         # while the files are still in the page cache (only files in h5_solutions/, not user input)
