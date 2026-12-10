@@ -658,7 +658,7 @@ def _report_css():
 .cycdiff-chart-robust { fill: none; stroke: #b2182b; stroke-width: 2; stroke-dasharray: 6 4; stroke-linecap: round; stroke-linejoin: round; }
 .cycdiff-chart-robust-point { fill: #b2182b; }
 .cycdiff-chart-noise { stroke: #94a3b8; stroke-width: 1.5; stroke-dasharray: 2 4; }
-.cycdiff-grid { --cycdiff-size: 320px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--cycdiff-size), 100%), 1fr)); gap: 14px; margin-top: 12px; }
+.cycdiff-grid { --cycdiff-size: 220px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--cycdiff-size), 100%), 1fr)); gap: 14px; margin-top: 12px; }
 .cycdiff-tile { margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
 .cycdiff-tile[hidden] { display: none; }
 .cycdiff-tile a { display: block; }
@@ -1758,7 +1758,7 @@ document.addEventListener("DOMContentLoaded", function () {
         }
     });
 
-    // Cycle differences: choose the cycle step, the order and the panel size
+    // Cycle differences: choose the view (latest cycle, cycle step, first cycle), the order and the panel size
     document.querySelectorAll("[data-cycdiff]").forEach(function (block) {
         var grid = block.querySelector("[data-cycdiff-grid]");
         var buttons = Array.from(block.querySelectorAll("[data-cycdiff-lag]"));
@@ -1784,25 +1784,28 @@ document.addEventListener("DOMContentLoaded", function () {
         });
         var order = block.querySelector("[data-cycdiff-order]");
         var size = block.querySelector("[data-cycdiff-size]");
-        var showLag = function (lag) {
+        var showView = function (selected) {
+            var view = selected.getAttribute("data-cycdiff-lag");
+            var chart = selected.getAttribute("data-cycdiff-chart") || view;
             buttons.forEach(function (button) {
-                var active = button.getAttribute("data-cycdiff-lag") === lag;
+                var active = button === selected;
                 button.classList.toggle("active", active);
                 button.setAttribute("aria-pressed", active ? "true" : "false");
             });
-            tiles.forEach(function (tile) { tile.hidden = tile.getAttribute("data-lag") !== lag; });
+            tiles.forEach(function (tile) { tile.hidden = tile.getAttribute("data-view") !== view; });
             groups.forEach(function (group) {
-                if (group.getAttribute("data-cycdiff-lag-group") === lag) group.removeAttribute("hidden");
+                if (group.getAttribute("data-cycdiff-lag-group") === chart) group.removeAttribute("hidden");
                 else group.setAttribute("hidden", "");
             });
         };
         buttons.forEach(function (button) {
-            button.addEventListener("click", function () { showLag(button.getAttribute("data-cycdiff-lag")); });
+            button.addEventListener("click", function () { showView(button); });
         });
         if (order) order.addEventListener("change", function () {
             var sign = order.value === "asc" ? 1 : -1;
             tiles.sort(function (a, b) {
-                return sign * (Number(a.getAttribute("data-cycle")) - Number(b.getAttribute("data-cycle")));
+                return sign * ((Number(a.getAttribute("data-cycle")) - Number(b.getAttribute("data-cycle")))
+                               || (Number(a.getAttribute("data-reference")) - Number(b.getAttribute("data-reference"))));
             }).forEach(function (tile) { grid.appendChild(tile); });
         });
         if (size) size.addEventListener("change", function () {
@@ -7890,15 +7893,21 @@ def _read_cycle_difference_manifest(path):
     return manifest
 
 
+# Default view: the newest cycle N minus cycles N - lag for these lags, and minus the first cycle
+_CYCLE_DIFFERENCE_LATEST_LAGS = (1, 5, 10)
+
+
 def _lag_label(lag):
     return "previous cycle" if lag == 1 else "{} cycles back".format(lag)
 
 
-def _cycle_difference_chart(entries, lags, noise):
+def _cycle_difference_chart(groups, visible, noise):
     """
-    Log-scale chart of the rms of the cycle differences against cycle, one group of lines per lag
-    (the page shows the group of the selected lag); the cycle-0 image noise as reference line.
+    Log-scale chart of the rms of the cycle differences against cycle, one group of lines per
+    ``(key, entries)`` in ``groups`` (the page shows the group of the selected view, ``visible`` at
+    first); the cycle-0 image noise as reference line.
     """
+    entries = [entry for _, group in groups for entry in group]
     values = [entry[key] for entry in entries for key in ("rms", "rms_robust")
               if isinstance(entry.get(key), (int, float)) and entry[key] > 0]
     if noise:
@@ -7943,10 +7952,10 @@ def _cycle_difference_chart(entries, lags, noise):
         parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="cycdiff-chart-noise"/>'.format(left, y, right))
         parts.append('<text x="{}" y="{:.1f}" text-anchor="end" class="metric-chart-axis">image noise, cycle 0</text>'
                      .format(right - 4, y - 5))
-    for lag in lags:
-        group = sorted((entry for entry in entries if entry.get("lag") == lag and entry.get("png")),
-                       key=lambda entry: entry["cycle"])
-        parts.append('<g data-cycdiff-lag-group="{}"{}>'.format(lag, "" if lag == lags[0] else " hidden"))
+    for view, group in groups:
+        group = sorted((entry for entry in group if entry.get("png")), key=lambda entry: entry["cycle"])
+        references = {entry["cycle"]: entry["reference"] for entry in group}
+        parts.append('<g data-cycdiff-lag-group="{}"{}>'.format(view, "" if view == visible else " hidden"))
         for key, css, label in (("rms", "cycdiff-chart-rms", "rms"),
                                 ("rms_robust", "cycdiff-chart-robust", "robust rms")):
             points = [(entry["cycle"], entry[key]) for entry in group
@@ -7957,7 +7966,7 @@ def _cycle_difference_chart(entries, lags, noise):
             for cycle, value in points:
                 parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="3.5" class="{}-point"><title>{}</title></circle>'.format(
                     px(cycle), py(value), css, _escape("Cycle {} − {}: {} {}".format(
-                        cycle, cycle - lag, label, _format_jy_value(value)))))
+                        cycle, references[cycle], label, _format_jy_value(value)))))
         parts.append("</g>")
     legend = [("cycdiff-chart-rms", "rms (all pixels)"), ("cycdiff-chart-robust", "robust rms (MAD)")]
     if noise:
@@ -7971,8 +7980,48 @@ def _cycle_difference_chart(entries, lags, noise):
     return "".join(parts)
 
 
+def _cycle_difference_tile(site_dir, manifest_path, entry, view, visible):
+    """One difference panel of the view ``view`` (hidden unless ``visible``)."""
+    caption = "Cycle {:03d} − {:03d}".format(entry["cycle"], entry["reference"])
+    if entry.get("png"):
+        shared = _relative_url(manifest_path.parent / entry["png"], site_dir)
+        panel = shared
+        if entry.get("png_panel") and (manifest_path.parent / entry["png_panel"]).is_file():
+            panel = _relative_url(manifest_path.parent / entry["png_panel"], site_dir)
+        details = []
+        if isinstance(entry.get("rms"), (int, float)):
+            details.append("rms {}".format(_format_jy_short(entry["rms"])))
+        if isinstance(entry.get("rms_robust"), (int, float)):
+            details.append("robust {}".format(_format_jy_short(entry["rms_robust"])))
+        panel_range = ""
+        if isinstance(entry.get("panel_vmax"), (int, float)):
+            panel_range = '<span class="cycdiff-panel-only"> · scale ±{}</span>'.format(
+                _escape(_format_jy_short(entry["panel_vmax"])))
+        body = ('<a href="{src}" target="_blank" rel="noopener" title="Open full size" data-cycdiff-link>'
+                '<img src="{src}" alt="{alt}" loading="lazy" data-cycdiff-image data-src-shared="{src}" '
+                'data-src-panel="{panel}"></a>').format(src=_escape(shared), panel=_escape(panel), alt=_escape(caption))
+        badge = ('<span class="dircut-badge" title="The restoring beams of the two images differ, '
+                 'which adds a difference around compact sources">beam differs</span>'
+                 if entry.get("beam_changed") else "")
+    else:
+        details, panel_range = [], ""
+        body = '<div class="cycdiff-skipped">No difference: {}</div>'.format(_escape(entry["skipped"]))
+        badge = ""
+    return (
+        '<figure class="cycdiff-tile" data-cycdiff-tile data-view="{view}" data-cycle="{cycle}" '
+        'data-reference="{reference}"{hidden}>{body}'
+        '<figcaption><strong>{caption}</strong>{badge}<span class="caption-detail">{details}{panel_range}</span>'
+        "</figcaption></figure>".format(
+            view=view, cycle=entry["cycle"], reference=entry["reference"], hidden="" if visible else " hidden",
+            body=body, caption=_escape(caption), badge=badge, details=_escape(" · ".join(details)),
+            panel_range=panel_range,
+        )
+    )
+
+
 def _cycle_differences_html(site_dir, manifest_path, heading=None):
-    """Difference images between self-calibration cycles, with a choice of the cycle step.
+    """Difference images between self-calibration cycles: the newest cycle against a few earlier ones
+    (the default view), or every cycle against a chosen cycle step or the first cycle.
 
     ``plot_cycle_differences`` (submods/plotting.py) writes the PNGs and a manifest with the cycles,
     lag, display range and rms of each difference.
@@ -7992,9 +8041,29 @@ def _cycle_differences_html(site_dir, manifest_path, heading=None):
             continue
         if entry.get("png") or entry.get("skipped"):
             entries.append(entry)
-    lags = sorted({entry["lag"] for entry in entries})
-    if not lags:
+    if not entries:
         return ""
+    # views: the newest cycle against a few earlier ones (the default), every cycle against a fixed
+    # cycle step, every cycle against the first cycle
+    try:
+        lags = sorted({int(lag) for lag in manifest["lags"]})
+    except (KeyError, TypeError, ValueError):
+        lags = sorted({entry["lag"] for entry in entries})
+    first = manifest.get("first")
+    latest = max(entry["cycle"] for entry in entries)
+    latest_lags = [lag for lag in _CYCLE_DIFFERENCE_LATEST_LAGS if lag in lags]
+    views = [("latest", "Cycle {:03d} (latest)".format(latest),
+              [entry for entry in entries if entry["cycle"] == latest
+               and (entry["lag"] in latest_lags or entry["reference"] == first)])]
+    for lag in lags:
+        group = [entry for entry in entries if entry["lag"] == lag]
+        if group:
+            views.append((str(lag), _lag_label(lag).capitalize(), group))
+    if isinstance(first, int):
+        group = [entry for entry in entries if entry["reference"] == first]
+        if group:
+            views.append(("first", "First cycle ({:03d})".format(first), group))
+    chart_view = "1" if 1 in lags else views[min(1, len(views) - 1)][0]
     try:
         vmax = abs(float(manifest["vmax"]))
     except (KeyError, TypeError, ValueError):
@@ -8004,48 +8073,16 @@ def _cycle_differences_html(site_dir, manifest_path, heading=None):
     except (TypeError, ValueError):
         panel_sigma = 5.0
     tiles = []
-    for entry in sorted(entries, key=lambda item: (-item["cycle"], item["lag"])):
-        caption = "Cycle {:03d} − {:03d}".format(entry["cycle"], entry["reference"])
-        if entry.get("png"):
-            shared = _relative_url(manifest_path.parent / entry["png"], site_dir)
-            panel = shared
-            if entry.get("png_panel") and (manifest_path.parent / entry["png_panel"]).is_file():
-                panel = _relative_url(manifest_path.parent / entry["png_panel"], site_dir)
-            details = []
-            if isinstance(entry.get("rms"), (int, float)):
-                details.append("rms {}".format(_format_jy_short(entry["rms"])))
-            if isinstance(entry.get("rms_robust"), (int, float)):
-                details.append("robust {}".format(_format_jy_short(entry["rms_robust"])))
-            panel_range = ""
-            if isinstance(entry.get("panel_vmax"), (int, float)):
-                panel_range = '<span class="cycdiff-panel-only"> · scale ±{}</span>'.format(
-                    _escape(_format_jy_short(entry["panel_vmax"])))
-            body = ('<a href="{src}" target="_blank" rel="noopener" title="Open full size" data-cycdiff-link>'
-                    '<img src="{src}" alt="{alt}" loading="lazy" data-cycdiff-image data-src-shared="{src}" '
-                    'data-src-panel="{panel}"></a>').format(src=_escape(shared), panel=_escape(panel), alt=_escape(caption))
-            badge = ('<span class="dircut-badge" title="The restoring beams of the two images differ, '
-                     'which adds a difference around compact sources">beam differs</span>'
-                     if entry.get("beam_changed") else "")
-        else:
-            details, panel_range = [], ""
-            body = '<div class="cycdiff-skipped">No difference: {}</div>'.format(_escape(entry["skipped"]))
-            badge = ""
-        tiles.append(
-            '<figure class="cycdiff-tile" data-cycdiff-tile data-lag="{lag}" data-cycle="{cycle}"{hidden}>{body}'
-            '<figcaption><strong>{caption}</strong>{badge}<span class="caption-detail">{details}{panel_range}</span>'
-            "</figcaption></figure>".format(
-                lag=entry["lag"], cycle=entry["cycle"], hidden="" if entry["lag"] == lags[0] else " hidden",
-                body=body, caption=_escape(caption), badge=badge, details=_escape(" · ".join(details)),
-                panel_range=panel_range,
-            )
-        )
-    counts = {lag: sum(1 for entry in entries if entry["lag"] == lag) for lag in lags}
+    for view, _, group in views:
+        for entry in sorted(group, key=lambda item: (-item["cycle"], -item["reference"])):
+            tiles.append(_cycle_difference_tile(site_dir, manifest_path, entry, view, view == views[0][0]))
     buttons = "".join(
-        '<button type="button" class="pill-btn{active}" data-cycdiff-lag="{lag}" aria-pressed="{pressed}">'
+        '<button type="button" class="pill-btn{active}" data-cycdiff-lag="{view}"{chart} aria-pressed="{pressed}">'
         "{label} ({count})</button>".format(
-            active=" active" if lag == lags[0] else "", lag=lag, pressed="true" if lag == lags[0] else "false",
-            label=_escape(_lag_label(lag).capitalize()), count=counts[lag])
-        for lag in lags
+            active=" active" if index == 0 else "", view=view, pressed="true" if index == 0 else "false",
+            chart=' data-cycdiff-chart="{}"'.format(chart_view) if view == "latest" else "",
+            label=_escape(label), count=len(group))
+        for index, (view, label, group) in enumerate(views)
     )
     shared_text = "±{}".format(_format_jy_short(vmax)) if vmax else "shared"
     scale_buttons = (
@@ -8064,8 +8101,8 @@ def _cycle_differences_html(site_dir, manifest_path, heading=None):
         'aria-label="Colour scale">{scale_buttons}</div></div>'
         '<label>Order<select data-cycdiff-order><option value="desc" selected>Newest first</option>'
         '<option value="asc">Oldest first</option></select></label>'
-        '<label>Panel size<select data-cycdiff-size><option value="220">Small</option>'
-        '<option value="320" selected>Medium</option><option value="480">Large</option></select></label>'
+        '<label>Panel size<select data-cycdiff-size><option value="220" selected>Small</option>'
+        '<option value="320">Medium</option><option value="480">Large</option></select></label>'
         "</div>"
     ).format(buttons=buttons, scale_buttons=scale_buttons)
     end_shared = "{}".format(_format_jy_short(vmax)) if vmax else ""
@@ -8083,7 +8120,9 @@ def _cycle_differences_html(site_dir, manifest_path, heading=None):
     noise = vmax / 3.0 if vmax else None
     note = (
         "Each panel is the image of cycle N minus the image of an earlier cycle, at the resolution of the "
-        "plain image plots. With the shared colour scale all panels run from −3σ to +3σ, with σ the noise "
+        "plain image plots. The first view shows the newest cycle N minus cycles N−1, N−5, N−10 and the "
+        "first cycle; the other views show every cycle minus a fixed number of cycles back or minus the first "
+        "cycle. With the shared colour scale all panels run from −3σ to +3σ, with σ the noise "
         "of the cycle 000 image: where selfcal converges the differences fade. With the per-panel scale "
         "each panel runs from −{0:g}σd to +{0:g}σd, with σd the robust rms of that difference, so the "
         "structure of small differences shows where the calibration or the model still changes. The robust "
@@ -8096,7 +8135,8 @@ def _cycle_differences_html(site_dir, manifest_path, heading=None):
     ).format(
         heading="<h3>{}</h3>".format(_escape(heading)) if heading else "",
         controls=controls, colorbar=colorbar, note=_escape(note),
-        chart=_cycle_difference_chart(entries, lags, noise), tiles="".join(tiles),
+        chart=_cycle_difference_chart([(view, group) for view, _, group in views[1:]], chart_view, noise),
+        tiles="".join(tiles),
     )
 
 

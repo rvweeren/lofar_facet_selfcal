@@ -60,7 +60,10 @@ class CycleDifferenceTest(unittest.TestCase):
 
     def test_manifest_and_pngs(self):
         manifest = plot_cycle_differences(self.images, str(self.outdir), 3e-4, lags=(1, 2))
-        self.assertEqual(sorted(manifest['differences']), ['001-000', '002-000', '002-001', '003-001', '003-002'])
+        self.assertEqual(sorted(manifest['differences']),
+                         ['001-000', '002-000', '002-001', '003-000', '003-001', '003-002'])
+        self.assertEqual(manifest['first'], 0)
+        self.assertEqual(manifest['differences']['003-000']['lag'], 3)
         entry = manifest['differences']['003-002']
         self.assertEqual((entry['cycle'], entry['reference'], entry['lag']), (3, 2, 1))
         self.assertEqual(manifest['vmax'], 3e-4)
@@ -72,6 +75,10 @@ class CycleDifferenceTest(unittest.TestCase):
         np.testing.assert_allclose(np.array(rms[1:]) / np.array(rms[:-1]), 0.5, rtol=1e-4)
         on_disk = json.loads((self.outdir / 'differences.json').read_text())
         self.assertEqual(sorted(on_disk['differences']), sorted(manifest['differences']))
+        # without the first cycle the extra difference is dropped
+        manifest = plot_cycle_differences(self.images, str(self.outdir), 3e-4, lags=(1, 2), versus_first=False)
+        self.assertNotIn('003-000', manifest['differences'])
+        self.assertNotIn('first', manifest)
 
     def test_existing_pngs_are_kept(self):
         plot_cycle_differences(self.images, str(self.outdir), 3e-4, lags=(1,))
@@ -109,9 +116,17 @@ class CycleDifferenceTest(unittest.TestCase):
         site = self.tmp / 'html_overview'
         site.mkdir()
         html = _cycle_differences_html(site, self.outdir / 'differences.json')
-        self.assertEqual(html.count('data-cycdiff-tile'), 5)
+        # latest: 003-002, 003-000; lag 1: 3; lag 2: 2; first cycle: 3
+        self.assertEqual(html.count('data-cycdiff-tile'), 10)
+        self.assertEqual(html.count('data-view="latest"'), 2)
+        self.assertEqual(html.count('data-view="first"'), 3)
+        self.assertIn('data-cycdiff-lag="latest" data-cycdiff-chart="1" aria-pressed="true"', html)
         self.assertIn('data-cycdiff-lag="1"', html)
         self.assertIn('data-cycdiff-lag="2"', html)
+        self.assertIn('data-cycdiff-lag="first"', html)
+        self.assertNotIn('data-view="latest" data-cycle="3" data-reference="2" hidden', html)
+        self.assertIn('data-view="1" data-cycle="3" data-reference="2" hidden', html)
+        self.assertIn('<option value="220" selected>Small</option>', html)
         self.assertIn('data-cycdiff-scale="panel"', html)
         self.assertIn('No difference: image grid differs', html)
         self.assertIn('../plots/cycle_differences/diff_002_001.png', html)

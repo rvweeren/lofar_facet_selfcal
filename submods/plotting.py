@@ -31,8 +31,8 @@ ZOOM_PLOT_SIZE = 800
 DIRECTION_CUTOUT_DIR = os.path.join('plots', 'direction_cutouts')
 DIRECTION_CUTOUT_BEAMS = 40.0
 FACETDIRECTIONS_PICKLE = os.path.join('facet_regions', 'facetdirections.p')
-# Difference images between selfcal cycles (cycle N minus cycle N - lag), with a JSON manifest
-# (read by the HTML overview). The display range is +-CYCLE_DIFFERENCE_SIGMA times the noise of the
+# Difference images between selfcal cycles (cycle N minus cycle N - lag, and cycle N minus the first
+# cycle), with a JSON manifest (read by the HTML overview). The display range is +-CYCLE_DIFFERENCE_SIGMA times the noise of the
 # cycle-0 image, the same noise that sets the range of the image plots.
 CYCLE_DIFFERENCE_DIR = os.path.join('plots', 'cycle_differences')
 CYCLE_DIFFERENCE_LAGS = (1, 2, 5, 10)
@@ -1177,12 +1177,13 @@ def _save_diverging_png(data, pngpath, vrange, cmap=CYCLE_DIFFERENCE_CMAP, blank
 
 
 def plot_cycle_differences(images, outdir, vrange, lags=CYCLE_DIFFERENCE_LAGS, manifest_name='differences.json',
-                           frame_prefix='', cmap=CYCLE_DIFFERENCE_CMAP, max_pixels=CYCLE_DIFFERENCE_MAX_PIXELS):
+                           frame_prefix='', cmap=CYCLE_DIFFERENCE_CMAP, max_pixels=CYCLE_DIFFERENCE_MAX_PIXELS,
+                           versus_first=True):
     """
     Write difference images between self-calibration cycles and a JSON manifest.
 
     For every cycle N and lag L in ``lags`` with an image of cycle N - L, the PNG shows image N minus
-    image N - L with a symmetric colour scale (red: brighter in cycle N, blue: fainter). All PNGs share
+    image N - L (with ``versus_first`` also image N minus the image of the first cycle) with a symmetric colour scale (red: brighter in cycle N, blue: fainter). All PNGs share
     the display range, so the differences of successive cycles can be compared: they shrink as selfcal
     converges. A second PNG ("<name>-panel.png") shows the same difference with its own range,
     +-CYCLE_DIFFERENCE_PANEL_SIGMA times its robust rms, so the structure of small late differences is
@@ -1208,6 +1209,8 @@ def plot_cycle_differences(images, outdir, vrange, lags=CYCLE_DIFFERENCE_LAGS, m
         Matplotlib diverging colormap.
     max_pixels : int, optional
         Block-average larger images so neither PNG axis exceeds this size.
+    versus_first : bool, optional
+        Also difference every cycle with the first cycle in ``images``.
 
     Returns
     -------
@@ -1228,17 +1231,26 @@ def plot_cycle_differences(images, outdir, vrange, lags=CYCLE_DIFFERENCE_LAGS, m
             or manifest.get('panel_sigma') != CYCLE_DIFFERENCE_PANEL_SIGMA
             or not np.isclose(manifest.get('vmax', np.nan), vrange, rtol=1e-6, atol=0.0)):
         manifest = {'differences': {}}  # made with another display range: remake them all
+    first = min(images) if images else None
     manifest.update({'vmin': -vrange, 'vmax': vrange, 'cmap': cmap, 'unit': 'Jy/beam',
                      'panel_sigma': CYCLE_DIFFERENCE_PANEL_SIGMA, 'lags': [int(lag) for lag in lags]})
+    if versus_first and first is not None:
+        manifest['first'] = int(first)
+    else:
+        manifest.pop('first', None)
     differences = manifest['differences']
-    # entries of cycles without an image (a restarted run that has not reached them yet) are stale
+    # entries of cycles without an image (a restarted run that has not reached them yet) are stale,
+    # as are entries of a cycle step or first cycle no longer asked for
     for key in [key for key, entry in differences.items()
-                if entry.get('cycle') not in images or entry.get('reference') not in images]:
+                if entry.get('cycle') not in images or entry.get('reference') not in images
+                or (entry.get('lag') not in manifest['lags'] and entry.get('reference') != manifest.get('first'))]:
         differences.pop(key)
     for cycle in sorted(images):
-        for lag in lags:
-            reference = cycle - int(lag)
-            if reference not in images:
+        references = {cycle - int(lag) for lag in lags}
+        if versus_first and first is not None:
+            references.add(first)
+        for reference in sorted(references, reverse=True):
+            if reference >= cycle or reference not in images:
                 continue
             key = '{:03d}-{:03d}'.format(cycle, reference)
             pngname = '{}diff_{:03d}_{:03d}.png'.format(frame_prefix, cycle, reference)
@@ -1251,7 +1263,7 @@ def plot_cycle_differences(images, outdir, vrange, lags=CYCLE_DIFFERENCE_LAGS, m
             if entry.get('skipped') and entry.get('checked', 0) >= newest_input:
                 continue
             data, stats = image_difference(images[cycle], images[reference], max_pixels=max_pixels)
-            entry = {'cycle': cycle, 'reference': reference, 'lag': int(lag)}
+            entry = {'cycle': cycle, 'reference': reference, 'lag': cycle - reference}
             if data is None:
                 entry.update({'skipped': stats, 'checked': newest_input})
                 terminal_print('No difference image of cycle {} and {}: {}'.format(cycle, reference, stats))

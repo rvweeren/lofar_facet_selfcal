@@ -43,6 +43,17 @@ treeMF keys (<step>.treemf.*):
                         SLURM limit, ulimit -v, maxmem). Jobs of 1 GB or more each run in their
                         own process and are started as the memory on the node allows, re-read
                         before every start, with the peak of the finished jobs as the measure
+  readahead             'auto' (default), True or False: read the MS columns of the intervals in
+                        time order with one reader process per column, a few intervals ahead of
+                        the solve, and hand them to the worker processes through shared memory,
+                        instead of every worker process reading its own interval. 'auto': when a
+                        model column is in a storage manager without random access (Sisco, which
+                        decodes a column from its first row up to the rows asked for: a read by
+                        each worker then costs many times the solve). The solutions do not depend
+                        on it. Not for jobs of more intervals than the read-ahead holds (propagate
+                        with long chunks) and not for the rm and polalign models (no model
+                        column): there each process keeps the MS open and reads its intervals in
+                        order
   tiecore               solve the core stations (CS*) as one station (default True): they share the
                         clock and see the same ionosphere, and at long-baseline uv cuts each of
                         them alone sees only a few partners; core stations already in an
@@ -392,10 +403,12 @@ from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps,  
                                        to_intervals, viterbi)
 from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
 from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # noqa: E402
+from submods.treemf.feed import CAP_FRACTION, CAP_MAX, SlotFeed, interval_bytes  # noqa: E402
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
 from submods.treemf.h5out import (add_rotationmeasure, diagonal_pols, solution_times,  # noqa: E402
                                   write_h5parm, write_h5parm_phase, write_h5parm_phasediff)
-from submods.treemf.msio import MsInfo, SnrTable, read_slots  # noqa: E402
+from submods.treemf.msio import (SEQUENTIAL_STMANS, MsInfo, SnrTable, close_ms,  # noqa: E402
+                                 raw_reduced, read_slots)
 try:
     from submods.runtime_utils import allocated_cpu_count  # noqa: E402
 except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python step
@@ -422,7 +435,7 @@ MODELS = {"tec+phase+delay": (True, True, True), "tec+phase": (True, True, False
           "rm": (True, False, False), "rm+phase": (True, True, False),
           "polalign": (False, False, True), "polalign+phase": (False, True, True)}
 POLALIGN_DELAYMAX = 10.0  # ns: default delay bound of the polalign models
-TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
+TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, readahead="auto", delaymax=70.0, delaysigma=None, tecmax=4.0, tecprior="geometric",
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
@@ -457,9 +470,11 @@ G = {}
 
 # Memory of a worker process, for the number of processes run at the same time. Measured peak
 # resident memory of one solution interval (HBA, 62 antennas, 240 channels, 4 correlations, 1 and
-# 13 directions, intervals of 4 and 16 slots): per direction about 13.5 MB per antenna plus about
-# 140 bytes per visibility (row x channel) of the interval, plus the parent process. Used until a
-# worker has reported its measured peak.
+# 13 directions, intervals of 4 and 16 slots, Sisco model columns): per direction about 13.5 MB
+# per antenna, the decoder of a Sisco model column that a process reads itself (none with the
+# read-ahead, where the reader processes hold them), plus about 140 bytes per visibility (row x
+# channel) of the interval, plus the parent process. Used until a worker has reported its measured
+# peak.
 MEM_BYTES_PER_ANT = 15e6
 MEM_BYTES_PER_VIS = 160
 # fraction of the memory available on the node that the worker processes may use together
@@ -512,13 +527,19 @@ def worker_memory(label):
     measured = G.get("worker_peak", {}).get(label.split(" (")[0])
     if measured:
         return int(1.1 * measured), "measured"
+    return estimated_memory(), "estimated"
+
+
+def estimated_memory():
+    """worker_memory's estimate from the largest interval (bytes)."""
     c, S = G["c"], G["S"]
     tm = c["treemf"]
     npol = 2 if tm.get("fr", "none") != "none" else 1
     ndir = max(1, c.get("ndir", 1))
-    est = _own_rss() + ndir * npol * (MEM_BYTES_PER_ANT * S.get("nant", 1)
+    per_ant = 0.0 if G.get("feed_active") else MEM_BYTES_PER_ANT
+    est = _own_rss() + ndir * npol * (per_ant * S.get("nant", 1)
                                       + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
-    return int(est), "estimated"
+    return int(est)
 
 
 def pool_size(njobs, label):
@@ -579,7 +600,67 @@ def _proc_rss(pid):
     return 0
 
 
-def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
+def readahead_wanted():
+    """Whether the passes over the intervals use the read-ahead (treemf.readahead; feed.SlotFeed)."""
+    c, S = G["c"], G["S"]
+    tm, info = c["treemf"], S["info"]
+    if tm["readahead"] is False or tm["kind"] != "tec" or not info.sorted:
+        return False
+    if tm["readahead"] is True:
+        return True
+    cols = c["modelcolumns"] if c["ndir"] > 1 else [c["modelcolumn"]]
+    return any(info.stman.get(col) in SEQUENTIAL_STMANS for col in cols)
+
+
+def make_feed(needs, label):
+    """
+    The read-ahead (feed.SlotFeed, not started) for jobs that read the solution intervals
+    `needs` (a list per job, in job order), or None: not wanted (readahead_wanted), or a job
+    reads more intervals than the read-ahead holds (CAP_MAX, and CAP_FRACTION of the memory
+    available).
+    """
+    if not readahead_wanted():
+        return None
+    c, S = G["c"], G["S"]
+    tm, info = c["treemf"], S["info"]
+    order = [i for iv in needs for i in iv]
+    if len(order) < 2 or len(set(order)) != len(order):
+        return None
+    cols = c["modelcolumns"] if c["ndir"] > 1 else [c["modelcolumn"]]
+    reduce = raw_reduced(None, tm["fr"] != "none")
+    per = interval_bytes(info, S["solint"], len(cols), reduce)
+    avail, _ = _available_memory(tm["maxmem"])
+    cap = CAP_MAX if avail is None else int(CAP_FRACTION * avail // max(per, 1))
+    cap = min(max(cap, 2), CAP_MAX, len(order))
+    if max(len(iv) for iv in needs) > cap:
+        return None
+    key = label.split(" (")[0]
+    if key not in G.setdefault("feed_reported", set()):
+        G["feed_reported"].add(key)
+        print(f"read-ahead ({label}): {len(cols) + 1} reader processes (one per column), {cap} intervals "
+              f"of {per / 1e6:.0f} MB ahead of the solve", flush=True)
+    return SlotFeed(info, S["solint"], order, c["datacolumn"], cols, c["weightcolumn"], reduce, cap)
+
+
+def read_interval(i, modelcolumn, **kw):
+    """
+    msio.read_slots of solution interval i with the run's data and weight columns and uv cuts
+    (kw: its other arguments), on the columns from the read-ahead when it holds the interval.
+    """
+    c, S = G["c"], G["S"]
+    info, solint = S["info"], S["solint"]
+    s0 = i * solint
+    feed, raw = G.get("feed"), None
+    if feed is not None:
+        cols = list(modelcolumn) if isinstance(modelcolumn, (list, tuple)) else [modelcolumn]
+        raw = feed.take(i, c["datacolumn"], cols, c["weightcolumn"],
+                        raw_reduced(kw.get("pdiff"), kw.get("fr", False)))
+    return read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], modelcolumn,
+                      c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], raw=raw,
+                      **kw)
+
+
+def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=None):
     """
     parallel_map for jobs of MEM_FRESH_BYTES or more: every job in its own forked process, at
     most nmax at a time. A job is started only when (1) the running jobs (each its expected peak
@@ -592,6 +673,9 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
     more than was available at the start, the job started last is stopped and run again later,
     with fewer jobs at a time. A job killed by the system (out of memory) is run again once, with
     fewer jobs at a time; a second kill is an error.
+    With a read-ahead (feed, a SlotFeed; needs: the solution intervals each job reads) a job is
+    started when its intervals have been read; the memory of the readers and of the read-ahead
+    counts as that of the running jobs.
     """
     import queue
     c = G["c"]
@@ -607,13 +691,18 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
     running, order, done, killed = {}, [], {}, {}
     nout, most, limit = 0, 0, nmax
     try:
+        if feed is not None:
+            feed.start(q, ctx)
         while pending or running:
             while pending and len(running) < limit:
+                if feed is not None and not feed.ready(needs[pending[-1]]):
+                    break
                 if running and budget is not None:
                     rss = [_proc_rss(p.pid) for p in running.values()]
                     # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
                     # memory of the running jobs; the memory available now covers other programs
-                    if sum(max(expected, r) for r in rss) + expected > budget:
+                    if sum(max(expected, r) for r in rss) + expected + (
+                            0 if feed is None else feed.memory()) > budget:
                         break
                     avail, _ = _available_memory(maxmem)
                     growth = sum(max(0, expected - r) for r in rss)
@@ -625,9 +714,16 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
                 running[idx] = p
                 order.append(idx)
                 most = max(most, len(running))
+            if feed is not None and feed.dead() and G.get("feed_active"):
+                # the worker processes read the MS themselves from here on: their memory is that
+                # of a run without the read-ahead
+                G["feed_active"] = False
+                expected = max(expected, estimated_memory())
             try:
-                idx, ok, res, rss = q.get(timeout=1.0)
+                msg = q.get(timeout=1.0)
             except queue.Empty:
+                if feed is not None:
+                    feed.check()
                 for idx, p in list(running.items()):
                     if p.exitcode is None or p.exitcode == 0:
                         continue  # running, or finished with its result still on the way
@@ -657,6 +753,15 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
                         print(f"WARNING: memory ({label}): {avail / 1e9:.1f} GB left; stopped a job to run it "
                               f"again later, at most {limit} at a time", flush=True)
                 continue
+            if isinstance(msg[0], str):  # from the read-ahead
+                if msg[0] == "feed":
+                    feed.delivered(msg[1], msg[2])
+                else:
+                    feed.fail(msg[1])
+                continue
+            idx, ok, res, rss = msg
+            if feed is not None:
+                feed.release(needs[idx])
             p = running.pop(idx)
             order.remove(idx)
             p.join()
@@ -675,12 +780,14 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
         for p in running.values():
             p.terminate()
             p.join()
+        if feed is not None:
+            feed.close()
         q.close()
     print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process, at most {most} at a time",
           flush=True)
 
 
-def parallel_map(fun, jobs, label, ordered=False, chunksize=1):
+def parallel_map(fun, jobs, label, ordered=False, chunksize=1, intervals=None):
     """
     fun(job) for every job, in worker processes (forked, so fun and the data in G are shared),
     as many as pool_size allows: yields the results (in job order with ordered, else as they
@@ -688,19 +795,33 @@ def parallel_map(fun, jobs, label, ordered=False, chunksize=1):
     with one process), so the memory of a job is returned before the next starts, and jobs are
     started as the memory on the node allows (_scheduled_map). Records the largest peak memory
     per process under label.
+    intervals: job -> the solution intervals whose data fun(job) reads through read_interval
+    (None: not known). Their columns then come from the read-ahead where that is used (make_feed),
+    with every job in its own process.
     """
     jobs = list(jobs)
+    chunks = [jobs[k:k + chunksize] for k in range(0, len(jobs), chunksize)]
+    feed, needs = None, None
+    if intervals is not None and len(jobs) > 1:
+        needs = [[int(i) for j in chunk for i in intervals(j)] for chunk in chunks]
+        feed = make_feed(needs, label)
+    G["feed_active"] = feed is not None
     nproc, per = pool_size(len(jobs), label)
-    fresh = per >= MEM_FRESH_BYTES
+    fresh = per >= MEM_FRESH_BYTES or feed is not None
     if len(jobs) == 0 or (nproc <= 1 and (len(jobs) == 1 or not fresh)):
         for j in jobs:
             yield fun(j)
         return
+    close_ms()  # the worker and reader processes open the MS themselves
     if fresh:
-        chunks = [jobs[k:k + chunksize] for k in range(0, len(jobs), chunksize)]
         nmax = max(1, min(G["c"]["nproc"], len(chunks)))
-        for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], chunks, label, nmax, per, ordered):
-            yield from out
+        G["feed"] = feed
+        try:
+            for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], chunks, label, nmax, per,
+                                      ordered, feed, needs):
+                yield from out
+        finally:
+            G["feed"] = None
         return
     G["pool_fun"] = fun
     peak = G.setdefault("worker_peak", {})
@@ -800,6 +921,7 @@ def configure(kv):
     if tm["nfft"] is not None and tm["nfft"] < 2:
         raise ValueError("treemf.nfft must be at least 2")
     tm["propagate"] = as_bool(tm["propagate"])
+    tm["readahead"] = "auto" if str(tm["readahead"]).strip().lower() == "auto" else as_bool(tm["readahead"])
     tm["tiecore"] = as_bool(tm["tiecore"])
     tm["pdiffmodel"] = as_bool(tm["pdiffmodel"])
     tm["pdifflag"] = as_bool(tm["pdifflag"])
@@ -1190,12 +1312,10 @@ def prepare(i):
     s0 = i * solint
     rm = tm["kind"] == "rm"
     pd = tm["kind"] in ("rm", "polalign")  # phase-difference data
-    slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], c["modelcolumn"],
-                       c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"],
-                       pdiff=tm["pdiffamp"] if pd else None,
-                       pdiff_source="xxyy" if tm["kind"] == "polalign" else tm["pdiffsource"],
-                       pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none", snrtab=G.get("snrtab"),
-                       pdiff_lag=tm["pdifflag"])
+    slots = read_interval(i, c["modelcolumn"], pdiff=tm["pdiffamp"] if pd else None,
+                          pdiff_source="xxyy" if tm["kind"] == "polalign" else tm["pdiffsource"],
+                          pdiff_model=tm["pdiffmodel"], fr=tm["fr"] != "none", snrtab=G.get("snrtab"),
+                          pdiff_lag=tm["pdifflag"])
     slots += [None] * (solint - len(slots))
     if G.get("bp") is not None:
         bpmod.apply(slots, G["bp"])
@@ -1453,8 +1573,7 @@ def dd_problem(i, prev):
     ndir, nsubs = c["ndir"], c["nsubs"]
     s0 = i * solint
     fr = tm["fr"] != "none"
-    slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], c["modelcolumns"],
-                       c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], fr=fr)
+    slots = read_interval(i, c["modelcolumns"], fr=fr)
     slots += [None] * (solint - len(slots))
     if G.get("bp") is not None:
         bpmod.apply(slots, G["bp"])
@@ -1759,7 +1878,8 @@ def c3_track(t_start):
     tm, nint = c["treemf"], S["nint"]
     grid = c3_grid(tm)
     prof = np.full((nint, len(grid)), np.nan)
-    for k, (i, p) in enumerate(parallel_map(c3_profile_interval, range(nint), "C3 profiles")):
+    for k, (i, p) in enumerate(parallel_map(c3_profile_interval, range(nint), "C3 profiles",
+                                             intervals=lambda i: [i])):
         if p is not None:
             prof[i] = p
         if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
@@ -2158,7 +2278,7 @@ def fr_map_intervals(fun, label, t_start):
     """fun(i) -> (i, value) over all intervals, in parallel: list of values (None without)."""
     c, nint = G["c"], G["S"]["nint"]
     out = [None] * nint
-    for k, (i, v) in enumerate(parallel_map(fun, range(nint), label)):
+    for k, (i, v) in enumerate(parallel_map(fun, range(nint), label, intervals=lambda i: [i])):
         out[i] = v
         if (k + 1) % max(1, nint // 10) == 0 or k + 1 == nint:
             print(f"  {k + 1}/{nint} {label} done ({time.time() - t_start:.0f} s)", flush=True)
@@ -2406,7 +2526,7 @@ def run_intervals(intervals, t_start, label="intervals"):
     else:
         jobs = [[i] for i in intervals]
     results = {}
-    for res in parallel_map(solve_chunk, jobs, "solve"):
+    for res in parallel_map(solve_chunk, jobs, "solve", intervals=lambda job: job):
         results.update(dict(res))
         done = len(results)
         if done % max(1, n // 10) == 0 or done == n:
@@ -2416,15 +2536,12 @@ def run_intervals(intervals, t_start, label="intervals"):
 
 def bandpass_chunk(intervals):
     """Sums of the amplitude-template measurement over the given intervals (bandpass=measure)."""
-    c, S = G["c"], G["S"]
-    info, solint, tm = S["info"], S["solint"], c["treemf"]
+    c = G["c"]
+    tm = c["treemf"]
     acc = None
     for i in intervals:
-        s0 = i * solint
-        slots = read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"],
-                           c["modelcolumns"] if c["ndir"] > 1 else c["modelcolumn"],
-                           c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"],
-                           fr=tm["fr"] != "none")
+        slots = read_interval(i, c["modelcolumns"] if c["ndir"] > 1 else c["modelcolumn"],
+                              fr=tm["fr"] != "none")
         nh = next((1 if sl["d"].ndim == 2 else sl["d"].shape[0] for sl in slots if sl is not None), None)
         if nh is None:
             continue
@@ -2481,8 +2598,11 @@ def measure_bandpass(t_start):
     nchunk = max(1, min(c["nproc"], nint))
     edges = np.linspace(0, nint, nchunk + 1).astype(int)
     jobs = [list(range(edges[j], edges[j + 1])) for j in range(nchunk) if edges[j + 1] > edges[j]]
+    if readahead_wanted():
+        jobs = [[i] for i in range(nint)]  # the intervals in time order, as the read-ahead reads
     acc = None
-    for part in parallel_map(bandpass_chunk, jobs, "bandpass"):
+    # in job order: the sums then do not depend on which process finishes first
+    for part in parallel_map(bandpass_chunk, jobs, "bandpass", ordered=True, intervals=lambda job: job):
         if part is not None:
             acc = bpmod.merge(acc, part)
     if acc is None:
@@ -2513,7 +2633,8 @@ def delay_track(t_start):
                        tm["delaytrack_nperm"], nshort=0 if short_of is None else int(short_of.max()) + 1)
     # in the order of the intervals: the reference kept and the shifts of the permutation test
     # then do not depend on which process finishes first
-    res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2)
+    res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2,
+                       intervals=lambda i: [i])
     # maps relative to different references cannot be stacked: keep the first reference's
     ref0, nskip = None, 0
     for i, ref, maps, lp in res:

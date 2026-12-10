@@ -187,6 +187,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_bandpass.py
 
+      - name: Test treeMF MS reader and read-ahead of the MS columns
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_readahead.py
+
       - name: Test merging of rotationmeasure solutions and full-Jones facet solutions
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
