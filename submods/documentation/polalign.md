@@ -54,11 +54,13 @@ imaging.
 
 ## Solution interval
 
-The `--solint-list` entry of `polalign` sets the time interval of the RM solutions. A solve on an
-interval is equivalent to imaging Stokes Q and U from the data of that interval alone and fitting
-`psi0 + RM lambda^2` to the polarised sources in it (with `psi0` shared by all intervals of an MS).
-The interval therefore needs enough polarised flux within the model radius for a well-determined
-rotation, and it should be short compared with the time over which the ionospheric RM changes.
+The `--solint-list` entry of `polalign` sets the time interval of the RM solutions. The Q/U model
+is one image of the full time range (see [Processing](#processing)); the intervals are not imaged
+separately. The solve fits the rotation per interval in the visibilities, against that model, with
+`psi0` shared by all intervals of an MS. The S/N of one interval is that of Q/U images made from the
+data of that interval alone. The interval therefore needs enough polarised flux within the model
+radius for a well-determined rotation, and it should be short compared with the time over which the
+ionospheric RM changes.
 
 - MeerKAT L-band, a field with several polarised sources: 10–30 minutes.
 - LOFAR long baselines, with typically a single polarised source as the alignment source: up to the
