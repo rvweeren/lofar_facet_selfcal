@@ -1,0 +1,349 @@
+# Polarisation-angle alignment between observations (soltype `polalign`)
+
+Soltype `polalign` puts several observations of one field in the same polarisation-angle frame,
+for joint Stokes Q and U imaging, and removes the change of the polarisation angle during an
+observation, also when there is only one (see [One observation](#one-observation)). Per Measurement Set it solves for a rotation of the polarisation
+angle that is the same for all antennas:
+
+    beta(t, nu) = psi0 + RM(t) lambda^2
+
+with one angle offset `psi0` per observation and one rotation measure `RM` per solution interval.
+An observation can be split over several MSs (per scan, or in frequency); these MSs form a group with
+one `psi0` (see [Observations split over several MSs](#observations-split-over-several-mss)). With
+`--polalign-psi0-solint`, `psi0` gets its own, longer solution interval. The rotation describes the
+Faraday rotation of the ionosphere, which differs between observations and changes within one, and
+any angle offset left by the calibration. The model is a Stokes Q/U image of the
+field made by facetselfcal. The solutions are merged into the h5parm of the cycle and applied to
+`CORRECTED_DATA`, like those of the other soltypes.
+
+## Usage
+
+`polalign` is the last entry of `--soltype-list`. It starts after the Stokes I calibration has
+converged, for example:
+
+```bash
+facetselfcal.py --soltype-list "['scalarphase','scalarcomplexgain','polalign']" \
+    --solint-list "['1min','20min','10min']" --nchan-list "[1,1,1]" \
+    --soltypecycles-list "[0,2,3]" --smoothnessconstraint-list "[10.0,50.0,0.0]" \
+    obs1.ms obs2.ms obs3.ms
+```
+
+The Q/U model is imaged from the data column of the Stokes I imaging, which holds the corrections
+of the previous cycles; a start in cycle 0 images data without self-calibration. One `polalign`
+cycle aligns all MSs with the frame of one observation (the model of the first `polalign` cycle
+comes from one group, see [Processing](#processing)). The next cycle images all MSs together, with
+more S/N, and refines the alignment, so run at least two cycles with `polalign`. The json file and
+the report show the solutions per cycle: they converge when the next cycle no longer changes them
+beyond their errors.
+
+## Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--polalign-reference` | `mean` | Absolute frame: `mean` or the name of one MS (its group is the reference). See [Absolute frame](#absolute-frame). |
+| `--polalign-groups` | `auto` | Which MSs belong to one observation and share `psi0`: `auto`, `ms` (every MS separately) or one label per MS, e.g. `"[0,0,0,1,1]"`. See [Observations split over several MSs](#observations-split-over-several-mss). |
+| `--polalign-psi0-solint` | None | Solution interval of `psi0`, in minutes or with a unit (`60min`, `1h`); None gives one `psi0` per group. See [Angle-offset interval](#angle-offset-interval). |
+| `--polalign-radius-hpbw` | 0.3 | Radius around the phase centre within which the Q/U model is kept, in units of the half-power beam width (HPBW) of the primary beam. See [Model radius and region](#model-radius-and-region). |
+| `--polalign-radius` | None | The same radius in degrees. Cannot be combined with `--polalign-radius-hpbw`. |
+| `--polalign-region` | None | DS9 region file; only the Q/U model inside it is kept. |
+| `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. |
+| `--polalign-phimax` | 100 | Largest \|Faraday depth\| (rad/m²) of the polarised sources the Q/U model represents; sets the number of model channels. See [Model channels](#model-channels). |
+| `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. See [Number of model channels per band](#number-of-model-channels-per-band). |
+
+Entries of the per-soltype lists for `polalign`:
+
+| Option | Use for `polalign` |
+| --- | --- |
+| `--solint-list` | Time interval of the RM solutions. See [Solution interval](#solution-interval). |
+| `--nchan-list` | Number of channels combined per cell of the fit. The frequency dependence is always `psi0 + RM lambda^2`. |
+| `--soltypecycles-list` | First cycle of the `polalign` solve. |
+| `--smoothnessconstraint-list` | Not used. |
+
+The Q/U model imaging uses `--imsize`, `--pixelscale`, `--robust`, `--niter`, `--uvminim` and
+`--uvmaxim` of the Stokes I imaging. It uses multiscale CLEAN in the cycles in which the Stokes I
+imaging does (`--multiscale`, `--multiscale-start`), with `--multiscalescalebias` and at most 4
+scales (`--multiscalemaxscales` when smaller): the large scales of a polarised model are poorly
+constrained. It also takes `--paralleldeconvolution` and `--parallelgridding` from the Stokes I
+imaging.
+
+## Solution interval
+
+The `--solint-list` entry of `polalign` sets the time interval of the RM solutions. The Q/U model
+is one image of the full time range (see [Processing](#processing)); the intervals are not imaged
+separately. The solve fits the rotation per interval in the visibilities, against that model, with
+`psi0` shared by all intervals of a group (or of a `psi0` interval). The S/N of one interval is that of Q/U images made from the
+data of that interval alone. The interval therefore needs enough polarised flux within the model
+radius for a well-determined rotation, and it should be short compared with the time over which the
+ionospheric RM changes.
+
+- MeerKAT L-band, a field with several polarised sources: 10–30 minutes.
+- LOFAR long baselines, with typically a single polarised source as the alignment source: up to the
+  full observation, which gives one `psi0` and one RM per observation. With a very bright polarised
+  source the interval can be shorter than the observation.
+
+The RM errors in the json file and the report show whether an interval is long enough: when they are
+comparable to the RM changes between intervals, lengthen the interval.
+
+## Observations split over several MSs
+
+The MSs of one observation share its calibration, so they share `psi0`; the MSs of one group are
+fitted together. `--polalign-groups auto` puts MSs in one group when the first row of their
+`OBSERVATION` table has the same telescope, project, observer and schedule (and, for LOFAR, the same
+observation ID) and their data are at most 6 hours apart. With `ms` every MS is its own group; a list
+with one label per MS (in the order of the MSs on the command line) sets the groups directly. The log
+lists the groups at the start of every `polalign` solve.
+
+The RM is solved per solution interval of each MS: intervals never span the gap between two MSs, so
+an MS shorter than the solution interval gets one RM of its own. MSs of a group that cover the same
+time (an observation split in frequency) share the RM of each interval, because they see the same
+ionosphere at the same time; their intervals are matched by time. Solved separately, each band of a
+frequency-split observation would only constrain RM modulo π/λ², and `psi0` and RM of a short or
+narrow-band MS would be poorly separated.
+
+Fitting a group gives the same solutions as fitting one MS that holds all of its data, provided the
+solution intervals coincide.
+
+## Angle-offset interval
+
+`psi0` is constant per group by default. An angle offset that changes during the observation (for
+example from a calibration error that depends on the parallactic angle) is then partly absorbed in
+the RM: a change of `psi0` by d becomes an RM change of about d divided by the mean λ² of the band,
+with an error that grows towards the band edges. With `--polalign-psi0-solint` each group is split
+into intervals of about this length, with equal amounts of data, each with its own `psi0`; the RM
+intervals stay as set by `--solint-list`.
+
+Within one RM interval `psi0` and RM are strongly correlated (`psi0` is the angle extrapolated to
+λ² = 0), so the `psi0` interval should contain several RM intervals. A free `psi0` also absorbs any
+frequency-independent rotation of the data relative to the model in that interval; with little
+polarised flux, keep one `psi0` per group. The `psi0` panel of the solution plot and the `psi0`
+range in the report show the drift.
+
+## One observation
+
+`polalign` also works with a single observation (one MS, or one group). The Q/U model is then the
+image of all its data, the solve measures the rotation of every solution interval relative to that
+time average, and the absolute frame (see [Absolute frame](#absolute-frame)) sets the angle offset
+and the time-averaged RM of the observation to zero. What is applied is the change of the RM during
+the observation, `RM(t)` minus its time average, and with `--polalign-psi0-solint` the drift of the
+angle offset around its mean.
+
+A changing ionospheric RM rotates the polarisation angle during the observation, so Q and U from
+different times partly cancel in an image of the full observation. This depolarisation grows with
+λ² and with the RM change. After the correction all solution intervals are in the frame of the time
+average, which restores the polarised flux. The time-averaged ionospheric RM and the mean angle
+offset stay in the data: the absolute angle needs a correction of the ionospheric RM or a
+polarisation calibrator. Changes faster than the solution interval stay as well.
+
+The model of the first `polalign` cycle comes from data that are not yet corrected, so it is
+somewhat depolarised itself. That lowers the S/N of the solve but does not bias it; the model of the
+next cycle comes from corrected data. A solution interval shorter than the observation is needed:
+with one interval for the whole observation there is nothing to correct, and the run stops at the
+start (see [Requirements](#requirements)).
+
+## Requirements
+
+Checked at the start of the run:
+
+- `polalign` occurs once in `--soltype-list`, as the last entry;
+- direction-independent calibration: no `--DDE`;
+- no `--stack`, `--docircular` or `--dolinear`;
+- all four correlations in every MS, linear (XX, XY, YX, YY) or circular (RR, RL, LR, LL);
+- data in the sky frame (leakage and cross-hand phase calibrated, parallactic angle corrected). For
+  MSs with the keyword `MEERKATCAL_FRAME` (made by `--meerkatcal`) its value must be `sky`.
+- more than one group, or more than one RM solution interval: with one group that gives a single
+  RM (one interval per MS, and MSs that cover the same time) the absolute frame sets the angle offset
+  and the RM to zero, so the solutions would not change the data.
+
+## Processing
+
+Each cycle in which `polalign` is solved processes all MSs together:
+
+1. **Q/U model.** WSClean images Stokes Q and U (`-pol QU -join-polarizations -join-channels
+   -squared-channel-joining -fit-rm`) on one channel grid for all MSs (see
+   [Model channels](#model-channels)). With `-fit-rm` the spectrum of each CLEAN component is a
+   Faraday-thin λ² sinusoid. WSClean's `-rm-deconvolution` (peak finding in Faraday depth) is not
+   used: in WSClean 3.8 it restarts the minor loop from an outdated residual after the auto-mask
+   threshold is reached, so CLEAN components are subtracted twice, and it does not finish with
+   multiscale CLEAN and parallel deconvolution together.
+   - The first `polalign` cycle images one group, the MSs of one observation: the group of the
+     `--polalign-reference` MS, or of the first MS with `mean`. Imaging MSs of different, not yet
+     aligned observations together would mix their angles and depolarise the model.
+   - Later cycles image all MSs, from the data column of the Stokes I imaging. That column contains
+     the alignment of the previous cycle.
+
+   The model is not corrected for the primary beam and is predicted without it.
+2. **Model selection.** Model pixels outside the radius and/or region are set to zero (see
+   [Model radius and region](#model-radius-and-region)), and so are pixels without a model (an
+   output channel without unflagged data).
+3. **Predict.** The Q/U model, with zero Stokes I and V, is predicted into the scratch column
+   `MODEL_POLALIGN` of each MS. This column is corrupted with the solutions solved earlier in the
+   same cycle, as the model of the other soltypes is. When the run compresses its model columns
+   with Sisco (`--modelstoragemanager`), `MODEL_POLALIGN` is stored with Sisco in its full mode
+   (all four correlations; the Stokes I and diagonal modes would drop the polarised signal).
+   Sisco is lossless, so the solutions do not change; the column takes several times less disk
+   space, and the predict, the corruption and the solve take somewhat longer.
+4. **Solve.** The PolAlign DP3 step (`submods/polalign.py`) compares `DATA` with `MODEL_POLALIGN`
+   and collects, per solution cell, the sums of the least-squares fit of the rotation
+   (`submods/polalign_fit.py`). The data pass through unchanged. Channels outside the frequency
+   range of the imaged MSs are left out: there the predict extends the outermost model channel,
+   which is wrong for sources with a large intrinsic RM. The solutions at those frequencies follow
+   from the fitted `psi0 + RM lambda^2`. The scratch column is removed after the solve.
+5. **Fit.** For each group, `psi0` and `RM(t)` are fitted to the sums of its MSs (see [Fit](#fit)).
+   A solution interval without enough data gets an RM (and `psi0`) interpolated in time from its
+   neighbours.
+6. **Frame and output.** The absolute frame is fixed over all groups (see
+   [Absolute frame](#absolute-frame)) and one h5parm per MS is written: a `rotation000` table for a
+   linear MS, a `phase000` table with RR = +beta and LL = −beta for a circular MS.
+   The solution of an interval is written at the centre of its time slots, and the intervals differ
+   in length by at most one slot, so DP3 applycal (nearest in time) applies each solution to the
+   slots it was solved on. The h5parm is merged with those of the other soltypes on the time grid of
+   the MS, or with `--reduce-h5size` on the times of that grid where the solutions change, which
+   gives every slot the same solutions; the merged rotation keeps every MS channel.
+
+## Fit
+
+The fit maximises the least-squares objective of all visibilities of a group over `psi0` (one per
+group, or one per `psi0` interval) and `RM(t)` (one per solution interval), starting from a grid
+search in RM over ±`--polalign-rmmax`.
+
+**Robust weighting.** The frequency blocks of the solve are combined into 24 groups of equal width in
+frequency. For every (interval, group) the angle residual with respect to `psi0 + RM(t) lambda^2` is
+divided by its expected noise. Groups far from the fit are down-weighted with Tukey's biweight (cut-off
+4.685 times the robust scatter of all standardised residuals) and the fit is repeated, up to five
+times. This removes RFI that affects part of the band in some intervals, and frequency ranges whose
+angle does not follow `psi0 + RM lambda^2` (for example from a different calibration of the
+observations in that range). With Gaussian noise alone about 10% of the weight is removed.
+
+**Uncertainties.** The uncertainties follow from the noise of the visibilities, raised by the
+scatter of the group residuals when it exceeds that noise: per interval for `RM(t)`, over the
+intervals of each `psi0` for `psi0`. The factor (the error scale) is 1 when `psi0 + RM lambda^2` describes the data
+down to the noise; well above 1 means structure in frequency that the model does not describe, which
+then enters the uncertainties.
+
+## Model channels
+
+The output channels of the Q/U model are equally spaced in λ² over the frequency range of all MSs,
+so MSs with different channel layouts get the same model channels. Their number is
+
+    n = ceil(2 * phimax * (lambda^2_max - lambda^2_min))
+
+with `phimax` from `--polalign-phimax`, at most the largest number of channels of one MS (the MS
+channels set the Faraday depths the data themselves represent). In a channel of this width a source
+at Faraday depth `phimax` depolarises by 4%. The width of the model channels does not bias the
+fitted rotation; it lowers the S/N of the solve for sources at larger Faraday depths. The number of
+channels is proportional to the λ² span, so it grows quickly towards low frequencies; at low
+frequencies it is usually set by the number of MS channels.
+
+WSClean needs data of every imaged MS in every output channel, so a channel without data of one MS
+(at the band edges of an MS with a smaller band, or in a gap between bands) is merged with a
+neighbour.
+
+### Number of model channels per band
+
+The number of channels follows from the frequency range of the MSs alone. For common bands with the
+default `--polalign-phimax 100` (n for `--polalign-phimax 20` in brackets), before the cap at the MS
+channel count and before merging channels without data:
+
+| Telescope and band | Frequency range (MHz) | λ² span (m²) | n, `phimax` 100 (20) |
+|---|---|---|---|
+| MeerKAT UHF | 544–1088 | 0.228 | 46 (10) |
+| MeerKAT L | 856–1712 | 0.092 | 19 (4) |
+| MeerKAT S, one 875 MHz sub-band | 1750–2625 (S0) to 2625–3500 (S4) | 0.016–0.006 | 4–2 (1) |
+| VLA P | 224–480 | 1.40 | 281 (57) |
+| VLA L | 1000–2000 | 0.067 | 14 (3) |
+| VLA S | 2000–4000 | 0.017 | 4 (1) |
+| VLA C and higher | 4000–8000 | 0.004 | 1 (1) |
+| ATCA 16 cm | 1100–3100 | 0.065 | 13 (3) |
+| uGMRT band 2 | 120–250 | 4.80 | 961 (193) |
+| uGMRT band 3 | 250–500 | 1.08 | 216 (44) |
+| uGMRT band 4 | 550–850 | 0.173 | 35 (7) |
+| uGMRT band 5 | 1050–1450 | 0.039 | 8 (2) |
+| LOFAR HBA | 120–168 | 3.06 | 612 (123) |
+| LOFAR HBA | 110–190 | 4.94 | 988 (198) |
+| LOFAR LBA | 42–66 | 30.3 | 6064 (1213) |
+
+A narrower band in the MSs gives proportionally fewer channels (the λ² span of the band sets n).
+
+- **Centimetre bands** (MeerKAT L and S, VLA L and higher, ATCA, uGMRT band 5): a few to about
+  20 channels. With one channel the model is a single Q/U image without a spectrum (`-fit-rm`
+  needs several channels): the polarisation angle of a source at `phimax` changes by at most
+  0.5 rad over the band.
+- **Decimetre bands** (MeerKAT UHF, uGMRT band 4): tens of channels.
+- **Metre bands** (LOFAR HBA, VLA P, uGMRT bands 2 and 3): hundreds of channels at the default
+  `phimax`, often more than the MS has after averaging, so the number of MS channels sets it.
+- **LOFAR LBA**: thousands of channels at the default `phimax`; the number of MS channels sets it.
+
+WSClean keeps Q and U images for every output channel, so memory use and deconvolution time grow
+with n × the number of image pixels. When that is too much, use a lower `--polalign-phimax` or
+set the number directly with `--polalign-channelsout`. `phimax` only has to exceed the |RM| of the
+polarised sources that carry the solve; for a field with one polarised source (LOFAR long
+baselines, for example), that is the |RM| of that source: for a source at
+|RM| = 20 rad/m², `--polalign-phimax 30` gives 184 channels over 120–168 MHz. A source above
+`phimax` stays in the model, but depolarises within the model channels and adds little to the
+solve.
+
+## Model radius and region
+
+Away from the pointing centre the primary beam adds instrumental polarisation that depends on the
+parallactic angle, so it differs between observations. A rotation common to all antennas cannot
+correct it, and sources with much of it pull the solution. Such sources are left out of the model.
+They stay in the data, where they add noise to the solve but no bias.
+
+The model is kept:
+
+| Options given | Model kept |
+| --- | --- |
+| none | within 0.3 HPBW |
+| `--polalign-radius-hpbw` or `--polalign-radius` | within that radius |
+| `--polalign-region` only | inside the region |
+| `--polalign-region` and a radius option | inside the region and within the radius |
+
+The instrumental polarisation grows with the distance from the centre in units of the HPBW, so a
+radius in HPBW suits every band and telescope. The HPBW is the approximate primary-beam width that
+facetselfcal uses for MeerKAT, the VLA, the GMRT and ASKAP, at the central frequency of each MS;
+with several MSs the smallest is used. Other telescopes get an HPBW of 1 degree: give
+`--polalign-radius` in degrees for them. A larger radius gives more polarised flux (more S/N) and
+more instrumental polarisation in the model.
+
+## Absolute frame
+
+The solve measures the rotation of each MS relative to the model. A rotation
+`psi_c + RM_c lambda^2` of all MSs and the model together leaves the fit unchanged, so the data do
+not determine it. `--polalign-reference` sets it:
+
+- `mean`: the error-weighted mean of the angle offsets, and of the time-averaged RMs, of all groups
+  is zero.
+- the name of one MS: the angle offset and the time-averaged RM of its group are zero.
+
+With `psi0` intervals, the angle offset of a group is the error-weighted mean over its intervals.
+Every MS is solved, the reference included, so the RM variations within each observation are
+removed. The time-averaged ionospheric RM of the reference (or the mean over all groups) stays in the
+data: polalign aligns the observations with each other, not with the absolute sky frame. When the
+absolute polarisation angle of one observation is known to be right (for example from its
+polarisation calibrator), that observation is the natural reference.
+
+## Output
+
+| File | Content |
+| --- | --- |
+| `polalign/polalign_model_selfcalcycleNNN-*` | Q/U model images (Stokes I and V zero). |
+| `polalign/polalign_selfcalcycleNNN.json` | Frame offsets, the `psi0` interval (`psi0_solint_s`) and, per MS: its `group`, `psi0` and its error (the mean over its `psi0` intervals), `psi0` per solution interval (`psi0_t_deg`, `psi0_err_t_deg`) and the number of `psi0` intervals of its group (`n_psi0`), the time-averaged RM and its error, the RM and its error per interval, the error scales (`err_scale_psi0`, `err_scale` per interval), the fraction of the weight removed by the robust fit (`downweighted`), and the χ² of the fit relative to a free angle per cell. Per group (`groups`): its MSs, `psi0` per `psi0` interval and their mean, and the time-averaged RM. The log shows the groups, `psi0` and the mean RM. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_nolosoto.png` | RM(t), `psi0`(t) and the rotation at the band edges. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_lambda2_nolosoto.png` | Measured rotation against λ² per interval and frequency group, with the fit; down-weighted groups open. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_weights_nolosoto.png` | Robust weights per interval and frequency group, and the mean angle residual per group. |
+
+The HTML report shows these numbers per cycle and the plots of the latest cycle in the section
+*Polarisation-angle alignment* of the calibration page.
+
+## Limitations
+
+- The rotation is the same for all antennas and directions. Differential Faraday rotation between
+  stations and direction-dependent instrumental polarisation are not modelled.
+- Stokes I leakage into Q and U that is left after calibration is not in the model. Where polarised
+  sources are also bright in Stokes I, it adds a small bias.
+- The solve needs enough polarised flux within the model radius (see
+  [Solution interval](#solution-interval)).
+- `psi0` is constant per group, or per `psi0` interval: faster changes of the angle offset are
+  absorbed in the RM (see [Angle-offset interval](#angle-offset-interval)).
+- Sources with |Faraday depth| above `--polalign-phimax` depolarise within a model channel and add
+  little to the solve. For fields with such sources, raise `--polalign-phimax`.

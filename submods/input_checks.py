@@ -1,6 +1,7 @@
 """Input checks: command-line option validation (inputchecker), Measurement Set
 validity, antenna-factor and memory checks, primary-beam FoV and pointing
 checks, and model-type compatibility."""
+import ast
 import glob
 import math
 import os
@@ -963,6 +964,92 @@ def check_wrnnls_ddpsfgrid(args):
         raise Exception(msg)
 
 
+def check_polalign(args, mslist):
+    """
+    Checks for soltype polalign (polarisation-angle alignment, see submods/polalign_run.py).
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    mslist : list of str
+        Measurement Sets.
+    """
+    def fail(msg):
+        terminal_print(msg)
+        raise Exception(msg)
+
+    # also when set in a config file, where argparse does not see the combination
+    if args['polalign_radius'] is not None and args['polalign_radius_hpbw'] is not None:
+        fail('--polalign-radius and --polalign-radius-hpbw cannot be combined: give one of them')
+    if 'polalign' not in args['soltype_list']:
+        return
+
+    if args['soltype_list'].count('polalign') > 1 or args['soltype_list'][-1] != 'polalign':
+        fail('soltype polalign can be used once, as the last entry of --soltype-list')
+    if args['DDE']:
+        fail('soltype polalign is direction independent: it cannot be combined with --DDE')
+    if args['stack']:
+        fail('soltype polalign cannot be combined with --stack')
+    if args['docircular'] or args['dolinear']:
+        fail('soltype polalign solves in the polarisation basis of the data: do not use --docircular or --dolinear')
+    for ms in mslist:
+        with table(ms + '/POLARIZATION', ack=False) as t:
+            corr_type = t.getcol('CORR_TYPE')[0]
+        if len(corr_type) != 4:
+            fail('soltype polalign needs all four correlations, ' + ms + ' has ' + str(len(corr_type)))
+        with table(ms, ack=False) as t:
+            frame = t.getkeyword('MEERKATCAL_FRAME') if 'MEERKATCAL_FRAME' in t.keywordnames() else 'sky'
+        if frame != 'sky':
+            fail('soltype polalign needs data in the sky frame (parallactic angle corrected), ' + ms
+                 + ' has MEERKATCAL_FRAME=' + str(frame))
+    if args['polalign_reference'] != 'mean':
+        names = [os.path.basename(os.path.normpath(ms)) for ms in mslist]
+        if os.path.basename(os.path.normpath(args['polalign_reference'])) not in names:
+            fail('--polalign-reference ' + args['polalign_reference'] + " is not one of the MSs (or 'mean')")
+    if args['polalign_region'] is not None and not os.path.isfile(args['polalign_region']):
+        fail('--polalign-region ' + args['polalign_region'] + ' does not exist')
+    from submods.polalign_run import parse_duration
+    try:
+        psi0_solint = parse_duration(args.get('polalign_psi0_solint'))
+    except ValueError as err:
+        fail('--polalign-psi0-solint: ' + str(err))
+    if psi0_solint is not None and psi0_solint <= 0:
+        fail('--polalign-psi0-solint should be positive')
+    groups = args.get('polalign_groups', 'auto')
+    if isinstance(groups, str) and groups.strip().lower() not in ('auto', 'ms'):
+        try:
+            labels = ast.literal_eval(groups.strip())
+        except (ValueError, SyntaxError):
+            labels = None
+        if not isinstance(labels, (list, tuple)) or len(labels) != len(mslist):
+            fail("--polalign-groups should be 'auto', 'ms' or a list with one label per MS (%d MSs)" % len(mslist))
+    if args['polalign_radius'] is not None and args['polalign_radius'] <= 0:
+        fail('--polalign-radius must be positive')
+    if args['polalign_radius_hpbw'] is not None and args['polalign_radius_hpbw'] <= 0:
+        fail('--polalign-radius-hpbw must be positive')
+    if args['polalign_channelsout'] is not None and args['polalign_channelsout'] < 1:
+        fail('--polalign-channelsout must be at least 1')
+    if args['polalign_phimax'] <= 0:
+        fail('--polalign-phimax must be positive')
+
+    # one group with a single RM interval: the absolute frame sets its psi0 and RM to zero
+    from submods.polalign_run import _time_range, changes_nothing, observation_groups
+    k = args['soltype_list'].index('polalign')
+    if k < len(args['solint_list']):
+        entry = args['solint_list'][k]
+        nintervals = []
+        for m, ms in enumerate(mslist):
+            solint = entry[m] if isinstance(entry, (list, tuple)) else entry
+            size, ntimes = format_solint(solint, ms, return_ntimes=True)
+            nintervals.append(int(math.ceil(ntimes / max(int(size), 1))))
+        if changes_nothing(nintervals, [_time_range(ms) for ms in mslist], observation_groups(mslist, groups)):
+            fail('soltype polalign would not change the data: the MSs form one group (one observation, see '
+                 '--polalign-groups) with a single solution interval, and the absolute frame sets the angle '
+                 'offset and RM of that group to zero. Use a --solint-list entry for polalign shorter than '
+                 'the observation, or add MSs of other observations.')
+
+
 def inputchecker(args, mslist):
     """
     Check input validity.
@@ -980,6 +1067,7 @@ def inputchecker(args, mslist):
     check_mixed_telescope_options(args, telescopes)
     check_blcal_options(args, telescopes)
     check_wrnnls_ddpsfgrid(args)
+    check_polalign(args, mslist)
 
     if args['remove_outside_center_box'] is not None:
          # carry out checks to see if args['remove_outside_center_box'] is correctly set by user
@@ -1456,7 +1544,7 @@ def inputchecker(args, mslist):
                            'faradayrotation+scalar', 'faradayrotation+scalaramplitude',
                            'faradayrotation+scalarphase', 'leakage', 'leakageamplitude',
                            'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf',
-                           'treemfphasediff'] and soltype is not None:
+                           'treemfphasediff', 'polalign'] and soltype is not None:
             terminal_print('Invalid soltype input')
             raise Exception('Invalid soltype input')
 

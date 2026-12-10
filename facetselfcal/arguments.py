@@ -437,7 +437,7 @@ def build_parser():
     calibrationparser.add_argument("--soltype-list",
                                    type=arg_as_list,
                                    default=['tecandphase', 'tecandphase', 'scalarcomplexgain'],
-                                   help="List with solution types. Possible input: 'complexgain', 'scalarcomplexgain', 'scalaramplitude', 'amplitudeonly', 'phaseonly', 'fulljones', 'rotation', 'rotation+diagonal', 'rotation+diagonalphase', 'rotation+diagonalamplitude', 'rotation+scalar', 'rotation+scalaramplitude', 'rotation+scalarphase', 'faradayrotation', 'faradayrotation+diagonal', 'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', 'faradayrotation+scalar', 'faradayrotation+scalaramplitude', 'faradayrotation+scalarphase' , 'tec', 'tecandphase', 'scalarphase', 'scalarphasediff', 'scalarphasediffFR', 'phaseonly_phmin', 'rotation_phmin', 'tec_phmin', 'tecandphase_phmin', 'scalarphase_phmin', 'leakage', 'leakageamplitude', 'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf' (tec+phase+delay solved with the Python treeMF solver instead of DP3, also direction-dependent with --DDE, see the --treemf-* options), 'treemfphasediff' (in place of scalarphasediff: a per-station rotation measure fitted to RR-LL with the Python treeMF solver, see the --treemfphasediff-* options). Note: treemf and treemfphasediff are experimental, meant for expert testing, and will likely be replaced in a future version. The default is [tecandphase,tecandphase,scalarcomplexgain].")
+                                   help="List with solution types. Possible input: 'complexgain', 'scalarcomplexgain', 'scalaramplitude', 'amplitudeonly', 'phaseonly', 'fulljones', 'rotation', 'rotation+diagonal', 'rotation+diagonalphase', 'rotation+diagonalamplitude', 'rotation+scalar', 'rotation+scalaramplitude', 'rotation+scalarphase', 'faradayrotation', 'faradayrotation+diagonal', 'faradayrotation+diagonalphase', 'faradayrotation+diagonalamplitude', 'faradayrotation+scalar', 'faradayrotation+scalaramplitude', 'faradayrotation+scalarphase' , 'tec', 'tecandphase', 'scalarphase', 'scalarphasediff', 'scalarphasediffFR', 'phaseonly_phmin', 'rotation_phmin', 'tec_phmin', 'tecandphase_phmin', 'scalarphase_phmin', 'leakage', 'leakageamplitude', 'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf' (tec+phase+delay solved with the Python treeMF solver instead of DP3, also direction-dependent with --DDE, see the --treemf-* options), 'treemfphasediff' (in place of scalarphasediff: a per-station rotation measure fitted to RR-LL with the Python treeMF solver, see the --treemfphasediff-* options), 'polalign' (a rotation of the polarisation angle, the same for all antennas, angle offset per MS plus RM(t) lambda^2, solved against a Stokes Q/U model to align the polarisation angles and Faraday rotation of several observations; must be the last solve in the list, see the --polalign-* options). Note: treemf and treemfphasediff are experimental, meant for expert testing, and will likely be replaced in a future version. The default is [tecandphase,tecandphase,scalarcomplexgain].")
     calibrationparser.add_argument("--solint-list",
                                    type=check_strlist_or_intlist,
                                    default=[1, 1, 120],
@@ -615,7 +615,7 @@ def build_parser():
                                    help='For WSCLEAN imaging and predicts disable the primary beam corrections (so run with "apparent" images only)',
                                    action='store_true')
     calibrationparser.add_argument('--reduce-h5size',
-                                   help='Save h5 file at the highest time and frequency grid based on the solints, instead of the time and frequency resolution of the MS (the default). This option is ignored for tec/tecandphase solves. Enabling this option can potentially reduce the accuracy of the solutions applied. For example if solint 3min and 4min are combined, the 4min solutions cannot be sampled perfectly onto a 3min solution grid.',
+                                   help='Save the merged h5 file with only the times and channels of the MS that are needed to apply the solutions: the first and last time slot and channel of every run of slots and channels that get the same solutions from every solve. DP3 applycal (nearest-neighbour lookup) then applies to every slot and channel the same solutions as from an h5 file on the full time and frequency grid of the MS (the default). The size reduction depends on the solution intervals: the longer the time and frequency intervals of all solves, the fewer times and channels are kept. Solves that become a phase or rotation per channel (tec, delay, rotation measure, polalign) keep every channel.',
                                    action='store_true')
     calibrationparser.add_argument('--treemf-model',
                                    help="For soltype treemf (experimental, for expert testing; likely to be replaced in a future version): the phase model fitted per station, one of 'tec+phase+delay', 'tec+phase', 'tec+delay', 'tec', 'delay+phase' or 'delay'. Parameters not in the model are fixed at zero. One model for all treemf solves, or a list with one entry per --soltype-list entry for different models per solve, e.g. \"['tec+phase+delay',None,'tec']\" for --soltype-list \"['treemf','scalarcomplexgain','treemf']\" (entries of solves that are not treemf are ignored). The other --treemf-* options take such a list as well, except the --treemf-fr-* options; their single values apply to every treemf solve, except --treemf-fr (see there). The delay options (--treemf-delaymax, --treemf-delaysigma, --treemf-delayshare, --treemf-delaycentre, --treemf-delaytrack-*, --treemf-delayadapt) are not used by a solve whose model has no delay. The default is 'tec+phase+delay'.",
@@ -811,6 +811,43 @@ def build_parser():
     add_bool_arg(calibrationparser, 'treemfphasediff-tiecore',
                  help='For soltype treemfphasediff: solve all core stations (CS*) as one station (they see the same ionosphere). Core stations in an --antennaconstraint group stay in that group.',
                  default=True)
+    calibrationparser.add_argument('--polalign-reference',
+                                   help="For soltype polalign: what fixes the absolute polarisation angle and RM, which the alignment leaves free. 'mean' sets the weighted mean of the angle offsets and of the time-averaged RMs over all groups (see --polalign-groups) to zero; the name of one of the MSs sets the angle offset and time-averaged RM of its group to zero. The first polalign cycle takes its polarised model from the MSs of this group ('mean': the group of the first MS). The default is 'mean'.",
+                                   type=str,
+                                   default='mean')
+    polalign_radius = calibrationparser.add_mutually_exclusive_group(required=False)
+    polalign_radius.add_argument('--polalign-radius-hpbw',
+                                 help='For soltype polalign: radius around the phase centre within which the polarised model is kept, in units of the half-power beam width (HPBW) of the primary beam at the central frequency. Sources further out are left out of the model, because their instrumental (primary-beam) polarisation differs between observations. Cannot be combined with --polalign-radius. The default (None) is 0.3, or no radius when only --polalign-region is given.',
+                                 type=float,
+                                 default=None)
+    polalign_radius.add_argument('--polalign-radius',
+                                 help='For soltype polalign: the radius of --polalign-radius-hpbw in degrees. Cannot be combined with --polalign-radius-hpbw. The default is None.',
+                                 type=float,
+                                 default=None)
+    calibrationparser.add_argument('--polalign-region',
+                                   help='For soltype polalign: DS9 region file; only the polarised model inside it is used. Combined with --polalign-radius when both are given. The default is None.',
+                                   type=str,
+                                   default=None)
+    calibrationparser.add_argument('--polalign-rmmax',
+                                   help='For soltype polalign: search range in rad/m^2 of the RM difference between data and model. The default is 10.',
+                                   type=float,
+                                   default=10.)
+    calibrationparser.add_argument('--polalign-phimax',
+                                   help='For soltype polalign: largest |Faraday depth| in rad/m^2 of the polarised sources the Q/U model represents. It sets the number of model channels: a source at this Faraday depth depolarises by 4%% within one model channel. At most the largest number of channels of one MS is used. The default is 100.',
+                                   type=float,
+                                   default=100.)
+    calibrationparser.add_argument('--polalign-groups',
+                                   help="For soltype polalign: which MSs belong to one observation and share one angle offset psi0 (MSs split in time, for example per scan, or in frequency). 'auto': MSs with the same telescope, project, observer and schedule in their OBSERVATION table (and LOFAR observation ID) whose data are at most 6 hours apart. 'ms': every MS separately. Or a list with one label per MS, e.g. \"[0,0,0,1,1]\": MSs with the same label form a group. The RM is solved per solution interval of each MS; MSs of a group that cover the same time share it. The default is 'auto'.",
+                                   type=str,
+                                   default='auto')
+    calibrationparser.add_argument('--polalign-psi0-solint',
+                                   help="For soltype polalign: solution interval of the angle offset psi0, as minutes or with a unit ('60min', '1h'). Each group is split into intervals of about this length with equal amounts of data. None gives one psi0 per group. The default is None.",
+                                   type=str,
+                                   default=None)
+    calibrationparser.add_argument('--polalign-channelsout',
+                                   help='For soltype polalign: number of output channels of the Q/U model, instead of the number set by --polalign-phimax. The default is None.',
+                                   type=int,
+                                   default=None)
     
     blsmoothparser = parser.add_argument_group("-------------------------BLSmooth Settings-------------------------")
     # BLsmooth settings

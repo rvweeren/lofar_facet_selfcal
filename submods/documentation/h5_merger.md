@@ -32,6 +32,9 @@ Examples below demonstrate how to use ```h5_merger``` for specific cases:
 ```h5_merger -in *.h5 -out out.h5 -ms <YOUR_MS>```\
 The input MS can also be multiple measurement sets (where the script will generate one time and freq axis stacking all MS).
 
+```h5_merger -in *.h5 -out out.h5 -ms <YOUR_MS> --compact_axes```\
+Keeps only the times and channels of the MS grid that are needed to apply the solutions with nearest-neighbour lookup, as DP3 applycal and WSClean (```-apply-facet-solutions```) do: the first and last time slot and channel of every run of slots and channels that get the same solutions from every input table. Every slot and channel then gets the same solutions as from the output on the full MS grid. The axes of the output are not regularly spaced. TEC and delay keep every channel, as they become a phase per channel. A merge on the solution grids of the inputs (without ```-ms```) does not have this property when the solution intervals of the inputs do not nest: slots and channels near an interval boundary can get the solutions of the neighbouring interval.
+
 #### 3) Merge series of h5 files with specific frequency and time axis from one h5:
 
 ```h5_merger -in *.h5 -out out.h5 --h5_time_freq <H5>```\

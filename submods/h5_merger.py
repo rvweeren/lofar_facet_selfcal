@@ -493,6 +493,52 @@ def _nearest_indices(x, x_new):
     return order[idx]
 
 
+def compact_axis(ms_axis, solution_axes):
+    """
+    The values of an MS time or frequency axis that an output table needs, so that nearest-neighbour
+    lookup on them (as DP3 applycal does) gives every MS slot or channel the same solutions as the full
+    MS axis: the first and last value of every run of consecutive values that have the same nearest
+    solution in every solution axis. A value inside a run is closer to the ends of its own run than to
+    any value of another run.
+
+    :param ms_axis: sorted time or frequency values of the measurement sets
+    :param solution_axes: time or frequency axes of the input soltabs (an axis equal to ms_axis keeps
+                          every value)
+
+    :return: the kept values of ms_axis
+    """
+    ms_axis = np.asarray(ms_axis, dtype=float)
+    if len(ms_axis) < 3:
+        return ms_axis
+    change = np.zeros(len(ms_axis) - 1, dtype=bool)
+    for axis in solution_axes:
+        if len(axis) > 1:
+            idx = _nearest_indices(np.asarray(axis, dtype=float), ms_axis)
+            change |= idx[1:] != idx[:-1]
+    first = np.r_[0, np.flatnonzero(change) + 1]
+    last = np.r_[first[1:] - 1, len(ms_axis) - 1]
+    return ms_axis[np.unique(np.r_[first, last])]
+
+
+def _compact_time_freq(h5_tables, ms_time, ms_freq, convert_tec=True):
+    """
+    Output time and frequency axes for compact_axis: from the MS axes and the axes of all input soltabs.
+    TEC and delay are turned into a phase per channel, so they keep every channel.
+    """
+    time_axes, freq_axes = [], []
+    for h5_name in h5_tables:
+        with tables.open_file(h5_name) as H:
+            for _, _, soltab, st in _soltabs(H):
+                axes = _axes(st.val)
+                if 'time' in axes:
+                    time_axes.append(st.time[:])
+                if convert_tec and remove_numbers(make_utf8(st._v_title) or soltab) in ('tec', 'delay'):
+                    freq_axes.append(ms_freq)
+                elif 'freq' in axes:
+                    freq_axes.append(st.freq[:])
+    return compact_axis(ms_time, time_axes), compact_axis(ms_freq, freq_axes)
+
+
 def _write_soltab(solset, soltype, axes_names, axes_vals, vals, weights):
     """
     Write a new soltab, as losoto's Solset.makeSoltab does (same nodes, attributes and dtypes),
@@ -525,7 +571,7 @@ class MergeH5:
 
     def __init__(self, h5_out, h5_tables=None, ms_files=None, h5_time_freq=None, freq_res=None, time_res=None,
                  convert_tec=True, convert_delay=True, merge_all_in_one=False, solset='sol000', filtered_dir=None,
-                 no_antenna_crash=None, freq_concat=None, time_concat=None):
+                 no_antenna_crash=None, freq_concat=None, time_concat=None, compact_axes=False):
         """
         :param h5_out: name of merged output h5 table
         :param h5_tables: h5 tables to merge, can be both list and string
@@ -541,6 +587,8 @@ class MergeH5:
         :param no_antenna_crash: do not crash if antenna tables are not the same between h5s
         :param freq_concat: merging tables with different frequencies
         :param time_concat: merging tables with different time chunks
+        :param compact_axes: keep only the MS times and frequencies needed to apply the solutions with
+                             nearest-neighbour lookup (see compact_axis); needs ms_files
         """
         self.h5name_out = h5_out
         self.solset = solset
@@ -569,6 +617,15 @@ class MergeH5:
             self.h5_tables = glob('*.h5')
 
         self._set_time_freq_axes(h5_time_freq, time_res, freq_res)
+        if compact_axes:
+            if len(self.ms) == 0 or h5_time_freq or time_res is not None or freq_res is not None \
+                    or time_concat or freq_concat:
+                sys.exit('ERROR: compact axes need the measurement sets for the time and frequency axes '
+                         '(no h5_time_freq, time_res, freq_res, time_concat or freq_concat)')
+            nt, nf = len(self.ax_time), len(self.ax_freq)
+            self.ax_time, self.ax_freq = _compact_time_freq(self.h5_tables, self.ax_time, self.ax_freq,
+                                                            convert_tec=convert_tec or convert_delay)
+            print(f'Compact axes: {len(self.ax_time)} of {nt} MS times, {len(self.ax_freq)} of {nf} MS channels')
         self._set_polarizations()
 
         if time_concat:
@@ -2317,7 +2374,8 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
              lin2circ=False, circ2lin=False, add_directions=None, single_pol=None, no_pol=None, use_solset='sol000',
              filtered_dir=None, add_cs=None, add_ms_stations=None, check_output=None, freq_av=None, time_av=None,
              propagate_weights=True, freq_concat=None, time_concat=None, no_antenna_crash=None,
-             output_summary=None, min_distance=0., ncpu=None, max_memory=None, pol_basis=None):
+             output_summary=None, min_distance=0., ncpu=None, max_memory=None, pol_basis=None,
+             compact_axes=False):
     """
     Merge h5 tables.
 
@@ -2353,6 +2411,11 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
                       names). Needed to merge inputs named XX, YY with inputs named RR, LL: XX, YY solutions of
                       circular data (from solvers that always write XX, YY) are merged as circular with 'circular'.
                       The output polarizations are named in this basis.
+    :param compact_axes: keep only the times and channels of ms_files that DP3 applycal (nearest-neighbour
+                         lookup) needs to give every MS slot and channel the solutions of the full MS grid:
+                         the first and last time and channel of every run with the same solutions in all
+                         inputs. Needs ms_files; not with h5_time_freq, time_res, freq_res, time_av, freq_av,
+                         time_concat or freq_concat.
     """
 
     tables.file._open_files.close_all()
@@ -2432,7 +2495,10 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     merge = MergeH5(h5_out=h5_out, h5_tables=h5_tables, ms_files=ms_files, convert_tec=convert_tec, convert_delay=convert_tec,
                     merge_all_in_one=merge_all_in_one, h5_time_freq=h5_time_freq, time_res=time_res, freq_res=freq_res,
                     filtered_dir=filtered_dir, no_antenna_crash=no_antenna_crash, freq_concat=freq_concat,
-                    time_concat=time_concat)
+                    time_concat=time_concat, compact_axes=compact_axes)
+
+    if compact_axes and (time_av or freq_av):
+        sys.exit('ERROR: compact axes cannot be combined with time_av or freq_av')
 
     if time_av:
         print(f"Time averaging with factor {time_av}")
@@ -2590,6 +2656,11 @@ def parse_input():
     parser.add_argument('--merge_diff_freq', action='store_true', default=None, help='Merging tables over different frequency bands --> same as old "freq_concat" setting')
     parser.add_argument('--time_concat', action='store_true', default=None, help='Merging tables over different time slots (ensuring correct interpolation)')
     parser.add_argument('--freq_concat', action='store_true', default=None, help='Merging tables over different frequency bands (ensuring correct interpolation) --> same as old "merge_diff_freq" setting')
+    parser.add_argument('--compact_axes', action='store_true', default=None,
+                        help='Keep only the times and channels of the --ms grid that nearest-neighbour lookup (as in '
+                             'DP3 applycal) needs to give every MS time slot and channel the same solutions as the '
+                             'full MS grid: the first and last time and channel of every run with the same '
+                             'solutions in all input tables. Needs --ms.')
     parser.add_argument('--ncpu', type=int, default=None, help='Number of threads (default: all CPUs available to the job, also under SLURM; or set H5_MERGER_NCPU).')
     parser.add_argument('--max_memory', type=float, default=None, help='Memory budget in GB (default: memory available to the job, also under SLURM; or set H5_MERGER_MAX_MEMORY_GB).')
     parser.add_argument('--min_distance', type=float, help='Minimal coordinate distance between sources for merging directions (in degrees). If smaller, directions will be merged together.', default=0.)
@@ -2670,7 +2741,8 @@ def main():
              min_distance=args.min_distance,
              ncpu=args.ncpu,
              max_memory=args.max_memory,
-             pol_basis=args.pol_basis)
+             pol_basis=args.pol_basis,
+             compact_axes=args.compact_axes)
 
 
 if __name__ == '__main__':

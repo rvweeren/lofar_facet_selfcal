@@ -9186,12 +9186,110 @@ def _closure_chi2_section(run_root, ms_inputs):
     )
 
 
+def _polalign_section(run_root, site_dir, ms_inputs):
+    """Polarisation-angle alignment (soltype polalign): fit summary per cycle and MS and the diagnostic
+    plots of the latest cycle (polalign/polalign_selfcalcycleNNN.json), or '' when absent."""
+    results = {}
+    for path in sorted((run_root / "polalign").glob("polalign_selfcalcycle*.json")):
+        match = re.match(r"polalign_selfcalcycle(\d+)\.json$", path.name)
+        if not match:
+            continue
+        try:
+            results[int(match.group(1))] = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+    if not results:
+        return ""
+
+    def num(value, fmt):
+        return "-" if value is None else fmt.format(value)
+
+    rows = []
+    for cycle in sorted(results):
+        data = results[cycle]
+        gauge_psi, gauge_rm = data.get("gauge_psi0_deg") or 0.0, data.get("gauge_rm") or 0.0
+        for ms_name, fit in sorted((data.get("ms") or {}).items()):
+            rms = [value for value in fit.get("rm") or [] if value is not None]
+            rm_range = ("{:+.2f} .. {:+.2f}".format(min(rms) - gauge_rm, max(rms) - gauge_rm) if rms else "-")
+            scales = [value for value in fit.get("err_scale") or [] if value is not None]
+            psi0_cell = "{} ± {}".format(num(fit.get("psi0_deg") - gauge_psi if fit.get("psi0_deg") is not None
+                                             else None, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))
+            psi_t = [value for value, rm in zip(fit.get("psi0_t_deg") or [], fit.get("rm") or [])
+                     if value is not None and rm is not None]
+            if (fit.get("n_psi0") or 1) > 1 and psi_t:
+                psi0_cell += " (range {:+.1f} .. {:+.1f})".format(min(psi_t) - gauge_psi, max(psi_t) - gauge_psi)
+            rows.append(
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"
+                "<td>{}</td><td>{}</td></tr>".format(
+                    cycle, _escape(_configured_ms_label(ms_name, ms_inputs)),
+                    num(fit.get("group"), "{}"),
+                    _escape(psi0_cell),
+                    _escape("{} ± {}".format(num(fit.get("rm_mean") - gauge_rm if fit.get("rm_mean") is not None
+                                                 else None, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))),
+                    _escape(rm_range),
+                    _escape("{} / {}".format(num(fit.get("err_scale_psi0"), "{:.2f}"),
+                                             num(_median(scales) if scales else None, "{:.2f}"))),
+                    num(100.0 * fit["downweighted"] if fit.get("downweighted") is not None else None, "{:.0f}%"),
+                    _escape("{:+.2f}° / {:+.3f}".format(gauge_psi, gauge_rm)),
+                )
+            )
+    table = (
+        '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Cycle</th>'
+        '<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
+        '<th scope="col">Mean RM (rad/m²)</th><th scope="col">RM(t) range</th>'
+        '<th scope="col">Error scale ψ<sub>0</sub> / RM</th><th scope="col">Down-weighted</th>'
+        '<th scope="col">Frame offset ψ / RM</th></tr></thead>'
+        "<tbody>{}</tbody></table></div>".format("".join(rows))
+    )
+    explanation = (
+        "<p>Per measurement set the rotation ψ<sub>0</sub> + RM(t) λ² that is applied, common to all "
+        "antennas, solved against a Stokes Q/U model of the field. The measurement sets of one group (one "
+        "observation) share ψ<sub>0</sub>; with a ψ<sub>0</sub> solution interval the table gives its "
+        "weighted mean and its range. ψ<sub>0</sub> and the mean RM are given after the frame offset (the "
+        "last column), which is subtracted from all measurement sets so that the error-weighted mean over "
+        "the groups, or the group of the reference measurement set, is zero.</p>"
+        "<p><strong>Error scale:</strong> the factor by which the uncertainties from the visibility noise are "
+        "raised because the residual angles of the frequency groups scatter more than that noise (ψ<sub>0</sub> "
+        "over all intervals / median over the RM intervals). Well above 1 means structure in frequency that "
+        "ψ<sub>0</sub> + RM λ² does not describe (RFI, calibration or model differences). "
+        "<strong>Down-weighted:</strong> fraction of the weight that the robust fit removed from outlying "
+        "(interval, frequency group) cells; about 10% is expected from noise alone.</p>"
+    )
+    latest = max(results)
+    figures = []
+    for ms_name in sorted((results[latest].get("ms") or {})):
+        plot_dir = run_root / ("solution_plots_" + ms_name)
+        paths = sorted(plot_dir.glob("polalign*_selfcalcycle{:03d}*_nolosoto.png".format(latest)))
+        order = {"": 0, "lambda2": 1, "weights": 2}
+
+        def kind(path):
+            match = re.search(r"_selfcalcycle\d+_?(lambda2|weights)?_nolosoto\.png$", path.name)
+            return (match.group(1) or "") if match else ""
+        for path in sorted(paths, key=lambda p: order.get(kind(p), 3)):
+            caption = {"": "RM(t) and rotation at the band edges", "lambda2": "rotation vs λ² per interval",
+                       "weights": "robust weights and mean residual"}.get(kind(path), path.name)
+            figures.append(_figure(path, site_dir, "{}: {}".format(
+                _configured_ms_label(ms_name, ms_inputs), caption), detail="cycle {}".format(latest)))
+    gallery = (
+        '<h4 class="pol-subheading">Diagnostics of cycle {}</h4><div class="gallery">{}</div>'.format(
+            latest, "".join(figures))
+        if figures else ""
+    )
+    return _section(
+        "Polarisation-angle alignment",
+        explanation + table + gallery,
+        "Soltype polalign: rotation of the polarisation angle per measurement set.",
+        section_id="polalign",
+    )
+
+
 def _calibration_page(site_dir, run_root, config, artifacts):
     title = str(config.get("imagename") or run_root.name)
     optional_pages = _optional_pages(config)
     ms_inputs = _as_list(config.get("ms"))
     calibration_sets = artifacts["calibration_sets"]
     closure_section = _closure_chi2_section(run_root, ms_inputs)
+    closure_section += _polalign_section(run_root, site_dir, ms_inputs)
     all_cycles = sorted(
         {cycle for _, cycles in calibration_sets for cycle in cycles},
         key=_cycle_sort_key,
