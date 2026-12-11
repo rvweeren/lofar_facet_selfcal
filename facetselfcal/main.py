@@ -377,10 +377,20 @@ from submods.losoto_helpers import create_losoto_delayparset, create_losoto_fast
 from submods.treemf.command import facet_dirs, treemf_command, treemf_fr_of, treemfphasediff_command
 
 # Set logger
-os.makedirs('logs', exist_ok=True) 
+
+
+class _LogDirFileHandler(logging.FileHandler):
+    """FileHandler that makes the directory of its file when it opens it (on the first record with
+    delay=True), so that importing this module or a refused command line leaves no logs/ behind."""
+
+    def _open(self):
+        os.makedirs(os.path.dirname(self.baseFilename), exist_ok=True)
+        return super()._open()
+
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
-file_handler = logging.FileHandler('logs/selfcal.log', delay=True)
+file_handler = _LogDirFileHandler('logs/selfcal.log', delay=True)
 formatter = logging.Formatter('%(levelname)s:%(asctime)s ---- %(message)s', datefmt='%m/%d/%Y %H:%M:%S')
 file_handler.setFormatter(formatter)
 logger.addHandler(file_handler)
@@ -536,6 +546,7 @@ def _configure_selfcal_log(start):
     log_path = Path('logs/selfcal.log')
     logger.removeHandler(file_handler)
     file_handler.close()
+    log_path.parent.mkdir(exist_ok=True)
 
     if start == 0 and log_path.exists():
         timestamp = time.strftime('%Y%m%d_%H%M%S')
@@ -8140,7 +8151,9 @@ def _with_html_report(run_function):
     return wrapped
 
 
-main = _with_run_directory_lock(_with_html_report(main))
+# the command line is parsed before the run-directory lock is taken, so that a refused command line
+# leaves no misc/ directory behind
+main = _with_run_directory_lock(_with_html_report(main), check_arguments=option_parser)
 
 
 if __name__ == "__main__":

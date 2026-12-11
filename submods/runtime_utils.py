@@ -596,12 +596,24 @@ def which(file_name):
     return None
 
 
-def _with_run_directory_lock(run_function):
-    """Prevent simultaneous workflows from sharing one working directory."""
+def _with_run_directory_lock(run_function, check_arguments=None):
+    """Prevent simultaneous workflows from sharing one working directory.
+
+    Parameters
+    ----------
+    run_function : callable
+        The workflow.
+    check_arguments : callable or None, optional
+        Called without arguments before the lock is taken, normally the command-line parser: a
+        command line it refuses (or -h) exits before misc/ and the lock file are made in the
+        working directory.
+    """
     @wraps(run_function)
     def wrapped(*run_args, **run_kwargs):
         if any(argument in ("-h", "--help") for argument in sys.argv[1:]):
             return run_function(*run_args, **run_kwargs)
+        if check_arguments is not None:
+            check_arguments()
 
         try:
             with _run_directory_lock(Path.cwd()):

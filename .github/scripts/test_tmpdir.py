@@ -119,5 +119,34 @@ class CopyToTmpdirTests(TmpdirTestCase):
         self.assertEqual(copy_mslist_to_tmpdir([str(regularised)]), [str(regularised)])
 
 
+class RunDirectoryLockTests(unittest.TestCase):
+    """The run-directory lock is taken only after the command line has been checked."""
+
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.cwd = os.getcwd()
+        os.chdir(self.temporary_directory.name)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.temporary_directory.cleanup()
+
+    def test_refused_command_line_leaves_no_lock(self):
+        def refuse():
+            raise SystemExit(2)
+
+        wrapped = runtime_utils._with_run_directory_lock(lambda: 'ran', check_arguments=refuse)
+        with self.assertRaises(SystemExit):
+            wrapped()
+        self.assertFalse(Path('misc').exists())
+
+    def test_accepted_command_line_takes_lock(self):
+        def workflow():
+            return Path('misc', runtime_utils._RUN_LOCK_FILE).exists()
+
+        wrapped = runtime_utils._with_run_directory_lock(workflow, check_arguments=lambda: None)
+        self.assertTrue(wrapped())
+
+
 if __name__ == '__main__':
     unittest.main()
