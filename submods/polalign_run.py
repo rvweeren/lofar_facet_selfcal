@@ -261,10 +261,15 @@ def wsclean_has_option(option):
 
 _WSCLEAN_OPTIONS = {}
 
-# WSClean -rm-deconvolution (CLEAN peaks found in Faraday depth) is not used: in WSClean 3.8 the minor loop
-# restarts from the residual of before the auto-mask switch, so the components of the first pass are
-# subtracted twice in every major iteration, and with -multiscale and -parallel-deconvolution together it
-# does not finish. Set to True for a WSClean version in which both are fixed.
+# WSClean -rm-deconvolution (CLEAN peaks found in Faraday depth) is not used, because of two bugs in
+# WSClean 3.8 (Radler):
+# - Without -multiscale, the RM minor loop subtracts components only from its own RM cube, not from the
+#   residual images. With -auto-mask (and the default -major-iteration-mode dual), the repeated clean pass
+#   of every major iteration therefore starts from the old residual and adds the same components to the
+#   model a second time.
+# - With -multiscale and -parallel-deconvolution together, the inner multiscale algorithm keeps the
+#   iteration limit 0 of the peak-finding pass, so the minor loop never finishes.
+# Set to True for a WSClean version in which both are fixed.
 USE_RM_DECONVOLUTION = False
 
 
@@ -291,8 +296,8 @@ def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscal
     if channelsout > 1:
         # -fit-rm: the spectrum of each component is a Faraday-thin lambda^2 sinusoid
         cmd += '-join-channels -squared-channel-joining -fit-rm '
-        # peak finding in Faraday depth (WSClean versions that have it); WSClean 3.8 hangs with
-        # -rm-deconvolution, -multiscale and -parallel-deconvolution together
+        # peak finding in Faraday depth (WSClean versions that have it); WSClean 3.8 does not finish
+        # with -rm-deconvolution, -multiscale and -parallel-deconvolution together
         if rm_deconvolution and not (multiscale and parallel_deconvolution > 0):
             cmd += '-rm-deconvolution '
     cmd += grid_options(divfreqs, channelsout)

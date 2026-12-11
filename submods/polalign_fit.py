@@ -1,5 +1,6 @@
 """
-Polarisation-angle alignment between observations (polalign): the numerical part, without DP3.
+Polarisation-angle and Faraday-rotation alignment (polalign), within and between observations: the
+numerical part, without DP3.
 
 An observation whose polarisation angle frame differs from that of a full-Stokes model by a rotation
 that is the same for all antennas (ionospheric Faraday rotation, an absolute angle offset) has
