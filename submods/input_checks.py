@@ -20,7 +20,7 @@ from submods.imaging_params import WRNNLS_DDE_MIN_DDPSFGRID, auto_wrnnls_blocker
 from submods.ms_info import check_phaseup_station, checklongbaseline
 from submods.runtime_utils import get_logger, terminal_print, which
 from submods.smearing import compute_distance_to_pointingcenter
-from submods.solints import format_solint, remove_bad_endrounding, tweak_solints
+from submods.solints import format_nchan, format_solint, remove_bad_endrounding, tweak_solints
 from submods.split_irregular_timeaxis import time_baseline_grid
 from submods.telescopes import telescope_of
 from submods.treemf.command import treemf_fr_any
@@ -964,6 +964,42 @@ def check_wrnnls_ddpsfgrid(args):
         raise Exception(msg)
 
 
+def check_polalign_cells(args, mslist):
+    """
+    Warn when the solve cells of polalign (MS channels times its --nchan-list entry) are wide in
+    lambda^2 compared with the RM search range --polalign-rmmax (at low frequencies with averaged
+    channels): an RM of pi / (cell width in lambda^2) is indistinguishable from RM 0 across regularly
+    spaced cells, and within one cell an RM rotates the angle by 2 RM (cell width), which depolarises
+    the cell.
+
+    Parameters
+    ----------
+    args : dict
+        argparse inputs.
+    mslist : list of str
+        Measurement Sets.
+    """
+    k = args['soltype_list'].index('polalign')
+    entry = args['nchan_list'][k] if k < len(args['nchan_list']) else 1
+    rmmax = float(args['polalign_rmmax'])
+    for ms in mslist:
+        with table(ms + '/SPECTRAL_WINDOW', ack=False) as t:
+            freqs = np.ravel(t.getcol('CHAN_FREQ'))
+            widths = np.abs(np.ravel(t.getcol('CHAN_WIDTH')))
+        nch = int(format_nchan(entry, ms))
+        f = float(np.min(freqs))
+        lam2 = (299792458. / f) ** 2
+        dlam2 = 2. * lam2 * float(np.median(widths)) * nch / f  # cell width in lambda^2 at the lowest frequency
+        alias = np.pi / dlam2
+        if alias < 2. * rmmax or 2. * rmmax * dlam2 > 1.:
+            terminal_print('WARNING: polalign solve cells of ' + os.path.basename(ms) + ' are wide in lambda^2 for '
+                           '--polalign-rmmax %g: %.3f m^2 at %.1f MHz (%d channel%s); an RM of %.1f rad/m^2 '
+                           'repeats in regularly spaced cells, and an RM of %g rad/m^2 rotates the angle by %.2f rad '
+                           'within one cell. Use narrower channels, a smaller --nchan-list entry for polalign or a '
+                           'smaller --polalign-rmmax.'
+                           % (rmmax, dlam2, f / 1e6, nch, '' if nch == 1 else 's', alias, rmmax, 2. * rmmax * dlam2))
+
+
 def check_polalign(args, mslist):
     """
     Checks for soltype polalign (polarisation-angle alignment, see submods/polalign_run.py).
@@ -1032,6 +1068,9 @@ def check_polalign(args, mslist):
         fail('--polalign-channelsout must be at least 1')
     if args['polalign_phimax'] <= 0:
         fail('--polalign-phimax must be positive')
+    if args.get('polalign_imsize') is not None and args['polalign_imsize'] < 1:
+        fail('--polalign-imsize must be at least 1')
+    check_polalign_cells(args, mslist)
 
     # one group with a single RM interval: the absolute frame sets its psi0 and RM to zero
     from submods.polalign_run import _time_range, changes_nothing, observation_groups

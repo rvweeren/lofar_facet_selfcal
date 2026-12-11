@@ -67,9 +67,11 @@ converge when the next cycle no longer changes them beyond their errors.
 | `--polalign-radius-hpbw` | 0.3 | Radius around the phase centre within which the Q/U model is kept, in units of the half-power beam width (HPBW) of the primary beam. See [Model radius and region](#model-radius-and-region). |
 | `--polalign-radius` | None | The same radius in degrees. Cannot be combined with `--polalign-radius-hpbw`. |
 | `--polalign-region` | None | DS9 region file; only the Q/U model inside it is kept. |
-| `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. |
+| `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. See [Fit](#fit). |
 | `--polalign-phimax` | 100 | Largest \|Faraday depth\| (rad/m²) of the polarised sources the Q/U model represents; sets the number of model channels. See [Model channels](#model-channels). |
 | `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. See [Number of model channels per band](#number-of-model-channels-per-band). |
+| `--polalign-imsize` | None | Size in pixels of the Q/U model image; None sets it from the model radius. See [Model image size](#model-image-size). |
+| `--auto-polalign` | None | With `--auto` (MeerKAT): add `polalign` automatically, or with `--no-auto-polalign` never. See [In --auto (MeerKAT)](#in---auto-meerkat). |
 
 Entries of the per-soltype lists for `polalign`:
 
@@ -80,8 +82,9 @@ Entries of the per-soltype lists for `polalign`:
 | `--soltypecycles-list` | First cycle of the `polalign` solve. |
 | `--smoothnessconstraint-list` | Not used. |
 
-The Q/U model imaging uses `--imsize`, `--pixelscale`, `--robust`, `--niter`, `--uvminim` and
-`--uvmaxim` of the Stokes I imaging. It uses multiscale CLEAN in the cycles in which the Stokes I
+The Q/U model imaging uses `--pixelscale`, `--robust`, `--niter`, `--uvminim` and `--uvmaxim` of
+the Stokes I imaging; its size follows from the model radius (see
+[Model image size](#model-image-size)). It uses multiscale CLEAN in the cycles in which the Stokes I
 imaging does (`--multiscale`, `--multiscale-start`), with `--multiscalescalebias` and at most 4
 scales (`--multiscalemaxscales` when smaller): the large scales of a polarised model are poorly
 constrained. It also takes `--paralleldeconvolution` and `--parallelgridding` from the Stokes I
@@ -165,6 +168,67 @@ frequency-independent rotation of the data relative to the model in that interva
 polarised flux, keep one `psi0` per group. The `psi0` panel of the solution plot and the `psi0`
 range in the report show the drift.
 
+## In --auto (MeerKAT)
+
+With `--auto`, direction-independent MeerKAT selfcal (not `--bandpass`) adds `polalign` as the last
+solve when the data are `--meerkatcal` outputs with a calibrated polarisation angle. `--no-auto-polalign`
+switches this off.
+
+**Conditions.** For every MS:
+
+- the keyword `MEERKATCAL_APPLIED` lists the cross-hand phase table of the angle stage
+  (`meerkatcal_polcal_xfsolve.h5`, from a polarisation calibrator, the noise diode or null-V). It is
+  absent for the standard and leakage levels and when the angle stage found no usable solution;
+- `MEERKATCAL_FRAME` is `sky`, and the MS has all four correlations;
+
+and for the run:
+
+- polalign would change the data (see [Requirements](#requirements));
+- S-band: more than one observation (see below);
+- the data do not contain a polalign correction yet (keyword `POLALIGN_APPLIED`, see below), and no
+  `--preapplyH5-list` file contains polalign solutions;
+- the Stokes I image (`--imsize` times `--pixelscale`) covers the model radius (0.3 HPBW). A smaller
+  field (a small `--imsize`, or an extracted field) is usually a compact target for which the
+  polarised model would be cut off.
+
+Giving `--auto-polalign` skips the last two checks. The log says why `polalign` was not added.
+
+**Settings.** The other `polalign` options keep their defaults (radius 0.3 HPBW, one `psi0` per
+observation, `--polalign-rmmax` 10, `--polalign-phimax` 100):
+
+| Band | `--solint-list` entry | Model channels |
+| --- | --- | --- |
+| UHF (below 1 GHz) | 10min | 35 |
+| L (1–1.7 GHz) | 20min | 16 |
+| S (1.7 GHz and above) | longer than the longest MS: one RM per MS | 2 |
+
+At S-band the change of the ionospheric RM during an observation rotates the angle by less than
+about a degree (λ² ≈ 0.01 m²), so `polalign` only aligns observations with each other: one `psi0`
+and one RM per MS. With one observation that changes nothing, and `polalign` is not added.
+
+**Cycles.** `polalign` is solved in the last two cycles: the first images the model from one
+observation, the second from all (see [Usage](#usage)). With the default `--stop` of 3 these are
+cycles 1 and 2. `--stop` can change during the run: high dynamic range MeerKAT data raise it to 6, and
+a `misc/stop` request can set it. Before every solve, until `polalign` has been solved once, its
+first cycle is set again to `--stop` minus 2 (at least cycle 1); with high dynamic range data
+`polalign` is therefore solved in cycles 4 and 5.
+
+**Once per data.** A run on data that already contain a polalign correction does not add it again,
+for example `--auto` on the MS extracted after a `--DDE` run, whose field is also much smaller. The
+main-table keyword `POLALIGN_APPLIED` marks such MSs:
+
+- `--remove-outside-center` writes it on the extracted MS when the extracted data contain polalign
+  solutions: from `CORRECTED_DATA` (direction-independent run), from the applied direction-dependent
+  solutions, or from `DATA` of an MS that has the keyword;
+- `--preapplyH5-list` writes it when the pre-applied h5parm contains polalign solutions. The merged
+  h5parms of facetselfcal carry the root attribute `polalign` when they do (solved in that cycle, or
+  pre-applied);
+- DP3 copies main-table keywords, so averaged and copied MSs keep it.
+
+The input MS of a run is not marked: `polalign` goes into `CORRECTED_DATA`, not into `DATA`. An MS
+made by hand from `CORRECTED_DATA` (with DP3, for example) has no mark; use `--no-auto-polalign` for
+such data.
+
 ## Requirements
 
 Checked at the start of the run:
@@ -184,9 +248,10 @@ Checked at the start of the run:
 Each cycle in which `polalign` is solved processes all MSs together:
 
 1. **Q/U model.** WSClean images Stokes Q and U (`-pol QU -join-polarizations -join-channels
-   -squared-channel-joining -fit-rm`) on one channel grid for all MSs (see
-   [Model channels](#model-channels)). With `-fit-rm` the spectrum of each CLEAN component is a
-   Faraday-thin λ² sinusoid.
+   -squared-channel-joining`) on one channel grid for all MSs (see
+   [Model channels](#model-channels)). CLEAN finds its peaks in the sum of the squared Q and U
+   images of all channels. Each component has its own value in every channel; its spectrum is not
+   fitted, so the model is not restricted to Faraday-thin sources.
    - The first `polalign` cycle images one group, the MSs of one observation: the group of the
      `--polalign-reference` MS, or of the first MS with `mean`. Imaging MSs of different, not yet
      aligned observations together would mix their angles and depolarise the model.
@@ -227,6 +292,17 @@ Each cycle in which `polalign` is solved processes all MSs together:
 The fit maximises the least-squares objective of all visibilities of a group over `psi0` (one per
 group, or one per `psi0` interval) and `RM(t)` (one per solution interval), starting from a grid
 search in RM over ±`--polalign-rmmax`.
+
+**Search range.** `--polalign-rmmax` sets the range of the starting grid (step `0.1 π / Δλ²`, with
+Δλ² the λ² span of the band); the fit itself is not bounded by it. The default of 10 rad/m² covers
+the differences of the ionospheric RM between observations, which are usually a few rad/m². The RM
+response of the band is about `2√3 / Δλ²` wide: hundreds of rad/m² at GHz frequencies, where the
+range hardly matters, and about 1 rad/m² for LOFAR HBA, where a larger range only adds chances that a
+low-S/N interval starts on a wrong peak. The solve cells (MS channels times the `--nchan-list` entry)
+must be narrow in λ²: an RM of `π / δλ²` (δλ² the cell width) cannot be told apart from RM 0 across
+regularly spaced cells, and within a cell an RM rotates the angle by `2 RM δλ²`. At low frequencies
+with averaged channels (LOFAR LBA) these limits come within the search range; the run then warns at
+the start.
 
 **Robust weighting.** The frequency blocks of the solve are combined into 24 groups of equal width in
 frequency. For every (interval, group) the angle residual with respect to `psi0 + RM(t) lambda^2` is
@@ -287,9 +363,8 @@ channel count and before merging channels without data:
 A narrower band in the MSs gives proportionally fewer channels (the λ² span of the band sets n).
 
 - **Up to about 20 channels** (MeerKAT L and S, VLA L and higher, ATCA 16 cm, uGMRT band 5). With
-  one channel the model is a single Q/U image without a spectrum (`-fit-rm` needs several
-  channels): the polarisation angle of a source at `phimax` changes by at most 0.5 rad over the
-  band.
+  one channel the model is a single Q/U image without a spectrum: the polarisation angle of a
+  source at `phimax` changes by at most 0.5 rad over the band.
 - **Tens of channels** (MeerKAT UHF, uGMRT band 4).
 - **Hundreds of channels** (LOFAR HBA, VLA P, uGMRT bands 2 and 3) at the default `phimax`, often
   more than the MS has after averaging, so the number of MS channels sets it.
@@ -330,6 +405,27 @@ can be enough. It is much less than 0.3 HPBW for a LOFAR field imaged with the D
 more than 0.3 HPBW for ATCA, whose HPBW is below 1 degree: give `--polalign-radius` in degrees for
 these. A larger radius gives more polarised flux (more S/N) and more instrumental polarisation in
 the model.
+
+## Model image size
+
+The model outside the radius is set to zero, so the Q/U image only has to cover the model circle.
+Its size is the model diameter plus a 25% margin, at the pixel scale of the Stokes I image
+(`--pixelscale`), at most `--imsize`; with `--polalign-region` and no radius option it is `--imsize`.
+`--polalign-imsize` sets it directly; a size that does not cover the radius cuts off the model (the
+log then warns). WSClean keeps Q and U images for every model channel, so the image size sets most of
+the memory use and the deconvolution time of the model imaging. `--paralleldeconvolution` is used only
+when it is at most half the Q/U image size.
+
+Polarised sources outside the Q/U image stay in the data; their sidelobes add noise to the model
+image, as the sources outside the radius add noise to the solve.
+
+Examples with the MeerKAT `--auto` pixel scales and bands (radius 0.3 HPBW at the central frequency):
+
+| Band | Pixel scale | Model radius | Q/U image |
+| --- | --- | --- | --- |
+| UHF, 595–1049 MHz | 1.8″ | 0.52° | 2624 px |
+| L, 906–1655 MHz | 1.0″ | 0.34° | 3032 px |
+| S1, 2046–2773 MHz | 0.5″ | 0.18° | 3222 px |
 
 ## Absolute frame
 

@@ -344,6 +344,10 @@ from submods.solints import (auto_determinesolints, format_nchan,
                              format_solint, setinitial_solint, tweak_solints,
                              tweak_solints_single)
 from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel_grid as polalign_channel_grid,
+                                  auto_blocker as polalign_auto_blocker, auto_solint as polalign_auto_solint,
+                                  h5_polalign, set_h5_polalign, polalign_applied, mark_polalign_applied,
+                                  last_cycles_start as polalign_last_cycles_start,
+                                  model_imsize as polalign_model_imsize, _time_range as polalign_time_range,
                                   gauge_and_write as polalign_gauge_and_write, mask_model as polalign_mask_model,
                                   model_freqrange as polalign_model_freqrange,
                                   model_radius as polalign_model_radius,
@@ -2148,6 +2152,13 @@ def prepare_DDE(imagebasename, selfcalcycle, mslist,
 # solves and applycal mark themselves; the work around them (model and smoothing steps,
 # merging, flagging and plotting the solutions) shows as solution processing
 @_track_resource_phase("solutions")
+def polalign_hpbw(mslist):
+    """Primary-beam HPBW (degrees) for the polalign model radius: the smallest of the MSs, each at its
+    central frequency."""
+    return min(primary_beam_fwhm_deg(telescope_of(ms), 0.5 * (f.min() + f.max()))
+               for ms, f in zip(mslist, ms_channel_frequencies(mslist)))
+
+
 def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     """
     Polarisation-angle alignment (soltype polalign) of all MSs together (see submods/polalign_run.py).
@@ -2200,25 +2211,33 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     maxscales = POLALIGN_MULTISCALE_MAXSCALES
     if args['multiscalemaxscales'] > 0:
         maxscales = min(maxscales, int(args['multiscalemaxscales']))
+    # off-axis sources are left out of the model: the image only has to cover the model radius
+    hpbw = polalign_hpbw(mslist_pa)
+    radius, radius_text = polalign_model_radius(args['polalign_radius'], args['polalign_radius_hpbw'],
+                                                args['polalign_region'], hpbw)
+    if args['polalign_imsize'] is not None:
+        imsize_pa = int(args['polalign_imsize'])
+    else:
+        imsize_pa = polalign_model_imsize(radius, args['pixelscale'], args['imsize'])
+    # parallel deconvolution is sized for the Stokes I image: only when it splits the Q/U image
+    paralleldeconvolution = args['paralleldeconvolution'] if 2 * args['paralleldeconvolution'] <= imsize_pa else 0
     terminal_print('polalign: Q/U model from ' + ', '.join(imlist) + ' (' + datacolumn + '), '
-                   + str(nout) + ' channels' + (', multiscale' if multiscale else ''))
-    run(polalign_model_imaging_command(imlist, modelname, divfreqs, nout, args['imsize'], args['pixelscale'],
+                   + str(nout) + ' channels, ' + str(imsize_pa) + ' x ' + str(imsize_pa) + ' pixels'
+                   + (', multiscale' if multiscale else ''))
+    run(polalign_model_imaging_command(imlist, modelname, divfreqs, nout, imsize_pa, args['pixelscale'],
                                        args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
                                        uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
                                        multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
                                        multiscale_maxscales=maxscales,
                                        rm_deconvolution=polalign_rm_deconvolution_available(),
-                                       parallel_deconvolution=args['paralleldeconvolution'],
+                                       parallel_deconvolution=paralleldeconvolution,
                                        parallel_gridding=args['parallelgridding']), log=True)
 
-    # off-axis sources are left out of the model
     with table(mslist_pa[0] + '/FIELD', ack=False) as t:
         phasedir = np.degrees(t.getcol('PHASE_DIR')[0, 0])
-    # primary-beam HPBW: the smallest of the MSs, each at its central frequency
-    hpbw = min(primary_beam_fwhm_deg(telescope_of(ms), 0.5 * (f.min() + f.max()))
-               for ms, f in zip(mslist_pa, ms_channel_frequencies(mslist_pa)))
-    radius, radius_text = polalign_model_radius(args['polalign_radius'], args['polalign_radius_hpbw'],
-                                                args['polalign_region'], hpbw)
+    if radius is not None and 0.5 * imsize_pa * float(args['pixelscale']) / 3600. < radius:
+        terminal_print('WARNING: polalign: the Q/U image (%d pixels) does not cover the model radius %s: '
+                       'the model is cut off at the image edge' % (imsize_pa, radius_text))
     kept = polalign_mask_model(modelname, (phasedir[0] % 360., phasedir[1]), radius=radius,
                                region=args['polalign_region'])
     terminal_print('polalign: model kept within ' + radius_text
@@ -2666,6 +2685,17 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                  convert_tec=True, merge_all_in_one=merge_all_in_one,
                  propagate_weights=True, single_pol=single_pol_merge, pol_basis=merge_basis,
                  compact_axes=args['reduce_h5size'])
+        # merged solutions with polalign (solved in this cycle, or in a --preapplyH5-list file): marked,
+        # so that pre-applying them marks the MS (POLALIGN_APPLIED) and --auto does not solve it again
+        polalign_mark = None
+        if 'polalign' in args['soltype_list'] and \
+                selfcalcycle >= soltypecycles_list[args['soltype_list'].index('polalign')][msnumber]:
+            polalign_mark = 'facetselfcal polalign, cycle ' + str(selfcalcycle) + ', ' + os.getcwd()
+        else:
+            polalign_mark = next((mark for mark in (h5_polalign(h5) for h5 in parmdbmergelist[msnumber])
+                                  if mark is not None), None)
+        if polalign_mark is not None:
+            set_h5_polalign(parmdbmergename, polalign_mark)
         # add CS stations back for superstation (only LOFAR MSs are phased up)
         phasedup_ms = mslist_beforephaseup is not None and telescope_of(ms) == 'LOFAR'
         if phasedup_ms:
@@ -4258,13 +4288,19 @@ def _predict_ms_groups(mslist, maxms):
     return groups
 
 
+def merged_h5_of_cycle(mslist, selfcalcycle):
+    """Merged h5parm of every MS for a selfcal cycle (h5_solutions/merged_selfcalcycleNNN_<ms>.h5)."""
+    return ['h5_solutions/merged_selfcalcycle' + str(selfcalcycle).zfill(3) + '_' + os.path.basename(ms) + '.h5'
+            for ms in mslist]
+
+
 def remove_outside_box(mslist, imagebasename, pixsize, imsize,
                        channelsout, single_dual_speedup=True,
                        outcol='SUBTRACTED_DATA', dysco=True, userbox=None,
                        idg=False, h5list=[], facetregionfile=None,
                        disable_primary_beam=False, ddcor=True, parallelgridding=1,
                        metadata_compression=True, avgfreqstep=1, avgtimestep=1,
-                       predict_maxms=None):
+                       predict_maxms=None, corrected_h5list=None):
     """
     Removes emission outside a specified box region from measurement sets (MS) by predicting and subtracting the model
     within the defined region. Optionally applies direction-dependent calibration corrections and manages output columns.
@@ -4298,6 +4334,10 @@ def remove_outside_box(mslist, imagebasename, pixsize, imsize,
         If True, disables primary beam correction during prediction (default: False).
     ddcor : bool, optional
         If True, applies direction-dependent corrections after subtraction (default: True).
+    corrected_h5list : list of str or None, optional
+        Merged h5parm per MS whose solutions are in CORRECTED_DATA (direction-independent extract).
+        When it contains polalign solutions, or when DATA or the applied h5list do, the extracted MS
+        gets the POLALIGN_APPLIED keyword.
     parallelgridding : int, optional
         Number of parallel gridding threads (default: 1).
     metadata_compression : bool, optional
@@ -4344,7 +4384,7 @@ def remove_outside_box(mslist, imagebasename, pixsize, imsize,
         boxsize = float(userbox) # userbox is a number
         # overwrite boxsize value here with user specified number
         userbox = 'templatebox.reg' # set this as we are going to use the template region file                 
-    except ValueError:
+    except (TypeError, ValueError):  # None (no --remove-outside-center-box), a region file, 'keepall' or 'auto'
         if userbox is not None and userbox != 'keepall' and userbox != 'auto':
             # so we have a user provided regionfile
             if not os.path.isfile(userbox):
@@ -4533,6 +4573,19 @@ def remove_outside_box(mslist, imagebasename, pixsize, imsize,
     with open('misc/extracted_ms.txt', 'w') as f:
         for ms in mslist:
             f.write(os.path.basename(ms) + output_suffix + '\n')
+
+    # the extracted data contain a polalign correction: from DATA, from CORRECTED_DATA (solutions of
+    # this run) or from the applied direction-dependent solutions
+    for ms_id, ms in enumerate(mslist):
+        out = os.path.basename(ms) + output_suffix
+        mark = polalign_applied(ms)
+        if mark is None and len(h5list) == 0 and corrected_h5list is not None and \
+                os.path.isfile(corrected_h5list[ms_id]):
+            mark = h5_polalign(corrected_h5list[ms_id])
+        if mark is None and output_suffix == '.extracted_ddcor':
+            mark = h5_polalign(h5list[ms_id])
+        if mark is not None and os.path.isdir(out):
+            mark_polalign_applied(out, mark)
   
     # remove templatebox.reg if it exists to clean things up
     if os.path.exists('templatebox.reg'):
@@ -5566,6 +5619,83 @@ def default_robust(telescope, freq):
     return 0.0
 
 
+def add_auto_polalign(mslist, freq, telescope, log=True):
+    """
+    --auto (MeerKAT DI): add soltype polalign as the last solve when the data allow it (see
+    --auto-polalign and submods/polalign_run.auto_blocker). Called after the --auto solve lists and
+    --stop are set; sets args['polalign_auto_added'].
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets.
+    freq : float
+        Central frequency (Hz).
+    telescope : str or None
+        Telescope of the run.
+    log : bool, optional
+        Write the decision to the log and terminal (False for the preview of the settings).
+    """
+    args['polalign_auto_added'] = False
+    if args['auto_polalign'] is False:
+        return
+    solint = polalign_auto_solint(freq, [b - a for a, b in (polalign_time_range(ms) for ms in mslist)])
+    reason = polalign_auto_blocker(args, mslist, freq, telescope, polalign_hpbw(mslist), solint,
+                                   forced=args['auto_polalign'] is True)
+    if reason is not None:
+        if log:
+            message = 'polalign (polarisation-angle alignment) not added by --auto: ' + reason
+            logger.info(message)
+            # shown for --meerkatcal outputs, for which it would be expected, or when asked for
+            if args['auto_polalign'] is True or all(meerkatcal_applied(ms) for ms in mslist):
+                terminal_print(message)
+        return
+    # the --auto lists have one entry per soltype; polalign is the last solve
+    nsol = len(args['soltype_list'])
+    args['soltype_list'] = args['soltype_list'] + ['polalign']
+    args['soltypecycles_list'] = args['soltypecycles_list'] + [polalign_last_cycles_start(args['stop'], 0, 999)]
+    args['solint_list'] = args['solint_list'] + [solint]
+    args['smoothnessconstraint_list'] = args['smoothnessconstraint_list'] + [0.0]
+    args['resetsols_list'] = args['resetsols_list'] + [None]
+    if len(args['nchan_list']) == nsol:
+        args['nchan_list'] = args['nchan_list'] + [1]
+    args['polalign_auto_added'] = True
+    if log:
+        message = ('--auto: polalign (polarisation-angle alignment) added as the last solve, solution interval '
+                   + solint + ', in the last 2 cycles (from cycle ' + str(args['soltypecycles_list'][-1])
+                   + ' with --stop ' + str(args['stop']) + ')')
+        logger.info(message)
+        terminal_print(message)
+
+
+def update_auto_polalign_start(selfcalcycle, mslist, soltypecycles_list):
+    """
+    --auto polalign: keep it in the last two cycles when --stop changed (high dynamic range data,
+    misc/stop request), as long as it has not been solved yet. Called before the solves of a cycle.
+
+    Parameters
+    ----------
+    selfcalcycle : int
+        Current cycle.
+    mslist : list of str
+        Measurement Sets.
+    soltypecycles_list : list
+        Start cycle per soltype and MS (updated in place).
+    """
+    if not args.get('polalign_auto_added') or 'polalign' not in args['soltype_list']:
+        return
+    k = args['soltype_list'].index('polalign')
+    current = min(soltypecycles_list[k][ms_id] for ms_id in range(len(mslist)))
+    start = polalign_last_cycles_start(args['stop'], selfcalcycle, current)
+    if start != current:
+        message = ('polalign (--auto): first polalign cycle %d instead of %d (--stop %d)'
+                   % (start, current, args['stop']))
+        logger.info(message)
+        terminal_print(message)
+        for ms_id in range(len(mslist)):
+            soltypecycles_list[k][ms_id] = start
+
+
 def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
     """
     Perform basic setup and metadata checks for input MSs.
@@ -5851,6 +5981,9 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
                 args['smoothnessconstraint_list'] = [100., 5.0, 75., 75.] 
             if (freq >= 1.7e9) and (freq < 4.0e9):  # S-band
                 args['smoothnessconstraint_list'] = [150., 7.5, 100., 100.] 
+
+            # polarisation-angle alignment (soltype polalign) in the last cycles for --meerkatcal targets
+            add_auto_polalign(mslist, freq, telescope, log=create_directories)
             
  
             # tmp
@@ -7207,7 +7340,8 @@ def main():
                                avgtimestep=args['remove_outside_center_avgtimestep'],
                                avgfreqstep=args['remove_outside_center_avgfreqstep'],
                                ddcor=not args['remove_outside_center_noddcor'],
-                               predict_maxms=args['remove_outside_center_predict_maxms'])
+                               predict_maxms=args['remove_outside_center_predict_maxms'],
+                               corrected_h5list=merged_h5_of_cycle(mslist, i - 1))
             # remove_outside_box gzips the model images itself
             if not args['keepmodelcolumns']:
                 remove_model_columns(mslist)
@@ -7281,7 +7415,8 @@ def main():
                                        avgtimestep=args['remove_outside_center_avgtimestep'],
                                        avgfreqstep=args['remove_outside_center_avgfreqstep'],
                                        ddcor=not args['remove_outside_center_noddcor'],
-                                       predict_maxms=args['remove_outside_center_predict_maxms'])
+                                       predict_maxms=args['remove_outside_center_predict_maxms'],
+                                       corrected_h5list=merged_h5_of_cycle(mslist, i - 1))
                   
                 if not args['keepmodelcolumns']:
                     remove_model_columns(mslist)
@@ -7410,6 +7545,8 @@ def main():
         soltypecycles_list, solint_list, smoothnessconstraint_list, automaskthreshold_selfcalcycle, maskthreshold_selfcalcycle = autodetect_highDR(i, mslist, single_telescope(mslist), soltypecycles_list, solint_list, smoothnessconstraint_list, args, stop_fixed=stop_fixed_by_request)
         if args['stop'] != stop_before_highDR:
             _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
+        # --auto polalign: in the last two cycles of the (possibly changed) number of cycles
+        update_auto_polalign_start(i, mslist, soltypecycles_list)
 
         # REDETERMINE SOLINTS IF REQUESTED
         if (i >= 0) and (args['usemodeldataforsolints']):
@@ -7665,7 +7802,8 @@ def main():
                                avgtimestep=args['remove_outside_center_avgtimestep'],
                                avgfreqstep=args['remove_outside_center_avgfreqstep'],
                                ddcor=not args['remove_outside_center_noddcor'],
-                               predict_maxms=args['remove_outside_center_predict_maxms'])
+                               predict_maxms=args['remove_outside_center_predict_maxms'],
+                               corrected_h5list=merged_h5_of_cycle(mslist, i))
                    
 
         # compress model images with gzip to save space

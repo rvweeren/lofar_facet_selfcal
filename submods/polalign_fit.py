@@ -310,7 +310,12 @@ def fit_joint(S, lam2, rm_of_row, psi_of_rm, mpow=None, dpow=None, nvis=None, rm
         raise ValueError('fit_joint: needs more than one frequency (lambda^2) to separate psi0 and RM')
     if rmstep is None:
         rmstep = 0.1 * np.pi / span  # RM resolution ~ pi / span(lambda^2) for a rotation of 2 RM lambda^2
-    grid = np.arange(-rmmax, rmmax + 0.5 * rmstep, rmstep)
+    # within +-rmmax, symmetric around 0 and containing it (a step larger than rmmax: the start RM 0)
+    if np.isfinite(rmstep) and rmstep > 0:
+        m = int(np.floor(rmmax / rmstep + 1e-9))
+        grid = rmstep * np.arange(-m, m + 1)
+    else:  # no valid data
+        grid = np.zeros(1)
 
     # start: per RM parameter the RM of the largest |sum S exp(-2i RM lambda^2)| (independent of psi0)
     amp = np.zeros((K, len(grid)), dtype=complex)
