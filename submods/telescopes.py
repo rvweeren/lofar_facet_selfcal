@@ -210,6 +210,40 @@ def meerkatcal_applied(ms):
         return False
 
 
+# solution table of the --meerkatcal polarisation-angle stage (cross-hand phase), as listed in
+# MEERKATCAL_APPLIED (XFSOLVE_H5 in submods/meerkat_cal/pipeline.py)
+MEERKATCAL_ANGLE_TABLE = 'meerkatcal_polcal_xfsolve.h5'
+
+
+def meerkatcal_angle_calibrated(ms):
+    """
+    Whether a --meerkatcal target output has a calibrated polarisation angle.
+
+    MEERKATCAL_APPLIED lists the solution tables applied to the target. The cross-hand phase table of
+    the angle stage (celestial calibrator, noise diode or null-V) is only in it when that stage
+    produced a usable solution: not for the standard and leakage levels, nor when the stage was
+    skipped (no noise-diode firing found, fully flagged solutions).
+
+    Parameters
+    ----------
+    ms : str
+        Path to the Measurement Set.
+
+    Returns
+    -------
+    bool
+        True if MEERKATCAL_APPLIED lists the angle table, False otherwise (or if it cannot be read).
+    """
+    try:
+        with table(str(ms), ack=False) as t:
+            if 'MEERKATCAL_APPLIED' not in t.keywordnames():
+                return False
+            applied = str(t.getkeyword('MEERKATCAL_APPLIED'))
+    except RuntimeError:
+        return False
+    return MEERKATCAL_ANGLE_TABLE in [entry.strip() for entry in applied.split(',')]
+
+
 def single_telescope(mslist):
     """
     The telescope of a list of Measurement Sets, if they all come from one telescope.

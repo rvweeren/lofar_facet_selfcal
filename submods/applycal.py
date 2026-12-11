@@ -116,11 +116,16 @@ def preapply(H5filelist, mslist, updateDATA=True, dysco=True):
     -------
     None
     """
+    from submods.polalign_run import h5_polalign, mark_polalign_applied
     for ms in mslist:
         parmdb = time_match_mstoH5(H5filelist, ms)
         applycal(ms, parmdb, msincol='DATA', msoutcol='CORRECTED_DATA', dysco=dysco)
         if updateDATA:
             run("taql 'update " + ms + " set DATA=CORRECTED_DATA'", taql=True)
+            # DATA now contain the polalign correction of the solutions (--auto does not solve it again)
+            mark = h5_polalign(parmdb)
+            if mark is not None:
+                mark_polalign_applied(ms, mark)
     return
 
 

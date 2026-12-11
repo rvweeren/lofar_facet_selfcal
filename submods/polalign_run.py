@@ -49,6 +49,17 @@ MULTISCALE_MAXSCALES = 4
 # automatic groups: MSs with the same observation metadata belong to one observation unless their data
 # are further apart in time than this (seconds)
 GROUP_MAXGAP = 6 * 3600.
+# Q/U model image: width over the model diameter, and smallest size (pixels)
+MODEL_IMSIZE_MARGIN = 1.25
+MODEL_IMSIZE_MIN = 256
+# main-table keyword of an MS whose DATA contain a polalign correction, and the root attribute of an
+# h5parm that contains polalign solutions
+APPLIED_KEYWORD = 'POLALIGN_APPLIED'
+H5_ATTRIBUTE = 'polalign'
+# --auto (MeerKAT): polalign in the last AUTO_NCYCLES cycles, RM solution interval per band (S-band:
+# one RM per MS, see auto_solint)
+AUTO_NCYCLES = 2
+AUTO_SOLINT = {'UHF': '10min', 'L': '20min'}
 
 
 def parse_duration(value):
@@ -269,7 +280,9 @@ _WSCLEAN_OPTIONS = {}
 #   model a second time.
 # - With -multiscale and -parallel-deconvolution together, the inner multiscale algorithm keeps the
 #   iteration limit 0 of the peak-finding pass, so the minor loop never finishes.
-# Set to True for a WSClean version in which both are fixed.
+# Set to True for a WSClean version in which both are fixed. Note that -rm-deconvolution also switches
+# on WSClean's RM spectral fitting of the components (as -fit-rm does), which the Q/U model otherwise
+# does not use.
 USE_RM_DECONVOLUTION = False
 
 
@@ -284,9 +297,10 @@ def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscal
                           parallel_deconvolution=0, parallel_gridding=1):
     """
     WSClean command for the Q/U model (no primary-beam correction: the model is predicted as imaged).
-    With several output channels, each CLEAN component gets a Faraday-thin spectrum (-fit-rm), and with
-    rm_deconvolution the peaks are found in Faraday depth (-rm-deconvolution), except with multiscale
-    and parallel_deconvolution together.
+    With several output channels, the channels are joined (peaks found in the sum of the squared Q and U
+    channel images), and each CLEAN component has a free value per channel and polarisation: no spectral
+    fitting (no -fit-rm). With rm_deconvolution the peaks are found in Faraday depth (-rm-deconvolution),
+    except with multiscale and parallel_deconvolution together.
     With multiscale, at most multiscale_maxscales scales are used: the large scales of a polarised
     model are poorly constrained.
     parallel_deconvolution (sub-image size in pixels, 0 = off) and parallel_gridding follow the
@@ -294,8 +308,8 @@ def model_imaging_command(mslist, name, divfreqs, channelsout, imsize, pixelscal
     """
     cmd = 'wsclean -no-update-model-required -reorder -parallel-reordering 4 -pol QU -join-polarizations '
     if channelsout > 1:
-        # -fit-rm: the spectrum of each component is a Faraday-thin lambda^2 sinusoid
-        cmd += '-join-channels -squared-channel-joining -fit-rm '
+        # no -fit-rm: a free value per channel, so the model is not restricted to Faraday-thin spectra
+        cmd += '-join-channels -squared-channel-joining '
         # peak finding in Faraday depth (WSClean versions that have it); WSClean 3.8 does not finish
         # with -rm-deconvolution, -multiscale and -parallel-deconvolution together
         if rm_deconvolution and not (multiscale and parallel_deconvolution > 0):
@@ -353,6 +367,211 @@ def model_radius(radius=None, radius_hpbw=None, region=None, hpbw=None):
             return None, 'the region'
         radius_hpbw = DEFAULT_RADIUS_HPBW
     return radius_hpbw * hpbw, '%.3f deg (%.2f x HPBW %.3f deg)' % (radius_hpbw * hpbw, radius_hpbw, hpbw)
+
+
+def model_imsize(radius, pixelscale, imsize_max, margin=MODEL_IMSIZE_MARGIN):
+    """
+    Size (pixels) of the Q/U model image: the model circle (diameter 2 * radius) times margin, at the
+    pixel scale of the Stokes I image, even, at most the Stokes I image size. The model outside the
+    radius is set to zero after the imaging, so the full Stokes I field does not have to be imaged.
+
+    Parameters
+    ----------
+    radius : float or None
+        Model radius in degrees (model_radius); None (region only) gives imsize_max.
+    pixelscale : float
+        Pixel scale in arcsec.
+    imsize_max : int
+        Stokes I image size (--imsize).
+    margin : float, optional
+        Image width over the model diameter.
+
+    Returns
+    -------
+    int
+    """
+    if radius is None:
+        return int(imsize_max)
+    n = int(math.ceil(2. * radius * 3600. * margin / float(pixelscale)))
+    n += n % 2
+    return int(min(max(n, MODEL_IMSIZE_MIN), int(imsize_max)))
+
+
+def last_cycles_start(stop, cycle, current_start, ncycles=AUTO_NCYCLES):
+    """
+    First polalign cycle when polalign is solved in the last ncycles cycles of a run (--auto).
+
+    --stop can change during a run (raised for high dynamic range data, misc/stop requests), so the
+    first cycle is derived again before every solve, as long as polalign has not been solved yet.
+    Once started it is kept: the first polalign cycle images the model from one group, later cycles
+    from all MSs. Cycle 0 is never used (its model would come from data without any self-calibration).
+
+    Parameters
+    ----------
+    stop : int
+        Number of cycles of the run (--stop; cycles 0 .. stop-1).
+    cycle : int
+        Current cycle, before its solve.
+    current_start : int
+        First polalign cycle so far.
+    ncycles : int, optional
+        Number of final cycles with polalign.
+
+    Returns
+    -------
+    int
+    """
+    if cycle > current_start:  # polalign already solved in an earlier cycle
+        return int(current_start)
+    return int(max(1, cycle, int(stop) - int(ncycles)))
+
+
+def auto_solint(freq, durations):
+    """
+    --solint-list entry of polalign in --auto (MeerKAT): the RM solution interval per band.
+
+    UHF and L: intervals that follow the change of the ionospheric RM during the observation. S-band:
+    that change rotates the angle by less than about a degree (lambda^2 ~ 0.01 m^2), so one RM per MS
+    (an interval longer than the longest MS): polalign then aligns the observations with each other.
+
+    Parameters
+    ----------
+    freq : float
+        Central frequency (Hz).
+    durations : list of float
+        Time span (s) of every MS.
+
+    Returns
+    -------
+    str
+    """
+    if freq < 1.0e9:
+        return AUTO_SOLINT['UHF']
+    if freq < 1.7e9:
+        return AUTO_SOLINT['L']
+    return '%dmin' % (int(math.ceil(max(durations) / 60.)) + 1)
+
+
+def auto_blocker(args, mslist, freq, telescope, hpbw, solint, forced=False):
+    """
+    Reason why --auto does not add polalign to a run, or None.
+
+    Parameters
+    ----------
+    args : dict
+        facetselfcal options, after the --auto settings (imsize, pixelscale, stop).
+    mslist : list of str
+        Measurement Sets.
+    freq : float
+        Central frequency (Hz).
+    telescope : str or None
+        Telescope of the run (None for a run that combines telescopes).
+    hpbw : float
+        Primary-beam HPBW in degrees (the smallest of the MSs, at their central frequencies).
+    solint : str
+        --solint-list entry polalign would get (auto_solint).
+    forced : bool, optional
+        --auto-polalign given: the checks that polalign was not applied to the data before and that
+        the image covers the model radius are skipped.
+
+    Returns
+    -------
+    str or None
+    """
+    from submods.solints import format_solint
+    from submods.telescopes import meerkatcal_angle_calibrated
+
+    if telescope != 'MeerKAT':
+        return 'only for MeerKAT data (one telescope)'
+    if args['DDE']:
+        return 'not with --DDE (polalign is direction independent)'
+    if args['bandpass']:
+        return 'not with --bandpass'
+    if args['stack']:
+        return 'not with --stack'
+    if args['docircular'] or args['dolinear']:
+        return 'not with --docircular or --dolinear'
+    if args['stop'] is None or int(args['stop']) < 2:
+        return '--stop is below 2 (polalign is solved from cycle 1 on)'
+    for ms in mslist:
+        if not meerkatcal_angle_calibrated(ms):
+            return (os.path.basename(ms) + ' is not a --meerkatcal output with a calibrated polarisation angle '
+                    '(MEERKATCAL_APPLIED does not list the cross-hand phase table)')
+        with table(ms, ack=False) as t:
+            frame = t.getkeyword('MEERKATCAL_FRAME') if 'MEERKATCAL_FRAME' in t.keywordnames() else 'sky'
+        if frame != 'sky':
+            return os.path.basename(ms) + ' is not in the sky frame (MEERKATCAL_FRAME=' + str(frame) + ')'
+        with table(ms + '/POLARIZATION', ack=False) as t:
+            if len(t.getcol('CORR_TYPE')[0]) != 4:
+                return os.path.basename(ms) + ' does not have all four correlations'
+    msgroup = observation_groups(mslist, args.get('polalign_groups', 'auto'))
+    if freq >= 1.7e9 and len(set(msgroup)) < 2:
+        return ('S-band data of one observation: the change of the ionospheric RM during the observation '
+                'rotates the angle by less than about a degree')
+    nintervals = []
+    for ms in mslist:
+        size, ntimes = format_solint(solint, ms, return_ntimes=True)
+        nintervals.append(int(math.ceil(ntimes / max(int(size), 1))))
+    if changes_nothing(nintervals, [_time_range(ms) for ms in mslist], msgroup):
+        return 'one observation not longer than the polalign solution interval (' + solint + ')'
+    if forced:
+        return None
+    for ms in mslist:
+        value = polalign_applied(ms)
+        if value is not None:
+            return 'polalign was already applied to the data of ' + os.path.basename(ms) + ' (' + value + ')'
+    for h5 in args.get('preapplyH5_list') or []:
+        value = h5_polalign(h5) if h5 is not None and os.path.isfile(h5) else None
+        if value is not None:
+            return '--preapplyH5-list ' + os.path.basename(h5) + ' contains polalign solutions (' + value + ')'
+    radius, radius_text = model_radius(args['polalign_radius'], args['polalign_radius_hpbw'],
+                                       args['polalign_region'], hpbw)
+    if radius is not None:
+        halfwidth = 0.5 * float(args['imsize']) * float(args['pixelscale']) / 3600.
+        if halfwidth < radius:
+            return ('the image (half width %.3f deg) does not cover the radius of the polarised model, %s'
+                    % (halfwidth, radius_text))
+    return None
+
+
+def polalign_applied(ms):
+    """POLALIGN_APPLIED keyword of an MS (its DATA contain a polalign correction), or None."""
+    try:
+        with table(str(ms), ack=False) as t:
+            if APPLIED_KEYWORD in t.keywordnames():
+                return str(t.getkeyword(APPLIED_KEYWORD))
+    except RuntimeError:
+        pass
+    return None
+
+
+def mark_polalign_applied(ms, value):
+    """
+    Write the POLALIGN_APPLIED keyword in the main table of an MS: its DATA contain a polalign
+    correction. DP3 copies main-table keywords to the MSs it writes (averaged and extracted copies).
+    """
+    with table(str(ms), ack=False, readonly=False) as t:
+        t.putkeyword(APPLIED_KEYWORD, str(value))
+
+
+def h5_polalign(h5parm):
+    """The polalign root attribute of an h5parm (it contains polalign solutions), or None."""
+    import tables
+    try:
+        with tables.open_file(h5parm, mode='r') as h5:
+            if H5_ATTRIBUTE in h5.root._v_attrs._f_list():
+                value = h5.root._v_attrs[H5_ATTRIBUTE]
+                return value.decode() if isinstance(value, bytes) else str(value)
+    except (OSError, tables.exceptions.HDF5ExtError):
+        pass
+    return None
+
+
+def set_h5_polalign(h5parm, value):
+    """Mark an h5parm as containing polalign solutions (root attribute)."""
+    import tables
+    with tables.open_file(h5parm, mode='a') as h5:
+        h5.root._v_attrs[H5_ATTRIBUTE] = str(value)
 
 
 def predict_command(ms, name, divfreqs, channelsout, ncpu=None, storagemanager=None):
@@ -501,13 +720,32 @@ def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None):
     return out
 
 
-def plot_solutions(sumsfile, fit, gauge, outfile, title=''):
-    """RM(t) and psi0(t) (after the gauge shift) with their errors, and beta at the band edges, of one MS."""
+TIME_LABEL = 'time since the start of the observation (h)'
+
+
+def _plot_hours(times, t0=None):
+    """Hours since t0 (MJD seconds), or since the first time when t0 is None."""
+    times = np.asarray(times, dtype=float)
+    return (times - (times[0] if t0 is None else t0)) / 3600.
+
+
+def plot_name(ms):
+    """Name of an MS in plot titles: its base name, without the trailing '.copy' and '.avg' of
+    facetselfcal's working copies (as in the calibration report)."""
+    name = os.path.basename(os.path.normpath(ms))
+    return re.sub(r'(?:\.(?:copy|avg))+$', '', name, flags=re.IGNORECASE)
+
+
+def plot_solutions(sumsfile, fit, gauge, outfile, title='', t0=None):
+    """
+    RM(t) and psi0(t) (after the gauge shift) with their errors, and beta at the band edges, of one MS.
+    Time is in hours since t0 (MJD seconds; default: the first time of the MS).
+    """
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = (d['time'] - d['time'][0]) / 3600.
+    t = _plot_hours(d['time'], t0)
     rm = fit['rm'] - gauge[1]
     psi0_t = np.asarray(fit.get('psi0_t', np.full(len(t), fit['psi0'])), dtype=float) - gauge[0]
     psi0_err_t = np.asarray(fit.get('psi0_err_t', np.full(len(t), fit['psi0_err'])), dtype=float)
@@ -524,7 +762,7 @@ def plot_solutions(sumsfile, fit, gauge, outfile, title=''):
         ax[2].plot(t, np.degrees(psi0_t + rm * l2), 'o', ms=3,
                    label='%.0f MHz' % (C_LIGHT / np.sqrt(l2) / 1e6))
     ax[2].set_ylabel('rotation (deg)')
-    ax[2].set_xlabel('time (h)')
+    ax[2].set_xlabel(TIME_LABEL)
     ax[2].legend()
     for a in ax:
         a.tick_params(direction='in', top=True, right=True)
@@ -538,7 +776,7 @@ def _scistyle(ax):
     ax.minorticks_on()
 
 
-def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
+def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32, t0=None):
     """
     Measured rotation against lambda^2 per solution interval, per frequency group of the robust fit,
     with the fit psi0 + RM_t lambda^2 (relative to the model, before the frame shift). Down-weighted
@@ -548,15 +786,15 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = (d['time'] - d['time'][0]) / 3600.
+    t = _plot_hours(d['time'], t0)
     res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
     glam2 = (C_LIGHT / gfreq) ** 2
     nt = len(t)
     blocks = np.arange(nt) if nt <= maxpanels else np.unique(np.round(np.linspace(0, nt - 1, maxpanels)).astype(int))
     ncol = min(8, len(blocks))
     nrow = int(np.ceil(len(blocks) / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(2.2 * ncol + 0.6, 1.9 * nrow + 0.8), sharex=True, sharey=True,
-                             squeeze=False)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(max(2.2 * ncol + 0.6, 7.5), 1.9 * nrow + 1.0), sharex=True,
+                             sharey=True, squeeze=False)
     l2 = np.linspace(glam2.min(), glam2.max(), 50)
     rm = fit['rm']
     psi0_t = np.asarray(fit.get('psi0_t', np.full(nt, fit['psi0'])), dtype=float)
@@ -586,15 +824,18 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32):
         ax.set_xlabel(r'$\lambda^2$ (m$^2$)', fontsize=8)
     for ax in axes[:, 0]:
         ax.set_ylabel('rotation (deg)', fontsize=8)
-    fig.suptitle(title + r'  rotation w.r.t. the model per frequency group and fit $\psi_0$ + RM(t) $\lambda^2$ '
-                 + (r'($\psi_0$ = %.2f$^\circ$)' % np.degrees(fit['psi0']) if fit.get('n_psi0', 1) == 1
-                    else r'($\psi_0$ per interval)') + '; open: down-weighted', fontsize=9)
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    psi0_text = (r'$\psi_0$ = %.2f$^\circ$' % np.degrees(fit['psi0']) if fit.get('n_psi0', 1) == 1
+                 else r'$\psi_0$ per interval')
+    fig.suptitle(title, fontsize=10, y=1. - 0.08 / fig.get_figheight(), va='top')
+    fig.text(0.5, 1. - 0.32 / fig.get_figheight(),
+             'rotation relative to the model per frequency group; open symbols: down-weighted\n'
+             r'red: fit $\psi_0$ + RM $\lambda^2$ (' + psi0_text + ')', ha='center', va='top', fontsize=8.5)
+    fig.tight_layout(rect=(0, 0, 1, 1. - 0.75 / fig.get_figheight()))
     fig.savefig(outfile, dpi=90)
     plt.close(fig)
 
 
-def plot_weights(sumsfile, fit, outfile, title=''):
+def plot_weights(sumsfile, fit, outfile, title='', t0=None):
     """
     Robust weights per solution interval and frequency group (top) and the angle residual per
     frequency group, averaged over time with the robust weights (bottom).
@@ -603,7 +844,7 @@ def plot_weights(sumsfile, fit, outfile, title=''):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = (d['time'] - d['time'][0]) / 3600.
+    t = _plot_hours(d['time'], t0)
     res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
     fig, ax = plt.subplots(2, 1, figsize=(8, 6.5), gridspec_kw=dict(height_ratios=(1.3, 1)))
     dt = np.median(np.diff(t)) if len(t) > 1 else 1.
@@ -615,7 +856,7 @@ def plot_weights(sumsfile, fit, outfile, title=''):
                       interpolation='nearest')
     ax[0].set_facecolor('0.85')  # no data
     fig.colorbar(im, ax=ax[0], label='robust weight')
-    ax[0].set_ylabel('time (h)')
+    ax[0].set_ylabel(TIME_LABEL)
     ax[0].set_title(title + '  down-weighted: %.0f%% of the weight' % (100. * fit['downweighted']))
     ok = np.isfinite(res) & has_data
     for weighted, style, label in ((False, 'o', 'all intervals'), (True, 's', 'robust weights')):
@@ -673,12 +914,19 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
     out = summarise(mslist, fits_, gauge, summaryfile, groupfits=groupfits, psi0_solint=psi0_solint) \
         if summaryfile is not None else None
     if plotdir is not None:
-        for ms, sumsfile, fit in zip(mslist, sums, fits_):
+        # time axis from the start of the observation: the first time of the MSs of each group
+        groups = list(msgroup) if msgroup is not None else list(range(len(mslist)))
+        tstart = {}
+        for g, sumsfile in zip(groups, sums):
+            first = float(np.min(np.load(sumsfile)['time']))
+            tstart[g] = min(tstart.get(g, first), first)
+        for ms, sumsfile, fit, g in zip(mslist, sums, fits_, groups):
             plotfile = plotdir(ms)
-            plot_solutions(sumsfile, fit, gauge, plotfile, title=os.path.basename(ms))
+            name = plot_name(ms)
+            plot_solutions(sumsfile, fit, gauge, plotfile, title=name, t0=tstart[g])
             base = plotfile[:-len('_nolosoto.png')] if plotfile.endswith('_nolosoto.png') else plotfile[:-4]
-            plot_lambda2(sumsfile, fit, base + '_lambda2_nolosoto.png', title=os.path.basename(ms))
-            plot_weights(sumsfile, fit, base + '_weights_nolosoto.png', title=os.path.basename(ms))
+            plot_lambda2(sumsfile, fit, base + '_lambda2_nolosoto.png', title=name, t0=tstart[g])
+            plot_weights(sumsfile, fit, base + '_weights_nolosoto.png', title=name, t0=tstart[g])
     return out
 
 

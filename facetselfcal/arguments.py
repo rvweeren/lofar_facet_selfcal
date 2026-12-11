@@ -848,6 +848,14 @@ def build_parser():
                                    help='For soltype polalign: number of output channels of the Q/U model, instead of the number set by --polalign-phimax. The default is None.',
                                    type=int,
                                    default=None)
+    calibrationparser.add_argument('--polalign-imsize',
+                                   help='For soltype polalign: size in pixels of the Q/U model image, at the pixel scale of the Stokes I image. None sets it from the model radius (the model diameter plus a 25%% margin, at most --imsize); with only --polalign-region (no radius) it is --imsize. A size that does not cover the model radius cuts off the model. The default is None.',
+                                   type=int,
+                                   default=None)
+    calibrationparser.add_argument('--auto-polalign',
+                                   help='With --auto for MeerKAT direction-independent selfcal (not --bandpass): add soltype polalign (see --soltype-list) in the last two cycles, when every MS is a --meerkatcal output with a calibrated polarisation angle (MEERKATCAL_APPLIED lists the cross-hand phase table), in the sky frame, with four correlations. The RM solution interval is 10min for UHF and 20min for L-band; S-band data get one RM per MS and polalign only with more than one observation (see --polalign-groups). The first polalign cycle follows the number of cycles when --stop changes during the run (high dynamic range data, misc/stop requests). polalign is not added when the data already contain a polalign correction (keyword POLALIGN_APPLIED, written on MSs extracted with --remove-outside-center after a run with polalign and on MSs to which --preapplyH5-list applied solutions with polalign, or a --preapplyH5-list file of the run contains polalign solutions), or when the image (--imsize times --pixelscale) does not cover the polarised model radius (--polalign-radius-hpbw); giving --auto-polalign skips these two checks. --no-auto-polalign switches it off. The default (None) is on in that case and off otherwise.',
+                                   default=None,
+                                   action=argparse.BooleanOptionalAction)
     
     blsmoothparser = parser.add_argument_group("-------------------------BLSmooth Settings-------------------------")
     # BLsmooth settings
@@ -1271,7 +1279,7 @@ def build_parser():
                         default='facetselfcal_config.txt',
                         type=str)
     parser.add_argument('--auto',
-                        help='Trigger fully automated processing for HBA extracted datasets, HBA long baseline facet-calibrators, MeerKAT L-band DI/DD, and MeerKAT UHF-band DI/DD. For DD --auto-directions functionality is used.',
+                        help='Trigger fully automated processing for HBA extracted datasets, HBA long baseline facet-calibrators, MeerKAT L-band DI/DD, and MeerKAT UHF-band DI/DD. For DD --auto-directions functionality is used. For MeerKAT DI selfcal of --meerkatcal outputs with a calibrated polarisation angle, polalign is added in the last two cycles (see --auto-polalign).',
                         action='store_true')
     parser.add_argument('--auto-directions',
                         help='Automatically determine directions for DD solves (under development).',

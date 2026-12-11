@@ -9187,8 +9187,9 @@ def _closure_chi2_section(run_root, ms_inputs):
 
 
 def _polalign_section(run_root, site_dir, ms_inputs):
-    """Polarisation-angle alignment (soltype polalign): fit summary per cycle and MS and the diagnostic
-    plots of the latest cycle (polalign/polalign_selfcalcycleNNN.json), or '' when absent."""
+    """Polarisation-angle and Faraday-rotation alignment (soltype polalign): the solutions of the latest
+    cycle per MS with their change from the previous cycle, the earlier cycles (collapsed) and the
+    diagnostic plots of the latest cycle (polalign/polalign_selfcalcycleNNN.json), or '' when absent."""
     results = {}
     for path in sorted((run_root / "polalign").glob("polalign_selfcalcycle*.json")):
         match = re.match(r"polalign_selfcalcycle(\d+)\.json$", path.name)
@@ -9204,50 +9205,103 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     def num(value, fmt):
         return "-" if value is None else fmt.format(value)
 
-    rows = []
-    for cycle in sorted(results):
-        data = results[cycle]
+    def shifted(value, offset):
+        return None if value is None else value - offset
+
+    def values(data):
+        """Per MS (sorted): label, fit and the psi0 and mean RM after the frame offset."""
         gauge_psi, gauge_rm = data.get("gauge_psi0_deg") or 0.0, data.get("gauge_rm") or 0.0
+        out = []
         for ms_name, fit in sorted((data.get("ms") or {}).items()):
-            rms = [value for value in fit.get("rm") or [] if value is not None]
-            rm_range = ("{:+.2f} .. {:+.2f}".format(min(rms) - gauge_rm, max(rms) - gauge_rm) if rms else "-")
-            scales = [value for value in fit.get("err_scale") or [] if value is not None]
-            psi0_cell = "{} ± {}".format(num(fit.get("psi0_deg") - gauge_psi if fit.get("psi0_deg") is not None
-                                             else None, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))
-            psi_t = [value for value, rm in zip(fit.get("psi0_t_deg") or [], fit.get("rm") or [])
-                     if value is not None and rm is not None]
-            if (fit.get("n_psi0") or 1) > 1 and psi_t:
-                psi0_cell += " (range {:+.1f} .. {:+.1f})".format(min(psi_t) - gauge_psi, max(psi_t) - gauge_psi)
-            rows.append(
-                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"
-                "<td>{}</td><td>{}</td></tr>".format(
-                    cycle, _escape(_configured_ms_label(ms_name, ms_inputs)),
-                    num(fit.get("group"), "{}"),
-                    _escape(psi0_cell),
-                    _escape("{} ± {}".format(num(fit.get("rm_mean") - gauge_rm if fit.get("rm_mean") is not None
-                                                 else None, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))),
-                    _escape(rm_range),
-                    _escape("{} / {}".format(num(fit.get("err_scale_psi0"), "{:.2f}"),
-                                             num(_median(scales) if scales else None, "{:.2f}"))),
-                    num(100.0 * fit["downweighted"] if fit.get("downweighted") is not None else None, "{:.0f}%"),
-                    _escape("{:+.2f}° / {:+.3f}".format(gauge_psi, gauge_rm)),
-                )
-            )
+            out.append((ms_name, fit, shifted(fit.get("psi0_deg"), gauge_psi), shifted(fit.get("rm_mean"), gauge_rm)))
+        return out
+
+    def ms_cells(data, ms_name, fit, psi0, rm_mean):
+        """Table cells of one MS: name, group, psi0, mean RM, RM(t) range, error scales, down-weighted."""
+        gauge_psi, gauge_rm = data.get("gauge_psi0_deg") or 0.0, data.get("gauge_rm") or 0.0
+        rms = [value for value in fit.get("rm") or [] if value is not None]
+        rm_range = "{:+.2f} .. {:+.2f}".format(min(rms) - gauge_rm, max(rms) - gauge_rm) if rms else "-"
+        scales = [value for value in fit.get("err_scale") or [] if value is not None]
+        psi0_cell = "{} ± {}".format(num(psi0, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))
+        # the range of psi0 only when this MS spans more than one psi0 interval
+        psi_t = sorted({round(value, 6) for value, rm in zip(fit.get("psi0_t_deg") or [], fit.get("rm") or [])
+                        if value is not None and rm is not None})
+        if len(psi_t) > 1:
+            psi0_cell += " (range {:+.1f} .. {:+.1f})".format(psi_t[0] - gauge_psi, psi_t[-1] - gauge_psi)
+        return "".join("<td>{}</td>".format(cell) for cell in (
+            "<code>{}</code>".format(_escape(_configured_ms_label(ms_name, ms_inputs))),
+            num(fit.get("group"), "{}"),
+            _escape(psi0_cell),
+            _escape("{} ± {}".format(num(rm_mean, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))),
+            _escape(rm_range),
+            _escape("{} / {}".format(num(fit.get("err_scale_psi0"), "{:.2f}"),
+                                     num(_median(scales) if scales else None, "{:.2f}"))),
+            num(100.0 * fit["downweighted"] if fit.get("downweighted") is not None else None, "{:.0f}%"),
+        ))
+
+    def change(current, error, previous, fmt):
+        """Change from the previous cycle, with its size in units of the error of this cycle."""
+        if current is None or previous is None:
+            return "-", False
+        delta = current - previous
+        if not error:
+            return fmt.format(delta), False
+        return "{} ({:.1f}σ)".format(fmt.format(delta), abs(delta) / error), abs(delta) > error
+
+    def offset_text(data):
+        return "ψ {:+.2f}°, RM {:+.3f} rad/m²".format(data.get("gauge_psi0_deg") or 0.0, data.get("gauge_rm") or 0.0)
+
+    head = ('<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
+            '<th scope="col">Mean RM (rad/m²)</th><th scope="col">RM(t) range</th>'
+            '<th scope="col">Error scale ψ<sub>0</sub> / RM</th><th scope="col">Down-weighted</th>')
+    cycles = sorted(results)
+    latest = cycles[-1]
+    previous = {name: (psi0, rm_mean) for name, _, psi0, rm_mean in values(results[cycles[-2]])} \
+        if len(cycles) > 1 else {}
+    rows = []
+    for ms_name, fit, psi0, rm_mean in values(results[latest]):
+        cells = ms_cells(results[latest], ms_name, fit, psi0, rm_mean)
+        if previous:
+            prev_psi0, prev_rm = previous.get(ms_name, (None, None))
+            d_psi, big_psi = change(psi0, fit.get("psi0_err_deg"), prev_psi0, "{:+.2f}°")
+            d_rm, big_rm = change(rm_mean, fit.get("rm_mean_err"), prev_rm, "{:+.3f}")
+            text = "{} / {}".format(_escape(d_psi), _escape(d_rm))
+            cells += "<td>{}</td>".format("<strong>{}</strong>".format(text) if big_psi or big_rm else text)
+        rows.append("<tr>{}</tr>".format(cells))
+    change_head = ('<th scope="col">Change from cycle {}: ψ<sub>0</sub> / mean RM</th>'.format(cycles[-2])
+                   if previous else "")
     table = (
-        '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Cycle</th>'
-        '<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
-        '<th scope="col">Mean RM (rad/m²)</th><th scope="col">RM(t) range</th>'
-        '<th scope="col">Error scale ψ<sub>0</sub> / RM</th><th scope="col">Down-weighted</th>'
-        '<th scope="col">Frame offset ψ / RM</th></tr></thead>'
-        "<tbody>{}</tbody></table></div>".format("".join(rows))
+        '<p>Cycle {}. Frame offset, subtracted from all measurement sets: {}.</p>'.format(
+            latest, _escape(offset_text(results[latest])))
+        + '<div class="table-scroll"><table class="data-table"><thead><tr>' + head + change_head
+        + "</tr></thead><tbody>{}</tbody></table></div>".format("".join(rows))
     )
+    if len(cycles) > 1:
+        earlier_rows = []
+        for cycle in reversed(cycles[:-1]):
+            entries = values(results[cycle])
+            for k, (ms_name, fit, psi0, rm_mean) in enumerate(entries):
+                lead = ""
+                if k == 0:
+                    lead = '<td rowspan="{0}">{1}</td><td rowspan="{0}">{2}</td>'.format(
+                        len(entries), cycle, _escape(offset_text(results[cycle])))
+                earlier_rows.append("<tr>{}{}</tr>".format(lead, ms_cells(results[cycle], ms_name, fit, psi0, rm_mean)))
+        table += (
+            '<details><summary>Earlier cycles ({})</summary><div class="table-scroll"><table class="data-table">'
+            '<thead><tr><th scope="col">Cycle</th><th scope="col">Frame offset</th>{}</tr></thead>'
+            "<tbody>{}</tbody></table></div></details>".format(len(cycles) - 1, head, "".join(earlier_rows))
+        )
     explanation = (
         "<p>Per measurement set the rotation ψ<sub>0</sub> + RM(t) λ² that is applied, common to all "
-        "antennas, solved against a Stokes Q/U model of the field. The measurement sets of one group (one "
-        "observation) share ψ<sub>0</sub>; with a ψ<sub>0</sub> solution interval the table gives its "
-        "weighted mean and its range. ψ<sub>0</sub> and the mean RM are given after the frame offset (the "
-        "last column), which is subtracted from all measurement sets so that the error-weighted mean over "
-        "the groups, or the group of the reference measurement set, is zero.</p>"
+        "antennas, solved against a Stokes Q/U model of the field. It removes the change of the Faraday "
+        "rotation during each observation and aligns the observations with each other. The measurement sets of "
+        "one group (one observation) share ψ<sub>0</sub>; with a ψ<sub>0</sub> solution interval the table gives "
+        "its weighted mean, and its range when a measurement set spans more than one interval. ψ<sub>0</sub> and "
+        "the mean RM are given after the frame offset, which is subtracted from all measurement sets so that the "
+        "error-weighted mean over the groups, or the group of the reference measurement set, is zero.</p>"
+        "<p><strong>Change from the previous cycle:</strong> the solutions have converged when they no longer "
+        "change by more than their errors; the size of the change is given in units of the error of this cycle, "
+        "and changes larger than the error are in bold.</p>"
         "<p><strong>Error scale:</strong> the factor by which the uncertainties from the visibility noise are "
         "raised because the residual angles of the frequency groups scatter more than that noise (ψ<sub>0</sub> "
         "over all intervals / median over the RM intervals). Well above 1 means structure in frequency that "
@@ -9255,7 +9309,6 @@ def _polalign_section(run_root, site_dir, ms_inputs):
         "<strong>Down-weighted:</strong> fraction of the weight that the robust fit removed from outlying "
         "(interval, frequency group) cells; about 10% is expected from noise alone.</p>"
     )
-    latest = max(results)
     figures = []
     for ms_name in sorted((results[latest].get("ms") or {})):
         plot_dir = run_root / ("solution_plots_" + ms_name)
@@ -9276,7 +9329,7 @@ def _polalign_section(run_root, site_dir, ms_inputs):
         if figures else ""
     )
     return _section(
-        "Polarisation-angle alignment",
+        "Polarisation-angle and Faraday-rotation alignment",
         explanation + table + gallery,
         "Soltype polalign: rotation of the polarisation angle per measurement set.",
         section_id="polalign",

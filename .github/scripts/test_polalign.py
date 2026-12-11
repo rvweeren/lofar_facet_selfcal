@@ -345,9 +345,10 @@ def test_model_imaging_multiscale():
     assert '-multiscale -multiscale-scale-bias 0.7 -multiscale-max-scales 3 ' in cmd
     assert '-fit-rm' not in model_imaging_command(*common)  # one output channel
     multichan = (['a.ms'], 'm', [1.1e9, 1.3e9], 3) + common[4:]
-    assert '-join-channels -squared-channel-joining -fit-rm ' in model_imaging_command(*multichan)
+    assert '-join-channels -squared-channel-joining ' in model_imaging_command(*multichan)
+    assert '-fit-rm' not in model_imaging_command(*multichan)
     assert '-rm-deconvolution' not in model_imaging_command(*multichan)
-    assert '-fit-rm -rm-deconvolution ' in model_imaging_command(*multichan, rm_deconvolution=True)
+    assert '-squared-channel-joining -rm-deconvolution ' in model_imaging_command(*multichan, rm_deconvolution=True)
     assert '-rm-deconvolution' not in model_imaging_command(*common, rm_deconvolution=True)  # one channel
     assert '-parallel-deconvolution' not in model_imaging_command(*common)
     assert '-parallel-gridding' not in model_imaging_command(*common, parallel_gridding=1)
@@ -459,6 +460,15 @@ def test_diagnostic_plots_and_report_section(tmp_path):
     assert 'id="polalign"' in html and html.count('<tr>') == 3  # header + 2 MSs
     assert html.count('<img ') == 6
     assert '../solution_plots_a.ms/polalign1_selfcalcycle003_lambda2_nolosoto.png' in html
+    assert '<details>' not in html and 'Change from cycle' not in html
+    # an earlier cycle: collapsed table with the frame offset once per cycle, and the change per MS
+    earlier = json.loads(json.dumps(out))
+    earlier['ms']['a.ms']['psi0_deg'] += 10. * earlier['ms']['a.ms']['psi0_err_deg']
+    (run / "polalign" / "polalign_selfcalcycle002.json").write_text(json.dumps(earlier))
+    html = _polalign_section(run, site, names)
+    assert 'Change from cycle 2' in html and '<details><summary>Earlier cycles (1)</summary>' in html
+    assert html.count('rowspan="2"') == 2 and html.count('<strong>') >= 1
+    assert html.count('<img ') == 6  # plots of the latest cycle only
     assert _polalign_section(tmp_path / "empty", site, names) == ""
 
 
@@ -617,3 +627,161 @@ def test_changes_nothing():
     bands = [(t0, t0 + 3600.), (t0, t0 + 3600.)]
     assert changes_nothing([1, 1], bands, [0, 0])                   # split in frequency: one shared RM
     assert not changes_nothing([1, 1], bands, [0, 1])               # two observations
+
+
+def test_plot_name():
+    from submods.polalign_run import plot_name
+    assert plot_name('/data/P5.avg.ms.copy') == 'P5.avg.ms'
+    assert plot_name('obs.scan003.avg.ms.copy.avg') == 'obs.scan003.avg.ms'
+    assert plot_name('obs.ms.copy.avg.extracted.copy.avg/') == 'obs.ms.copy.avg.extracted'
+    assert plot_name('obs.ms') == 'obs.ms'
+
+
+def test_model_imsize():
+    """Q/U model image: model diameter plus 25%, even, at most --imsize; region only: --imsize."""
+    from submods.polalign_run import MODEL_IMSIZE_MIN, model_imsize
+    assert model_imsize(0.525, 1.8, 12000) == 2626        # 2 * 0.525 * 3600 * 1.25 / 1.8 = 2625 -> even
+    assert model_imsize(0.337, 1.0, 12000) % 2 == 0
+    assert model_imsize(0.5, 1.0, 1024) == 1024           # capped at --imsize
+    assert model_imsize(None, 1.0, 5000) == 5000          # region only
+    assert model_imsize(0.001, 1.0, 5000) == MODEL_IMSIZE_MIN
+
+
+def test_last_cycles_start():
+    """--auto: polalign in the last two cycles; follows --stop until it has been solved once."""
+    from submods.polalign_run import last_cycles_start
+    assert last_cycles_start(3, 0, 999) == 1          # cycles 1, 2
+    assert last_cycles_start(6, 0, 1) == 4            # high dynamic range: --stop 3 -> 6 after cycle 0
+    assert last_cycles_start(6, 1, 1) == 4            # detected in cycle 1, before the polalign solve
+    assert last_cycles_start(8, 2, 1) == 1            # raised after polalign started: kept
+    assert last_cycles_start(2, 1, 4) == 1            # lowered: from the current cycle on
+    assert last_cycles_start(2, 0, 999) == 1          # never cycle 0
+    assert last_cycles_start(5, 4, 3) == 3
+
+
+def test_auto_solint():
+    from submods.polalign_run import AUTO_SOLINT, auto_solint
+    assert auto_solint(816e6, [3600.]) == AUTO_SOLINT['UHF']
+    assert auto_solint(1.28e9, [3600.]) == AUTO_SOLINT['L']
+    assert auto_solint(2.4e9, [3600., 18000.5]) == '302min'  # S-band: longer than the longest MS
+
+
+def _copy_ms(tmp_path, name='a.ms'):
+    out = tmp_path / name
+    shutil.copytree(MS, out)
+    return str(out)
+
+
+def test_meerkatcal_angle_and_polalign_keywords(tmp_path):
+    """MEERKATCAL_APPLIED lists the angle table; POLALIGN_APPLIED marks data with polalign."""
+    from casacore.tables import table
+    from submods.polalign_run import mark_polalign_applied, polalign_applied
+    from submods.telescopes import meerkatcal_angle_calibrated
+    ms = _copy_ms(tmp_path)
+    assert not meerkatcal_angle_calibrated(ms)
+    with table(ms, ack=False, readonly=False) as t:
+        t.putkeyword('MEERKATCAL_APPLIED', 'feedswap,meerkatcal_bpcal_complexgain.h5,'
+                                           'meerkatcal_bpcal_leakage.h5,parang')
+    assert not meerkatcal_angle_calibrated(ms)              # leakage only
+    with table(ms, ack=False, readonly=False) as t:
+        t.putkeyword('MEERKATCAL_APPLIED', 'feedswap,meerkatcal_bpcal_complexgain.h5,meerkatcal_bpcal_leakage.h5,'
+                                           'meerkatcal_polcal_xfsolve.h5,parang')
+    assert meerkatcal_angle_calibrated(ms)
+    assert polalign_applied(ms) is None
+    mark_polalign_applied(ms, 'facetselfcal polalign, cycle 2, /run')
+    assert polalign_applied(ms) == 'facetselfcal polalign, cycle 2, /run'
+
+
+@needs_dp3
+def test_dp3_copies_polalign_keyword(tmp_path):
+    """DP3 copies main-table keywords to the MS it writes (averaged and extracted copies keep the mark)."""
+    from submods.polalign_run import mark_polalign_applied, polalign_applied
+    ms = _copy_ms(tmp_path)
+    mark_polalign_applied(ms, 'mark')
+    out = str(tmp_path / 'avg.ms')
+    subprocess.run([DP3, 'msin=' + ms, 'msout=' + out, 'steps=[avg]', 'avg.type=averager', 'avg.timestep=2'],
+                   check=True, capture_output=True)
+    assert polalign_applied(out) == 'mark'
+
+
+def test_h5_polalign_attribute(tmp_path):
+    """Merged h5parms with polalign solutions carry the root attribute polalign."""
+    import tables
+    from submods.polalign_run import h5_polalign, set_h5_polalign
+    h5 = str(tmp_path / 'merged.h5')
+    with tables.open_file(h5, mode='w') as f:
+        f.create_group('/', 'sol000')
+    assert h5_polalign(h5) is None
+    set_h5_polalign(h5, 'facetselfcal polalign, cycle 2, /run')
+    assert h5_polalign(h5) == 'facetselfcal polalign, cycle 2, /run'
+    assert h5_polalign(str(tmp_path / 'missing.h5')) is None
+
+
+def test_auto_blocker(tmp_path, monkeypatch):
+    """--auto polalign: requirements, S-band rule, already applied, field size; forced skips the soft checks."""
+    import submods.polalign_run as pr
+    import submods.solints as solints
+    import submods.telescopes as telescopes
+    from casacore.tables import table
+    ms = _copy_ms(tmp_path)
+    with table(ms, ack=False, readonly=False) as t:
+        t.putkeyword('MEERKATCAL_APPLIED', 'feedswap,meerkatcal_polcal_xfsolve.h5,parang')
+        t.putkeyword('MEERKATCAL_FRAME', 'sky')
+    monkeypatch.setattr(solints, 'format_solint', lambda solint, ms, return_ntimes=False: ('10', 100))
+    monkeypatch.setattr(pr, 'observation_groups', lambda mslist, groups='auto': [0] * len(mslist))
+    args = dict(DDE=False, bandpass=False, stack=False, docircular=False, dolinear=False, stop=3,
+                polalign_groups='auto', polalign_radius=None, polalign_radius_hpbw=None, polalign_region=None,
+                imsize=12000, pixelscale=1.8)
+    hpbw = 1.75
+    assert pr.auto_blocker(args, [ms], 816e6, 'MeerKAT', hpbw, '10min') is None
+    assert 'MeerKAT' in pr.auto_blocker(args, [ms], 816e6, 'LOFAR', hpbw, '10min')
+    assert '--DDE' in pr.auto_blocker(dict(args, DDE=True), [ms], 816e6, 'MeerKAT', hpbw, '10min')
+    assert '--stop' in pr.auto_blocker(dict(args, stop=1), [ms], 816e6, 'MeerKAT', hpbw, '10min')
+    assert 'S-band' in pr.auto_blocker(args, [ms], 2.4e9, 'MeerKAT', 0.6, '400min')
+    # field smaller than the model radius (0.3 * 1.75 deg): a soft check
+    small = dict(args, imsize=512)
+    assert 'does not cover' in pr.auto_blocker(small, [ms], 816e6, 'MeerKAT', hpbw, '10min')
+    assert pr.auto_blocker(small, [ms], 816e6, 'MeerKAT', hpbw, '10min', forced=True) is None
+    # already applied: a soft check
+    pr.mark_polalign_applied(ms, 'earlier run')
+    assert 'already applied' in pr.auto_blocker(args, [ms], 816e6, 'MeerKAT', hpbw, '10min')
+    assert pr.auto_blocker(args, [ms], 816e6, 'MeerKAT', hpbw, '10min', forced=True) is None
+    # pre-applied solutions with polalign: a soft check
+    import tables
+    h5 = str(tmp_path / 'pre.h5')
+    with tables.open_file(h5, mode='w') as f:
+        f.create_group('/', 'sol000')
+    pr.set_h5_polalign(h5, 'earlier run')
+    fresh = _copy_ms(tmp_path, 'b.ms')
+    with table(fresh, ack=False, readonly=False) as t:
+        t.putkeyword('MEERKATCAL_APPLIED', 'feedswap,meerkatcal_polcal_xfsolve.h5,parang')
+    assert pr.auto_blocker(args, [fresh], 816e6, 'MeerKAT', hpbw, '10min') is None
+    assert 'preapplyH5' in pr.auto_blocker(dict(args, preapplyH5_list=[h5]), [fresh], 816e6, 'MeerKAT', hpbw,
+                                           '10min')
+    # one observation with one interval changes nothing (a requirement, also when forced)
+    monkeypatch.setattr(solints, 'format_solint', lambda solint, ms, return_ntimes=False: ('1000', 100))
+    assert 'not longer' in pr.auto_blocker(args, [ms], 816e6, 'MeerKAT', hpbw, '1000min', forced=True)
+    # not a meerkatcal output with a calibrated angle
+    monkeypatch.setattr(telescopes, 'meerkatcal_angle_calibrated', lambda ms: False)
+    assert 'calibrated polarisation angle' in pr.auto_blocker(args, [ms], 816e6, 'MeerKAT', hpbw, '10min',
+                                                               forced=True)
+
+
+def test_check_polalign_cells_warns(tmp_path, capsys):
+    """Solve cells wide in lambda^2 compared with --polalign-rmmax give a warning."""
+    from submods.input_checks import check_polalign_cells
+    ms = _copy_ms(tmp_path)
+    args = dict(soltype_list=['scalarphase', 'polalign'], nchan_list=[1, 1], polalign_rmmax=10.)
+    check_polalign_cells(dict(args, polalign_rmmax=1e-6), [ms])
+    assert 'WARNING' not in capsys.readouterr().out
+    check_polalign_cells(dict(args, nchan_list=[1, 100000]), [ms])
+    assert 'WARNING' in capsys.readouterr().out
+
+
+def test_rm_start_grid_contains_zero():
+    """The starting RM grid is symmetric around 0 within +-rmmax, also with a step larger than rmmax."""
+    from submods.polalign_fit import fit_psi0_rm
+    sim = simulate(np.random.default_rng(31), 'linear', rm=np.full(5, 0.3), noise=0.01)
+    fit = fit_psi0_rm(sim['S'], sim['lam2'], mpow=sim['mpow'], dpow=sim['dpow'], nvis=sim['nvis'],
+                      rmmax=0.01, rmstep=1.0)
+    assert np.allclose(fit['rm'], 0.3, atol=0.05)
