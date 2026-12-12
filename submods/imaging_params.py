@@ -16,6 +16,7 @@ from submods.image_utils import (findrms, get_image_dynamicrange,
 from submods.ms_info import get_max_uv_lambda, get_w_rms_lambda
 from submods.ms_operations import nested_mslistforimaging
 from submods.runtime_utils import _track_resource_step, get_logger, run, terminal_print
+from submods.solints import set_default_uvmin
 from submods.telescopes import group_by_telescope, unique_telescopes
 
 
@@ -1034,8 +1035,9 @@ def update_uvmin(fitsmask, longbaseline, LBA, args, telescope=None):
     LBA : bool
         Indicates whether the observation is in LBA mode.
     args : dict
-        Parsed facetselfcal options; ``stack``, ``update_uvmin`` are used and
-        ``uvmin`` is updated in place.
+        Parsed facetselfcal options; ``stack``, ``update_uvmin`` are used and the default
+        inner uv-cut of the solves without a --uvmin value (``uvmin_per_telescope``) is updated
+        in place.
     telescope : str or None, optional
         Telescope name (None for a mixed-telescope run).
 
@@ -1051,17 +1053,17 @@ def update_uvmin(fitsmask, longbaseline, LBA, args, telescope=None):
             terminal_print('Size of largest island [pixels]:', getlargestislandsize(fitsmask))
             get_logger().info('Size of largest island [pixels]:' + str(getlargestislandsize(fitsmask)))
             if telescope == 'MWA':
-                terminal_print('Extended emission found, setting uvmin to 350 lambda')
-                get_logger().info('Extended emission found, setting uvmin to 350 lambda')
-                args['uvmin'] = 350
+                terminal_print('Extended emission found, setting uvmin to 350 lambda (solves without a --uvmin value)')
+                get_logger().info('Extended emission found, setting uvmin to 350 lambda (solves without a --uvmin value)')
+                set_default_uvmin(args, 350)
             elif not LBA:
-                terminal_print('Extended emission found, setting uvmin to 750 klambda')
-                get_logger().info('Extended emission found, setting uvmin to 750 klambda')
-                args['uvmin'] = 750
+                terminal_print('Extended emission found, setting uvmin to 750 lambda (solves without a --uvmin value)')
+                get_logger().info('Extended emission found, setting uvmin to 750 lambda (solves without a --uvmin value)')
+                set_default_uvmin(args, 750)
             else:
-                terminal_print('Extended emission found, setting uvmin to 250 klambda')
-                get_logger().info('Extended emission found, setting uvmin to 250 klambda')
-                args['uvmin'] = 250
+                terminal_print('Extended emission found, setting uvmin to 250 lambda (solves without a --uvmin value)')
+                get_logger().info('Extended emission found, setting uvmin to 250 lambda (solves without a --uvmin value)')
+                set_default_uvmin(args, 250)
     return
 
 

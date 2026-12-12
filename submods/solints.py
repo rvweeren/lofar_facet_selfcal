@@ -13,6 +13,44 @@ from submods.smearing import get_uvwmax
 from submods.telescopes import telescope_of
 
 
+def per_solve_value(value, soltypenumber):
+    """
+    The value of one solve from an option that is a single value or a list with one entry per
+    --soltype-list entry (--uvmin, --uvmax).
+
+    Parameters
+    ----------
+    value : float, list or None
+        The option's value.
+    soltypenumber : int
+        Index of the solve in --soltype-list.
+
+    Returns
+    -------
+    float or None
+        The single value, the list entry, or None for a solve past the end of the list.
+    """
+    if isinstance(value, (list, tuple)):
+        return value[soltypenumber] if soltypenumber < len(value) else None
+    return value
+
+
+def set_default_uvmin(args, value):
+    """
+    Set the inner uv-cut (lambda) of the solves that have no --uvmin value (no --uvmin, or a None
+    entry in its list). The automatic settings (--auto, --update-uvmin) set it here, so they never
+    replace a value the user gave.
+
+    Parameters
+    ----------
+    args : dict
+        facetselfcal options; uvmin_per_telescope (from basicsetup) is updated in place.
+    value : float
+        Inner uv-cut in lambda, for every telescope of the run.
+    """
+    args['uvmin_per_telescope'] = {tel: value for tel in args['uvmin_per_telescope']}
+
+
 def tweak_solints(solints, solvalthresh=11, ms_ntimes=None, verbose=False):
     """
     Modify solution intervals so they can be factorized by 2 or 3.

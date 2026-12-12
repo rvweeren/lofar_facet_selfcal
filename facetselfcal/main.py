@@ -341,8 +341,8 @@ from submods.applycal import (applycal, build_applycal_dde_cmd,
 from submods.skymodels import (set_MeerKAT_bandpass_skymodel,
                                set_skymodels_external_surveys)
 from submods.solints import (auto_determinesolints, format_nchan,
-                             format_solint, setinitial_solint, tweak_solints,
-                             tweak_solints_single)
+                             format_solint, per_solve_value, set_default_uvmin, setinitial_solint,
+                             tweak_solints, tweak_solints_single)
 from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel_grid as polalign_channel_grid,
                                   auto_blocker as polalign_auto_blocker, auto_solint as polalign_auto_solint,
                                   h5_polalign, set_h5_polalign, polalign_applied, mark_polalign_applied,
@@ -908,7 +908,8 @@ def logbasicinfo(args, fitsmask, mslist, version, inputsysargs):
     logger.info('Auto niter:                ' + str(args['auto_niter']))
     if args['auto_niter']:
         logger.info('Auto niter max:            ' + str(niter_max(dict(args, niter_start=args['niter']))))
-    logger.info('Uvmin:                     ' + str(args['uvmin']))
+    logger.info('Uvmin:                     ' + str(args['uvmin']) + ' (default for solves without a value: '
+                + str(args.get('uvmin_per_telescope')) + ')')
     logger.info('Auto Tukey taper:          ' + str(args['auto_tapertukey']))
     logger.info('Solve imaging weights:     ' + str(args['solve_imaging_weights']))
     logger.info('Auto WR-NNLS:              ' + str(args['auto_wrnnls']))
@@ -2527,7 +2528,7 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                 else:
                     runDPPPbase(ms, solint_list[soltypenumber][msnumber], nchan_list[soltypenumber][msnumber], parmdb,
                                 soltype,
-                                uvmin=solve_uvmin(ms),
+                                uvmin=solve_uvmin(ms, soltypenumber),
                                 SMconstraint=smoothnessconstraint_list[soltypenumber][msnumber],
                                 SMconstraintreffreq=smoothnessreffrequency_list[soltypenumber][msnumber],
                                 SMconstraintspectralexponent=smoothnessspectralexponent_list[soltypenumber][msnumber],
@@ -2548,7 +2549,7 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                                 soltypenumber=soltypenumber, ampresetvalfactor=args['ampresetvalfactor'],
                                 flag_ampresetvalfactor=args['flag_ampresetvalfactor'],
                                 clipsolutions=args['clipsolutions'], clipsolhigh=args['clipsolhigh'],
-                                clipsollow=args['clipsollow'], uvmax=args['uvmax'], modeldatacolumns=modeldatacolumns,
+                                clipsollow=args['clipsollow'], uvmax=solve_uvmax(soltypenumber), modeldatacolumns=modeldatacolumns,
                                 preapplyH5_dde=parmdbmergelist[msnumber], dde_skymodel=dde_skymodel,
                                 DDE_predict=DDE_predict, ncpu_max=args['ncpu_max_DP3solve'], soltype_list=args['soltype_list'],
                                 DP3_dual_single=args['single_dual_speedup'], soltypelist_includedir=soltypelist_includedir[soltypenumber][msnumber],
@@ -5470,23 +5471,46 @@ def default_uvmin(telescope, freq, LBA, longbaseline):
     return 350.
 
 
-def solve_uvmin(ms):
+def solve_uvmin(ms, soltypenumber):
     """
-    Inner uv-cut (in lambda) for the solves on one MS: --uvmin, or the default for its telescope.
+    Inner uv-cut (in lambda) of one solve on one MS: the --uvmin value of the solve (a single value
+    or its list entry), else the default for the telescope of the MS (which --auto and
+    --update-uvmin may have changed).
 
     Parameters
     ----------
     ms : str
         Measurement Set.
+    soltypenumber : int
+        Index of the solve in --soltype-list.
 
     Returns
     -------
-    float or list
+    float
         uvmin in lambda.
     """
-    if args['uvmin'] is not None:
-        return args['uvmin']
+    value = per_solve_value(args['uvmin'], soltypenumber)
+    if value is not None:
+        return value
     return args['uvmin_per_telescope'][telescope_of(ms)]
+
+
+def solve_uvmax(soltypenumber):
+    """
+    Outer uv-cut (in lambda) of one solve: the --uvmax value of the solve (a single value or its
+    list entry), or None for no outer cut.
+
+    Parameters
+    ----------
+    soltypenumber : int
+        Index of the solve in --soltype-list.
+
+    Returns
+    -------
+    float or None
+        uvmax in lambda.
+    """
+    return per_solve_value(args['uvmax'], soltypenumber)
 
 
 def default_pixelscale(telescope, freq, LBA, longbaseline, vla_configuration=None):
@@ -5785,14 +5809,15 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         args['noarchive'] = True  # force noarchive for these telescopes (and for a mixed-telescope run)
 
     # set some default values if not provided
-    if args['uvmin'] is None:
-        if not mixed_telescopes:
-            args['uvmin'] = default_uvmin(telescope, freq, LBA, longbaseline)
-        else:
-            # solves are per MS: each MS gets the default of its telescope (see solve_uvmin)
-            args['uvmin_per_telescope'] = {tel: default_uvmin(tel, freq_telescope[tel], LBA and tel == 'LOFAR',
-                                                              longbaseline and tel == 'LOFAR')
-                                           for tel in telescopes}
+    # the inner uv-cut of the solves without a --uvmin value, per telescope (each MS gets the default
+    # of its telescope, see solve_uvmin); --auto and --update-uvmin change only this default
+    if not mixed_telescopes:
+        args['uvmin_per_telescope'] = {telescope: default_uvmin(telescope, freq, LBA, longbaseline)}
+    else:
+        args['uvmin_per_telescope'] = {tel: default_uvmin(tel, freq_telescope[tel], LBA and tel == 'LOFAR',
+                                                          longbaseline and tel == 'LOFAR')
+                                       for tel in telescopes}
+        if args['uvmin'] is None or isinstance(args['uvmin'], list):
             terminal_print('Default uvmin for the solves per telescope:', args['uvmin_per_telescope'])
 
     if type(args['uvminim']) is not list:
@@ -6059,7 +6084,7 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
             args['smoothnessreffrequency_list'] = [120.0, 0.0]
             args['smoothnessspectralexponent_list'] = [-1.0, -1.0]
             args['smoothnessrefdistance_list'] = [0.0, 0.0]
-        args['uvmin'] = 20000
+        set_default_uvmin(args, 20000)
 
         if LBA:
             args['BLsmooth_list'] = [True] * len(args['soltype_list'])
@@ -6088,7 +6113,7 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         args['smoothnessrefdistance_list'] = [0.0, 0.0, 0.0]
         args['antennaconstraint_list'] = ['alldutch', None, None]
         args['nchan_list'] = [1, 1, 1]
-        args['uvmin'] = 40000
+        set_default_uvmin(args, 40000)
         if args['start'] == 0 and args['stop'] is None:
             args['stop'] = 8
         args['maskthreshold'] = [5]

@@ -19,6 +19,7 @@ from submods.facet_directions import parse_facetdirections, read_extract_region
 from submods.imaging_params import WRNNLS_DDE_MIN_DDPSFGRID, auto_wrnnls_blocker
 from submods.ms_info import check_phaseup_station, checklongbaseline
 from submods.runtime_utils import get_logger, terminal_print, which
+from submods.solints import per_solve_value
 from submods.smearing import compute_distance_to_pointingcenter
 from submods.solints import format_nchan, format_solint, remove_bad_endrounding, tweak_solints
 from submods.split_irregular_timeaxis import time_baseline_grid
@@ -1089,6 +1090,42 @@ def check_polalign(args, mslist):
                  'the observation, or add MSs of other observations.')
 
 
+def check_per_solve_uvcuts(args):
+    """
+    Checks of the per-solve uv-cuts (--uvmin, --uvmax given as a list, one entry per --soltype-list
+    entry): no negative values, no more entries than solves, uvmax above uvmin for each solve, and a
+    warning where --uvminscalarphasediff replaces a --uvmin value of a phase-difference solve.
+
+    Parameters
+    ----------
+    args : dict
+        facetselfcal options.
+    """
+    nsolve = len(args['soltype_list'])
+    for key in ('uvmin', 'uvmax'):
+        value = args[key]
+        if type(value) is not list:
+            continue
+        if len(value) > nsolve and not args['auto']:
+            terminal_print('--' + key + ' has more entries (' + str(len(value)) + ') than --soltype-list (' + str(nsolve) + ')')
+            raise Exception('--' + key + ' has more entries than --soltype-list')
+        for entry in value:
+            if entry is not None and (entry < 0.0 or (key == 'uvmax' and entry == 0.0)):
+                terminal_print('--' + key + ' values need to be positive')
+                raise Exception('--' + key + ' values need to be positive')
+    for k in range(nsolve):
+        lo = per_solve_value(args['uvmin'], k)
+        hi = per_solve_value(args['uvmax'], k)
+        if lo is not None and hi is not None and hi <= lo:
+            terminal_print('--uvmax needs to be larger than --uvmin (solve ' + str(k) + ', ' + str(args['soltype_list'][k]) + ')')
+            raise Exception('--uvmax needs to be larger than --uvmin')
+        if (args['uvminscalarphasediff'] is not None and lo is not None
+                and args['soltype_list'][k] in ('scalarphasediff', 'scalarphasediffFR', 'treemfphasediff')
+                and lo != args['uvminscalarphasediff']):
+            terminal_print('Warning: --uvminscalarphasediff (' + str(args['uvminscalarphasediff']) + ') replaces the --uvmin value '
+                           + str(lo) + ' of solve ' + str(k) + ' (' + args['soltype_list'][k] + ')')
+
+
 def inputchecker(args, mslist):
     """
     Check input validity.
@@ -1428,6 +1465,7 @@ def inputchecker(args, mslist):
         if args['uvmin'] < 0.0:
             terminal_print('--uvmin needs to be positive')
             raise Exception('--uvmin needs to be positive')
+    check_per_solve_uvcuts(args)
     if args['uvminim'] is not None and type(args['uvminim']) is not list:
         if args['uvminim'] <= 0.0:
             terminal_print('--uvminim needs to be positive and non-zero')
