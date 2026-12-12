@@ -157,12 +157,24 @@ class RestartCommandTests(unittest.TestCase):
             options = option_parser()
         self.assertEqual((options.start, options.stop, options.imsize, options.ms), (5, 9, 512, ["x.ms", "y.ms"]))
 
+    def test_list_options_quoted_as_typed(self):
+        argv = ["facetselfcal", "--soltype-list=['treemf','scalarcomplexgain']", "--solint-list",
+                "['24s','60min']", "--imagename=a$b", "x.ms"]
+        text = restart_command(argv, 4, 8, self.run_root)
+        line = [line for line in text.splitlines() if not line.startswith("#")][-1]
+        self.assertIn("""--soltype-list="['treemf','scalarcomplexgain']\"""", line)
+        self.assertIn(""""['24s','60min']\"""", line)
+        self.assertNotIn("""'"'"'""", line)
+        self.assertEqual(shlex.split(line)[1:5], argv[1:5])
+
     def test_notes(self):
         config = self.run_root / "cfg.txt"
         config.write_text("stop = 10\nimsize = 1024\n")
         text = restart_command(["facetselfcal", "x.ms"], 10, 10, self.run_root, configpath=str(config))
         self.assertIn("all 10 cycles", text)
         self.assertIn("sets stop = 10", text)
+        self.assertIn("#   imsize = 1024", text)
+        self.assertNotIn("#   stop = 10", text)
         self.assertNotIn("sets start", text)
 
     def test_write(self):

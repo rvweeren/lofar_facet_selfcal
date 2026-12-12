@@ -24,6 +24,7 @@ import configparser
 import datetime
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -337,6 +338,35 @@ def _without_option(argv, option):
     return result
 
 
+_SAFE_SHELL_WORD = re.compile(r"[\w@%+=:,./-]+")
+
+
+def readable_shell_join(argv):
+    """
+    Join argv into a readable shell command that shlex.split turns back into argv.
+
+    Arguments are quoted as a user would type them: values with brackets or quotes, such as
+    --solint-list=['2min','10min'], are wrapped in double quotes (--solint-list="['2min','10min']")
+    rather than shlex.join's nested single quotes. Values with characters that are special inside
+    double quotes (", $, `, \\, !) are quoted with shlex.quote.
+    """
+    def quote(value):
+        if value and _SAFE_SHELL_WORD.fullmatch(value):
+            return value
+        if not re.search(r'["$`\\!]', value):
+            return '"{}"'.format(value)
+        return shlex.quote(value)
+
+    words = []
+    for arg in argv:
+        option, separator, value = arg.partition("=")
+        if separator and option.startswith("-") and _SAFE_SHELL_WORD.fullmatch(option):
+            words.append(option + "=" + quote(value))
+        else:
+            words.append(quote(arg))
+    return " ".join(words)
+
+
 def restart_command(argv, next_cycle, stop, run_directory, configpath=None):
     """
     The text of misc/restart_command.txt: comments and the command that continues the run at
@@ -363,12 +393,14 @@ def restart_command(argv, next_cycle, stop, run_directory, configpath=None):
     config = config_values(configpath)
     if config:
         lines.append('# The config file {} overrides the command line; change settings that are in it '
-                     'there.'.format(configpath))
+                     'there. It sets:'.format(configpath))
+        lines += ['#   {} = {}'.format(key, ' '.join(value.split())) for key, value in config.items()
+                  if key not in ('start', 'stop')]
         for key in ('start', 'stop'):
             if key in config:
                 lines.append('# NOTE: the config file sets {} = {}, which overrides --{} '
                              'below.'.format(key, config[key], key))
-    lines.append(shlex.join(command))
+    lines.append(readable_shell_join(command))
     return '\n'.join(lines) + '\n'
 
 
