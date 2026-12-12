@@ -373,6 +373,7 @@ from submods.flagging import (aoflagger_column, clip_DATA,
 
 # Modules
 from facetselfcal.plotting.plot_single_solution import plot_single_solution
+from facetselfcal.plotting.plot_treemf import plot_treemf_solutions
 from submods.losoto_helpers import create_losoto_delayparset, create_losoto_fastphaseparset, create_losoto_FRparset, create_losoto_FRparsetplotfit, create_losoto_tecandphaseparset, create_losoto_rotationparset, tecandphaseplotter, create_losoto_tecparset, create_losoto_flag_apgridparset, create_losoto_bandpassparset, create_losoto_mediumsmoothparset, create_losoto_flag_ap_only
 from submods.treemf.command import facet_dirs, treemf_command, treemf_fr_of, treemfphasediff_command
 
@@ -4055,6 +4056,12 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
     if soltype in ['tecandphase', 'tec', 'tec+phase', 'tec+delay', 'tec+phase+delay', 'treemf', 'delay'] and not args['skip_solution_plotting']:
         tecandphaseplotter(parmdb, ms, telescope=telescope,
                            outplotname=outplotname)  # use own plotter because losoto cannot add tec and phase
+
+    if soltypein == 'treemf' and not args['skip_solution_plotting']:  # soltype is remapped after a rotation fit
+        try:  # the fitted parameters (TEC, offset, delay, rotation measure) per station, for the report
+            plot_treemf_solutions(parmdb, ms, outplotname)
+        except Exception as e:  # a missing plot should not stop the calibration
+            logger.warning('treeMF parameter plots failed for ' + parmdb + ': ' + str(e))
 
     if soltype in ['tec'] and not args["skip_solution_plotting"]:
         losotoparset_tec = create_losoto_tecparset(ms, outplotname=outplotname,
