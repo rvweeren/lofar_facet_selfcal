@@ -47,7 +47,7 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
         nodes: list of dicts (ant: antenna for the prior, members: flat (slot, antenna) indices,
         pidx: flat partner indices, Y, M2: per-row terms summed over channel blocks (Y of shape
         (nterm, nblk), or (nterm, 2, nblk) with the RR and LL axis), sens, nblk: number of
-        channel blocks with data);
+        channel blocks with data, link: the nodes it has baselines with data to);
         node_of: (solint, nant) node index of each (slot, antenna); nflat = solint * nant.
     """
     keys, node_of = {}, np.zeros((solint, nant), int)
@@ -91,9 +91,39 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
             pidx, M2 = np.zeros(0, int), np.zeros((0, nblk))
             Y = np.zeros((0, 2, nblk) if pol else (0, nblk), complex)
         members = np.flatnonzero(node_of.ravel() == k)
+        link = np.unique(node_of.ravel()[pidx[M2.sum(axis=1) > 0]])
         nodes.append(dict(ant=ant_of[k], members=members, pidx=pidx, Y=Y, sens=float(M2.sum()),
-                          nblk=int(np.sum(M2.sum(axis=0) > 0))))
+                          nblk=int(np.sum(M2.sum(axis=0) > 0)), link=link))
     return dict(nodes=nodes, node_of=node_of, nflat=solint * nant)
+
+
+def isolate(prob, ref_nodes):
+    """
+    Nodes with data but no chain of solved nodes (baselines with data) to the reference, set to
+    not solved (sens 0, weight 0 in the output). Baselines among such nodes fix their phases
+    relative to each other only: a phase (TEC, offset, delay) common to all of them is free, so
+    their solutions would be arbitrary. Example: a stretch in which all baselines to the Dutch
+    stations are flagged and only those among the international stations are left.
+
+    Returns
+    -------
+    list
+        The nodes set to not solved.
+    """
+    nodes = prob["nodes"]
+    reached = set(int(k) for k in ref_nodes)
+    todo = list(reached)
+    while todo:
+        k = todo.pop()
+        for j in nodes[k]["link"]:
+            j = int(j)
+            if j not in reached and nodes[j]["sens"] > 0:
+                reached.add(j)
+                todo.append(j)
+    out = [k for k, nd in enumerate(nodes) if nd["sens"] > 0 and k not in reached]
+    for k in out:
+        nodes[k]["sens"] = 0.0
+    return out
 
 
 def phasediff_amplitude(slots):

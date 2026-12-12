@@ -420,7 +420,7 @@ except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python st
             return os.cpu_count() or 1
 from submods.treemf.prior import Prior, geometric_tec_sigma, geometry  # noqa: E402
 from submods.treemf.solver import (_empty_gains, _gains, _z, array_objective,  # noqa: E402
-                                   build_nodes, converge, node_snr, noise_var, noise_var_scaled,
+                                   build_nodes, converge, isolate, node_snr, noise_var, noise_var_scaled,
                                    phasediff_amplitude, treemf)
 
 IGNORED = {"type", "solveralgorithm", "maxiter", "tolerance", "stepsize", "propagatesolutions",
@@ -1337,7 +1337,7 @@ def prepare(i):
     sens_ant = np.zeros(nant)
     for nd in nodes:
         sens_ant[nd["ant"]] += nd["sens"]
-    P = dict(slots=slots, prob=prob, sparse=sparse, alpha=alpha, ref=-1)
+    P = dict(slots=slots, prob=prob, sparse=sparse, alpha=alpha, ref=-1, isolated=[])
     if not np.any(sens_ant > 0):
         return P
     tmid = info.t0 + (s0 + (solint - 1) / 2) * info.dt if tm["geometry_time"] == "interval" else info.t0
@@ -1350,6 +1350,7 @@ def prepare(i):
         ref = int(cand[np.argmax(sens_ant[cand])])
     else:
         ref = int(np.argmax(sens_ant))
+    P["isolated"] = isolate(prob, set(prob["node_of"][:, ref]))
     tec_mu, tec_sig = np.zeros(nant), np.full(nant, np.inf)
     if rm:  # the first parameter is the RM (rad/m^2)
         if tm["rmprior"] == "geometric":
@@ -1390,7 +1391,8 @@ def solve_interval(i, prev):
     nodes = prob["nodes"]
     out = dict(tec=np.zeros((nsub, nant)), phase=np.zeros((nsub, nant)),
                delay=np.zeros((nsub, nant)), weight=np.zeros((nsub, nant)), ref=-1, last=None,
-               nodes=len(nodes), sweeps=0, sparse=len(P["sparse"]), centre=np.zeros(nant),
+               nodes=len(nodes), sweeps=0, sparse=len(P["sparse"]), isolated=len(P["isolated"]),
+               centre=np.zeros(nant),
                detected=np.zeros((nsub, nant), bool), rm=np.zeros((nsub, nant)), sums=None)
     if P["ref"] < 0:
         return out
@@ -1984,6 +1986,7 @@ def track_prob(P):
     for nd in prob["nodes"]:
         if 0 < nd["nblk"] < nfree:
             nd["sens"] = 0.0
+    isolate(prob, set(prob["node_of"][:, ref]))
     return prob, ref
 
 
@@ -3105,7 +3108,9 @@ def main(argv=None):
           f"{np.median([r['sweeps'] for r in results.values()]):.0f}; median time per interval "
           f"{np.median([r.get('seconds', 0) for r in results.values()]):.1f} s; "
           f"{sum(r['sparse'] for r in results.values())} station solutions not solved (data in "
-          f"fewer channel blocks than free parameters)"
+          f"fewer channel blocks than free parameters); "
+          f"{sum(r.get('isolated', 0) for r in results.values())} not solved (no baselines with "
+          f"data that link them to the reference)"
           + (f"; {sum(r.get('undetected', 0) for r in results.values())} station solutions not "
              f"detected (coherent S/N below {S['minsnr'] if tm['minsnr'] == 'auto' else tm['minsnr']:.2f}; "
              f"set to no correction)" if tm["kind"] in ("rm", "polalign") else ""))

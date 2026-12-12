@@ -48,7 +48,7 @@ and offset are re-referenced in the same way.
 import numpy as np
 
 from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
-from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, converge,
+from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, converge, isolate,
                                    noise_var_scaled, treemf)
 
 
@@ -500,6 +500,7 @@ class DDSolve:
         for nd in prob["nodes"]:
             if 0 < nd["nblk"] < nfree_d:
                 nd["sens"] = 0.0  # data in fewer channel blocks than free parameters
+        isolate(prob, set(prob["node_of"][:, self.ref]))
         return prob
 
     def update(self, d, prob, par):
