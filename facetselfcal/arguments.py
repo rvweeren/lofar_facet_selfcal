@@ -420,13 +420,13 @@ def build_parser():
                                    help="Extra option to flag DATA values above the provided number (this is done by setting WEIGHT_SPECTRUM to 0). Use with care and test first manually to see what is a fitting value. The default is None.",
                                    type=float,
                                    default=None)                                   
-    calibrationparser.add_argument('-u', '--uvmin',
-                                   help="Inner uv-cut for calibration in lambda. The default is 80 for LBA, 350 for HBA, and 250 for MWA.",
-                                   type=floatlist_or_float,
+    calibrationparser.add_argument('-u', '--uvmin', '--uvmin-list', dest='uvmin',
+                                   help="Inner uv-cut for calibration in lambda. A single value applies to every solve; a list gives one value per --soltype-list entry, e.g. --uvmin-list=\"[2000,20000]\", and a None entry, or a solve past the end of the list, gets the default. The default is 20000 for LOFAR data with international stations; otherwise 80 for LBA (60 below 40 MHz), 350 for HBA, 250 for MWA, 1 for the VLA, and 350 for other telescopes. The automatic settings (--auto, --update-uvmin) change only the default, never a value given here. --uvminscalarphasediff, when set, replaces this value for the phase-difference solves. --uvmin and --uvmin-list are the same option; in a config file the key is uvmin.",
+                                   type=uvcut_value,
                                    default=None)
-    calibrationparser.add_argument('--uvmax',
-                                   help="Outer uv-cut for calibration in lambda. The default is None",
-                                   type=floatlist_or_float,
+    calibrationparser.add_argument('--uvmax', '--uvmax-list', dest='uvmax',
+                                   help="Outer uv-cut for calibration in lambda. A single value applies to every solve; a list gives one value per --soltype-list entry, and a None entry, or a solve past the end of the list, has no outer cut. The phase-difference solves (scalarphasediff, scalarphasediffFR, treemfphasediff) have no outer cut. --uvmax and --uvmax-list are the same option; in a config file the key is uvmax. The default is None (no outer cut).",
+                                   type=uvcut_value,
                                    default=None)
     calibrationparser.add_argument('--uvminscalarphasediff',
                                    help='Inner uv-cut for scalarphasediff calibration in lambda. The default is equal to input for --uvmin.',
@@ -1639,6 +1639,41 @@ def floatlist_or_float(argin):
         return arg
     else:
         raise argparse.ArgumentTypeError("This needs to be a float or list of floats")
+
+
+def uvcut_value(argin):
+    """
+    Parse a uv-cut of the solves: a float, or a list with one value (a number or None) per solve.
+
+    Parameters
+    ----------
+    argin : str or None
+        String representation of a float or a list of numbers and None.
+
+    Returns
+    -------
+    float, list, or None
+        Parsed value.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        If the value is not a float or such a list.
+    """
+    if argin is None:
+        return argin
+    try:
+        return float(argin)
+    except ValueError:
+        pass
+    try:
+        arg = ast.literal_eval(argin)
+    except (ValueError, SyntaxError):
+        raise argparse.ArgumentTypeError("Argument \"%s\" is not a number or a list" % (argin))
+    if type(arg) is not list or not all(item is None or (isinstance(item, (int, float)) and not isinstance(item, bool))
+                                        for item in arg):
+        raise argparse.ArgumentTypeError("Argument \"%s\" needs to be a number or a list of numbers and None" % (argin))
+    return arg
 
 
 def check_strlist_or_intlist(argin):

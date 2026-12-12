@@ -3738,32 +3738,11 @@ def _current_run_context(run_root):
     return timestamp_by_line.get(start_index), current_cycles
 
 
-_SAFE_SHELL_WORD = re.compile(r"[\w@%+=:,./-]+")
-
-
 def _display_command(argv):
-    """Join argv into a readable, copy-pasteable shell command.
+    """Join argv into a readable, copy-pasteable shell command (see readable_shell_join)."""
+    from submods.run_control import readable_shell_join
 
-    Arguments are quoted as a user would type them: values with brackets or
-    quotes, such as ``--solint-list=['2min','10min']``, are wrapped in double
-    quotes (``--solint-list="['2min','10min']"``) rather than shlex.join's
-    nested single quotes.
-    """
-    def quote(value):
-        if value and _SAFE_SHELL_WORD.fullmatch(value):
-            return value
-        if not re.search(r'["$`\\!]', value):
-            return '"{}"'.format(value)
-        return shlex.quote(value)
-
-    words = []
-    for arg in argv:
-        option, separator, value = arg.partition("=")
-        if separator and option.startswith("-") and _SAFE_SHELL_WORD.fullmatch(option):
-            words.append(option + "=" + quote(value))
-        else:
-            words.append(quote(arg))
-    return " ".join(words)
+    return readable_shell_join(argv)
 
 
 def _command_marker_record(message, timestamp):
@@ -9336,12 +9315,124 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     )
 
 
+def _treemf_section(run_root, site_dir, ms_inputs):
+    """treeMF solutions in their own parameters (TEC, rotation measure, phase offset, delay per station):
+    a summary of the latest cycle per measurement set and solve, the earlier cycles (collapsed) and the
+    plots of the latest cycle (treemf/<solve>_<ms>.json, written with the plots), or '' when absent."""
+    entries = []
+    for path in sorted((run_root / "treemf").glob("treemf*_*selfcalcycle*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        match = re.match(r"(treemf\d+)_(sky)?selfcalcycle(\d+)$", str(data.get("solve") or ""))
+        if not match or not data.get("ms"):
+            continue
+        entries.append((data["ms"], match.group(1) + ("_sky" if match.group(2) else ""), int(match.group(3)), data))
+    if not entries:
+        return ""
+
+    def num(value, fmt):
+        return "-" if value is None else fmt.format(value)
+
+    def group_stat(direction, key, group, field):
+        return ((direction.get(key) or {}).get(group) or {}).get(field)
+
+    def cells(ms_name, solve, cycle, data):
+        """One row per direction: MS, solve, cycle, model, solved, TEC and RM per station group, kappa, slow RM."""
+        out = []
+        directions = data.get("directions") or []
+        for k, direction in enumerate(directions):
+            lead = ""
+            if k == 0:
+                rotation = data.get("fr") or "none"
+                lead = "".join('<td rowspan="{}">{}</td>'.format(len(directions), value) for value in (
+                    "<code>{}</code>".format(_escape(_configured_ms_label(ms_name, ms_inputs))),
+                    _escape(solve), cycle,
+                    _escape("{}{}".format(data.get("model") or "-", "" if rotation == "none" else ", RM " + rotation)),
+                ))
+            slow = direction.get("slow_rm_range")
+            out.append("<tr>{}{}</tr>".format(lead, "".join("<td>{}</td>".format(value) for value in (
+                _escape(direction.get("name") or ""),
+                num(100.0 * direction["solved"] if direction.get("solved") is not None else None, "{:.0f}%"),
+                _escape("{} / {}".format(num(group_stat(direction, "tec", "dutch", "median_abs"), "{:.3f}"),
+                                         num(group_stat(direction, "tec", "international", "median_abs"), "{:.3f}"))),
+                _escape("{} / {}".format(num(group_stat(direction, "tec", "dutch", "step_rms"), "{:.4f}"),
+                                         num(group_stat(direction, "tec", "international", "step_rms"), "{:.4f}"))),
+                _escape("{} / {}".format(num(group_stat(direction, "rm", "dutch", "median_abs"), "{:.4f}"),
+                                         num(group_stat(direction, "rm", "international", "median_abs"), "{:.4f}"))
+                        if direction.get("rm") else "-"),
+                _escape(num(data.get("kappa"), "{:.3f}")
+                        + (" × {:.2f}".format(data["kappa_factor"]) if data.get("kappa_factor") is not None else "")),
+                _escape("{:+.3f} .. {:+.3f}".format(*slow) if slow else "-"),
+            ))))
+        return "".join(out)
+
+    head = ('<th scope="col">Measurement set</th><th scope="col">Solve</th><th scope="col">Cycle</th>'
+            '<th scope="col">Model</th><th scope="col">Direction</th><th scope="col">Solved</th>'
+            '<th scope="col">Median |TEC| Dutch / intl (TECU)</th>'
+            '<th scope="col">TEC step rms Dutch / intl (TECU)</th>'
+            '<th scope="col">Median |RM| Dutch / intl (rad/m²)</th>'
+            '<th scope="col">κ (rad/m² per TECU)</th><th scope="col">Slow RM range (rad/m²)</th>')
+    latest = {}
+    for ms_name, solve, cycle, data in entries:
+        if (ms_name, solve) not in latest or cycle > latest[(ms_name, solve)][0]:
+            latest[(ms_name, solve)] = (cycle, data)
+    rows = [cells(ms_name, solve, cycle, data) for (ms_name, solve), (cycle, data) in sorted(latest.items())]
+    table = ('<div class="table-scroll"><table class="data-table"><thead><tr>' + head
+             + "</tr></thead><tbody>{}</tbody></table></div>".format("".join(rows)))
+    earlier = [cells(ms_name, solve, cycle, data) for ms_name, solve, cycle, data in
+               sorted(entries, key=lambda e: (-e[2], e[0], e[1])) if latest[(ms_name, solve)][0] != cycle]
+    if earlier:
+        table += ('<details><summary>Earlier cycles ({})</summary><div class="table-scroll"><table class="data-table">'
+                  "<thead><tr>{}</tr></thead><tbody>{}</tbody></table></div></details>".format(
+                      len(earlier), head, "".join(earlier)))
+    captions = {"overview": "all stations", "tec": "TEC per station", "rm": "rotation measure per station",
+                "offset": "phase offset per station", "delay": "delay per station"}
+    order = {"overview": 0, "tec": 1, "rm": 2, "offset": 3, "delay": 4}
+    galleries = []
+    for (ms_name, solve), (cycle, data) in sorted(latest.items()):
+        figures = []
+        paths = [run_root / p for p in data.get("plots") or [] if (run_root / p).is_file()]
+
+        def kind(path):
+            match = re.search(r"_(overview|tec|rm|offset|delay)_nolosoto\.png$", path.name)
+            return match.group(1) if match else ""
+        for path in sorted(paths, key=lambda p: (_plot_direction_index(p.name) or 0, order.get(kind(p), 9))):
+            direction = _plot_direction_index(path.name)
+            figures.append(_figure(path, site_dir, "{} {}: {}{}".format(
+                _configured_ms_label(ms_name, ms_inputs), solve, captions.get(kind(path), path.name),
+                "" if direction is None else " (Dir{:02d})".format(direction)), detail="cycle {}".format(cycle)))
+        if figures:
+            galleries.append('<h4 class="pol-subheading"><code>{}</code> {}, cycle {}</h4><div class="gallery">{}</div>'
+                             .format(_escape(_configured_ms_label(ms_name, ms_inputs)), _escape(solve), cycle,
+                                     "".join(figures)))
+    explanation = (
+        "<p>The solutions of the treeMF solves in the parameters treeMF fits, per station and relative to the "
+        "reference station: TEC, phase offset, delay (when the model has one) and, with a rotation fit "
+        "(--treemf-fr), the differential rotation measure. The other solution plots show the solutions as "
+        "applied, in the correlation basis of the data, where a rotation appears as amplitudes below one and as "
+        "cross-hand terms. In the rotation-measure plots the black line is the slow rotation measure per block; "
+        "with --treemf-fr tied the rest is tied to the TEC (κ times the TEC).</p>"
+        "<p><strong>TEC step rms:</strong> the scatter of the TEC change between consecutive solutions "
+        "(robust, divided by √2). When it is as large as the TEC itself the solutions are noise-dominated, and a "
+        "longer solution interval for that station group helps. 0.01 TECU is 2 rad of phase at 42 MHz and 1.4 rad at 60 MHz.</p>"
+    )
+    return _section(
+        "treeMF solutions",
+        explanation + table + "".join(galleries),
+        "Soltype treemf: fitted TEC, phase offset, delay and rotation measure per station.",
+        section_id="treemf",
+    )
+
+
 def _calibration_page(site_dir, run_root, config, artifacts):
     title = str(config.get("imagename") or run_root.name)
     optional_pages = _optional_pages(config)
     ms_inputs = _as_list(config.get("ms"))
     calibration_sets = artifacts["calibration_sets"]
     closure_section = _closure_chi2_section(run_root, ms_inputs)
+    closure_section += _treemf_section(run_root, site_dir, ms_inputs)
     closure_section += _polalign_section(run_root, site_dir, ms_inputs)
     all_cycles = sorted(
         {cycle for _, cycles in calibration_sets for cycle in cycles},
