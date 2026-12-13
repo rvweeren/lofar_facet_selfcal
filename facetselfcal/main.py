@@ -3233,6 +3233,17 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         logger.warning(msg)
         return False
 
+    def antenna_factor_group(name, option):
+        """Antennas of one group of --antenna-averaging-factors-list or --antenna-smoothness-factors-list.
+
+        A group is an antenna group (see antennagroup_available) or the name of one antenna of this MS.
+        Returns None when the group is not used for this MS."""
+        if name in antennasms:
+            return [name]
+        if not antennagroup_available(name, option):
+            return None
+        return antennaconstraintstr(name, antennasms, HBAorLBA, telescope=telescope, useforresetsols=True)
+
     if antennaconstraint is not None and not antennagroup_available(antennaconstraint, 'antennaconstraint'):
         antennaconstraint = None
     if resetsols is not None and not antennagroup_available(resetsols, 'resetsols'):
@@ -3465,9 +3476,9 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         groupstr_all = []
         antenna_averaging_factors_new = [] 
         for antgroup in antenna_averaging_factors_splitstr:
-            if not antennagroup_available(antgroup.split(':')[0], 'antenna_averaging_factors group'):
+            groupstr = antenna_factor_group(antgroup.split(':')[0], 'antenna_averaging_factors group')
+            if groupstr is None:
                 continue  # its antennas get factor 1 (complement below)
-            groupstr = antennaconstraintstr(antgroup.split(':')[0], antennasms, HBAorLBA, telescope=telescope, useforresetsols=True)
             groupstr_all = groupstr_all + groupstr
             antenna_averaging_factors_new.append('[' + ','.join(map(str, groupstr)) + ']:' + antgroup.split(':')[1])
                 
@@ -3522,9 +3533,9 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         smoothness_factors_float = list(map(float, smoothness_factors))
         antenna_smoothness_factors_new = [] 
         for antgroup in antenna_smoothness_factors_splitstr:
-            if not antennagroup_available(antgroup.split(':')[0], 'antenna_smoothness_factors group'):
+            groupstr = antenna_factor_group(antgroup.split(':')[0], 'antenna_smoothness_factors group')
+            if groupstr is None:
                 continue  # its antennas join the complement group below
-            groupstr = antennaconstraintstr(antgroup.split(':')[0], antennasms, HBAorLBA, telescope=telescope, useforresetsols=True)
             groupstr_all = groupstr_all + groupstr
             if np.max(smoothness_factors_float) <= 1.0:
                 antenna_smoothness_factors_new.append('[' + ','.join(map(str, groupstr)) + ']:' + antgroup.split(':')[1])

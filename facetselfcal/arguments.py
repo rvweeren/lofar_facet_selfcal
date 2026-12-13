@@ -474,11 +474,11 @@ def build_parser():
     calibrationparser.add_argument("--antenna-averaging-factors-list",
                                    type=arg_as_list,
                                    default=[None, None, None],
-                                   help="Averaging factors per antenna to allow antenna-dependent solution intervals. One list entry per soltype. A list entry can contain multiple antenna groups. Example is ['core:6,remote:3', None,'closeinternational:10']. The default is [None,None,None]. Groups are superterp, corebutsuperterp, firstremotes,midremotes,distantremotes,closeinternational,distantinternational, superstation")   
+                                   help="Averaging factors per antenna to allow antenna-dependent solution intervals. One list entry per soltype. A list entry can contain multiple antenna groups. Example is ['core:6,remote:3', None,'closeinternational:10']. A group is an antenna group of --antennaconstraint-list (for LOFAR for example superterp, core, corebutsuperterp, remote, closeremote, mediumremote, distantremote, international, closeinternational, distantinternational, superstation) or the name of one antenna in the MS, for example 'remote:48,DE602LBA:3,SE607LBA:3'. Antennas in no group get factor 1. The default is [None,None,None].")   
     calibrationparser.add_argument("--antenna-smoothness-factors-list",
                                    type=arg_as_list,
                                    default=[None, None, None],
-                                   help="A list of extra smoothing factors per antenna group in the same format as antenna-averaging-factors-list but these value can be float, e.g. ['core:1,remote:0.5', None,'closeinternational:0.1']. Values need to be less or equal than 1 and cause less smoothing. The default is [None,None,None]. Groups are superterp, corebutsuperterp, firstremotes,midremotes,distantremotes,closeinternational,distantinternational, superstation") 
+                                   help="A list of extra smoothing factors per antenna group in the same format as antenna-averaging-factors-list but these value can be float, e.g. ['core:1,remote:0.5', None,'closeinternational:0.1']. Values need to be less or equal than 1 and cause less smoothing. Groups are the same as for --antenna-averaging-factors-list, including single antenna names. The default is [None,None,None].") 
     calibrationparser.add_argument("--antennaconstraint-list",
                                    type=arg_as_list,
                                    default=[None, None, None],
