@@ -97,6 +97,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_report_mirror.py
 
+      - name: Test treeMF summaries, the treeMF report section and the solution-plot series
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_report_treemf.py
+
       - name: Test column removal without leftover data manager files
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \

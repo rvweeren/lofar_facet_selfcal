@@ -732,6 +732,29 @@ def _report_css():
 .series-zero { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .pol-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 0 14px; }
 .pol-subheading { margin: 18px 0 8px; font-size: 15px; }
+.tmf-card > summary code { font-size: 13px; }
+.tmf-card > summary .tmf-solve { margin: 0 8px 0 6px; color: var(--ink); }
+.tmf-card > summary .chip { margin-left: 4px; font-weight: 500; }
+.tmf-heading { margin: 18px 14px 6px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-secondary); }
+.tmf-heading span { margin-left: 8px; color: var(--muted); font-weight: 500; text-transform: none; letter-spacing: 0; }
+.tmf-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); gap: 0 28px; }
+.tmf-settings > div { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line-light); font-size: 13px; }
+.tmf-settings dt { color: var(--muted); font-weight: 600; }
+.tmf-settings dd { margin: 0; overflow-wrap: anywhere; }
+.tmf-table th, .tmf-table td { padding: 6px 10px; font-size: 13px; }
+.tmf-table thead th { font-size: 11px; vertical-align: bottom; }
+.tmf-table thead th.tmf-group { text-align: center; border-left: 1px solid var(--line); }
+.tmf-table thead th.tmf-first, .tmf-table td.tmf-first { border-left: 1px solid var(--line); }
+.tmf-table tbody th { width: auto; white-space: nowrap; color: var(--ink); font-size: 13px; }
+.tmf-table tbody tr.tmf-latest th, .tmf-table tbody tr.tmf-latest td { background: var(--teal-light); font-weight: 600; }
+.tmf-table .tmf-flag { color: var(--amber); font-weight: 700; }
+.tmf-table .tmf-muted, .tmf-note { color: var(--muted); }
+.tmf-note { font-size: 12px; }
+.tmf-tabs { margin: 0 0 10px; }
+.blink-controls label[hidden] { display: none; }
+.tmf-viewer .blink-preview img { width: auto; max-width: 100%; height: auto; max-height: min(82vh, 900px); margin: 0 auto; }
+.tmf-viewer .blink-preview a { background: #ffffff; }
+.blink-single .blink-rate, .blink-single [data-blink-toggle], .blink-single .blink-frame { display: none; }
 .pol-calibrator { margin: 18px 0; padding: 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-alt); }
 .pol-calibrator > h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 8px; }
 .pol-details { margin: 12px 0; }
@@ -957,6 +980,14 @@ document.addEventListener("DOMContentLoaded", function () {
         });
     });
 
+    // a link to a collapsed block opens it
+    document.querySelectorAll("a[data-open-details]").forEach(function (anchor) {
+        anchor.addEventListener("click", function () {
+            var target = document.getElementById((anchor.getAttribute("href") || "").slice(1));
+            if (target && target.tagName === "DETAILS") target.open = true;
+        });
+    });
+
     document.querySelectorAll("[data-blink-tool]").forEach(function (tool) {
         var frames = JSON.parse(tool.getAttribute("data-blink-images") || "[]");
         var interval = tool.querySelector("[data-blink-interval]");
@@ -970,13 +1001,18 @@ document.addEventListener("DOMContentLoaded", function () {
         var frameSlider = tool.querySelector("[data-blink-frame]");
         var frameOutput = tool.querySelector("[data-blink-frame-output]");
         var link = tool.querySelector("[data-blink-link]");
-        // series tool (solution plots over the selfcal cycles): a select chooses the frames;
-        // each frame is [label, src], "#series=<key>" in the URL preselects a series
+        // series tool (solution plots over the selfcal cycles): a select, or the tab buttons that
+        // set it, chooses the frames; each frame is [label, src]. With data-blink-series-hash
+        // "#series=<key>" in the URL preselects a series; data-blink-start="last" starts on the
+        // last frame
         var seriesSelect = tool.querySelector("[data-blink-series-select]");
+        var seriesTabs = Array.from(tool.querySelectorAll("[data-blink-series-tab]"));
+        var seriesHash = tool.hasAttribute("data-blink-series-hash");
+        var startLast = tool.getAttribute("data-blink-start") === "last";
         var series = null;
         if (seriesSelect) {
             series = JSON.parse(tool.getAttribute("data-blink-series") || "{}");
-            var wanted = new URLSearchParams(window.location.hash.slice(1)).get("series");
+            var wanted = seriesHash ? new URLSearchParams(window.location.hash.slice(1)).get("series") : null;
             if (wanted && Object.prototype.hasOwnProperty.call(series, wanted)) seriesSelect.value = wanted;
             var toFrames = function (key) {
                 return (series[key] || []).map(function (item) {
@@ -989,7 +1025,16 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         var scaled = false;
         var timer = null;
-        var frameIndex = 0;
+        var frameIndex = startLast ? Math.max(frames.length - 1, 0) : 0;
+        // a series with one frame has nothing to blink or step through
+        var markSeries = function () {
+            tool.classList.toggle("blink-single", frames.length < 2);
+            seriesTabs.forEach(function (tab) {
+                var active = tab.getAttribute("data-blink-series-tab") === seriesSelect.value;
+                tab.classList.toggle("active", active);
+                tab.setAttribute("aria-pressed", active ? "true" : "false");
+            });
+        };
         // Zoomed view: show the image at a fixed pixel scale, centred in a scrollable viewport
         var applyScale = function () {
             if (!scaleSelect) return;
@@ -1044,7 +1089,7 @@ document.addEventListener("DOMContentLoaded", function () {
             toggle.setAttribute("aria-pressed", "true");
         };
 
-        if (frames.length < 2) return;
+        if (frames.length < 2 && !seriesSelect) return;
 
         interval.addEventListener("input", function () {
             intervalOutput.value = interval.value + " ms";
@@ -1079,15 +1124,24 @@ document.addEventListener("DOMContentLoaded", function () {
             seriesSelect.addEventListener("change", function () {
                 // stay on the same cycle when the new series has it
                 var current = frames[frameIndex] ? frames[frameIndex].label.split(":")[0] : null;
+                stop();
                 frames = toFrames(seriesSelect.value);
-                frameIndex = 0;
+                frameIndex = startLast ? Math.max(frames.length - 1, 0) : 0;
                 frames.forEach(function (frame, index) {
                     if (frame.label.split(":")[0] === current) frameIndex = index;
                 });
-                if (frameSlider) frameSlider.max = String(frames.length - 1);
-                history.replaceState(null, "", "#series=" + encodeURIComponent(seriesSelect.value));
+                if (frameSlider) frameSlider.max = String(Math.max(frames.length - 1, 0));
+                if (seriesHash) history.replaceState(null, "", "#series=" + encodeURIComponent(seriesSelect.value));
+                markSeries();
                 render();
             });
+            seriesTabs.forEach(function (tab) {
+                tab.addEventListener("click", function () {
+                    seriesSelect.value = tab.getAttribute("data-blink-series-tab");
+                    seriesSelect.dispatchEvent(new Event("change"));
+                });
+            });
+            markSeries();
         }
         render();
     });
@@ -8787,21 +8841,31 @@ def _plot_direction_index(name):
 
 
 def _solution_series_key(name):
-    """Name of a solution plot without its selfcal cycle: plots with the same key show the same solutions."""
-    return re.sub(r"selfcalcycle\d+", "selfcalcycle*", name, flags=re.IGNORECASE)
+    """Name of a solution plot without its selfcal cycle: plots with the same key show the same solutions.
+
+    The solve against a starting sky model (``skyselfcalcycleNNN``) belongs to the series of the solves
+    against the selfcal models (``selfcalcycleNNN``).
+    """
+    return re.sub(r"(?:sky)?selfcalcycle\d+", "selfcalcycle*", name, flags=re.IGNORECASE)
+
+
+def _is_sky_solve_plot(name):
+    """True for a plot of a solve against a starting sky model (``skyselfcalcycleNNN``)."""
+    return re.search(r"skyselfcalcycle\d+", name, re.IGNORECASE) is not None
 
 
 def _solution_series(entries):
     """Group ``(path, cycle)`` solution plots that differ only in their selfcal cycle.
 
-    Returns a dict ``key -> [(cycle, path), ...]`` (ordered by cycle) of the series with
-    plots from at least two cycles, ordered by solution type, direction and name.
+    Returns a dict ``key -> [(cycle, sky, path), ...]`` of the series with at least two plots, ordered
+    by solution type, direction and name. ``sky`` marks the solve against a starting sky model, which
+    comes before the solve against the selfcal model of the same cycle.
     """
     series = defaultdict(dict)
     for path, cycle in entries:
         if cycle == "other":
             continue
-        series[_solution_series_key(path.name)][cycle] = path
+        series[_solution_series_key(path.name)][(cycle, not _is_sky_solve_plot(path.name))] = path
     result = {}
     for key in sorted(
         series,
@@ -8812,11 +8876,33 @@ def _solution_series(entries):
         ),
     ):
         if len(series[key]) >= 2:
-            result[key] = sorted(series[key].items(), key=lambda item: _cycle_sort_key(item[0]))
+            result[key] = [
+                (cycle, not selfcal, path)
+                for (cycle, selfcal), path in sorted(
+                    series[key].items(), key=lambda item: (_cycle_sort_key(item[0][0]), item[0][1])
+                )
+            ]
     return result
 
 
+def _series_count_label(items):
+    """Number of solves of a solution series, e.g. ``sky model + 2 cycles``."""
+    sky = sum(1 for _, is_sky, _ in items if is_sky)
+    selfcal = len(items) - sky
+    if not sky or not selfcal:
+        return "{} cycles".format(len(items))
+    return "{} + {} cycle{}".format(
+        "sky model" if sky == 1 else "{} sky-model solves".format(sky), selfcal, "" if selfcal == 1 else "s"
+    )
+
+
 _SERIES_QUANTITIES = (("poldiff", "phase XX-YY"), ("phase", "phase"), ("amp", "amplitude"))
+# treeMF parameter plots (plot_treemf.py): kind -> tab label and caption
+_TREEMF_PLOT_KINDS = (("overview", "Overview"), ("tec", "TEC"), ("rm", "Rotation measure"),
+                      ("offset", "Phase offset"), ("delay", "Delay"))
+_TREEMF_PLOT_CAPTIONS = {"overview": "all stations", "tec": "TEC per station",
+                         "rm": "rotation measure per station", "offset": "phase offset per station",
+                         "delay": "delay per station"}
 
 
 def _series_label(key):
@@ -8824,6 +8910,10 @@ def _series_label(key):
     rest = re.sub(r"\.png$", "", key.partition("_selfcalcycle*")[2], flags=re.IGNORECASE)
     if not rest:
         return Path(key).stem.replace("_selfcalcycle*", "")
+    treemf = re.match(r"(?:_dirDir(\d+))?_(overview|tec|rm|offset|delay)_nolosoto$", rest, re.IGNORECASE)
+    if treemf and key.lower().startswith("treemf"):
+        label = _TREEMF_PLOT_CAPTIONS[treemf.group(2).lower()]
+        return label if treemf.group(1) is None else "{} \u00b7 Dir{:02d}".format(label, int(treemf.group(1)))
     parts = []
     for prefix, quantity in _SERIES_QUANTITIES:
         if rest.lower().startswith(prefix):
@@ -8858,7 +8948,7 @@ def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, opti
     groups = defaultdict(list)
     for key, items in series.items():
         series_frames[key] = [
-            [_series_cycle_label(cycle), _relative_url(path, calibration_dir)] for cycle, path in items
+            [_series_cycle_label(cycle, sky), _relative_url(path, calibration_dir)] for cycle, sky, path in items
         ]
         groups[key.split("_selfcalcycle", 1)[0]].append(key)
     first_key = next(iter(series))
@@ -8867,9 +8957,9 @@ def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, opti
         '<optgroup label="{}">{}</optgroup>'.format(
             _escape(soltype),
             "".join(
-                '<option value="{}"{}>{} ({} cycles)</option>'.format(
+                '<option value="{}"{}>{} ({})</option>'.format(
                     _escape(key), " selected" if key == first_key else "",
-                    _escape(_series_label(key)), len(series[key]),
+                    _escape(_series_label(key)), _escape(_series_count_label(series[key])),
                 )
                 for key in keys
             ),
@@ -8877,7 +8967,8 @@ def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, opti
         for soltype, keys in groups.items()
     )
     tool = (
-        '<div class="blink-tool" data-blink-tool data-blink-images="[]" data-blink-series="{series}">'
+        '<div class="blink-tool" data-blink-tool data-blink-images="[]" data-blink-series="{series}" '
+        'data-blink-series-hash>'
         '<div class="blink-controls">'
         '<label class="blink-series">Solutions<select data-blink-series-select>{options}</select></label>'
         '<label class="blink-rate">Blink interval'
@@ -8904,9 +8995,11 @@ def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, opti
     )
     body = (
         '<p class="page-intro"><a href="../calibration.html">&larr; Back to Calibration solutions</a> / {} / '
-        'Blink over cycles. {} solution plots appear in at least two selfcal cycles with the same solution '
+        'Blink over cycles. {} solution plots appear in at least two solves with the same solution '
         'type, plot type and direction; choose one and blink it to see how the solutions change from cycle '
-        'to cycle (the plot axes are set per plot, so check the colour or y scale). A plot can be preselected '
+        'to cycle (the plot axes are set per plot, so check the colour or y scale). A solve against a '
+        'starting sky model is the first frame of its series, before the solves against the selfcal '
+        'models. A plot can be preselected '
         'with the &ldquo;blink cycles&rdquo; link under it in the cycle galleries.</p>'.format(
             _escape(dataset_name), len(series)
         )
@@ -8924,9 +9017,10 @@ def _series_blink_page(site_dir, title, dataset_name, dataset_slug, series, opti
     return page_path
 
 
-def _series_cycle_label(cycle):
-    """Frame label of a cycle in the series blink tool."""
-    return "Cycle {}".format(int(cycle)) if str(cycle).isdigit() else str(cycle)
+def _series_cycle_label(cycle, sky=False):
+    """Frame label of a solve in the series blink tool."""
+    label = "Cycle {}".format(int(cycle)) if str(cycle).isdigit() else str(cycle)
+    return label + " (sky model)" if sky else label
 
 
 def _plot_page(
@@ -9315,11 +9409,488 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     )
 
 
+def _treemf_number(value):
+    """A diagnostic value with about three significant digits ('-' for None)."""
+    if value is None:
+        return "-"
+    size = abs(value)
+    if size == 0:
+        return "0"
+    for limit, fmt in ((100, "{:.0f}"), (10, "{:.1f}"), (1, "{:.2f}"), (0.1, "{:.3f}"), (0.001, "{:.4f}")):
+        if size >= limit:
+            return fmt.format(value)
+    return "{:.1e}".format(value)
+
+
+def _treemf_pair(first, second):
+    """Two values of the station groups (Dutch / international) in one table cell."""
+    return "{} / {}".format(_treemf_number(first), _treemf_number(second))
+
+
+def _treemf_setting_rows(data):
+    """Key settings of a treeMF solve as (label, HTML) rows, from the summary written with its plots."""
+    settings = data.get("settings") or {}
+
+    def text(key):
+        value = settings.get(key)
+        return None if value is None or not str(value).strip() else str(value).strip()
+
+    def number(key, unit=""):
+        value = text(key)
+        if value is None:
+            return None
+        try:
+            value = "{:g}".format(float(value))
+        except ValueError:
+            pass
+        return value + (" " + unit if unit else "")
+
+    def enabled(key):
+        return (text(key) or "").lower() == "true"
+
+    model = text("treemf.model") or str(data.get("model") or "")
+    has_delay = "delay" in model.split("+")
+    rows = [("Model", "<code>{}</code>".format(_escape(model)))] if model else []
+
+    parts = []
+    if number("solint"):
+        parts.append("{} time slots".format(number("solint")))
+        subs = re.findall(r"\d+", text("solutions_per_direction") or "")
+        if any(int(n) > 1 for n in subs):
+            parts.append("{} sub-solutions".format(
+                subs[0] if len(set(subs)) == 1 else " / ".join(subs) + " (per direction)"))
+    if data.get("time_step"):
+        parts.append("one solution per {} s".format(_treemf_number(data["time_step"])))
+    if parts:
+        rows.append(("Solution interval", _escape(", ".join(parts))))
+
+    averaging = text("antenna_averaging_factors")
+    if averaging:
+        groups = re.findall(r"\[([^\[\]]*)\]:(\d+)", averaging)
+        if groups:
+            value = ", ".join(
+                '<span title="{}">{}&times; for {} station{}</span>'.format(
+                    _escape(names.replace(",", ", ")), factor, len(names.split(",")),
+                    "" if len(names.split(",")) == 1 else "s")
+                for names, factor in sorted(groups, key=lambda group: -int(group[1])))
+        else:
+            value = "<code>{}</code>".format(_escape(averaging))
+        rows.append(("Station averaging", value))
+
+    cuts = [fmt.format(number(key)) for key, fmt in (("uvlambdamin", "≥ {} λ"), ("uvlambdamax", "≤ {} λ"),
+                                                    ("uvmmin", "≥ {} m"), ("uvmmax", "≤ {} m")) if number(key)]
+    if cuts:
+        rows.append(("uv-range", _escape(", ".join(cuts))))
+    if text("msin.datacolumn"):
+        rows.append(("Data column", "<code>{}</code>".format(_escape(text("msin.datacolumn")))))
+
+    parts = ["{} stations".format(data["stations"])] if data.get("stations") else []
+    if data.get("reference"):
+        parts.append("reference {}".format(data["reference"]))
+    if text("treemf.tiecore"):
+        parts.append("core stations solved as one station" if enabled("treemf.tiecore")
+                     else "core stations solved separately")
+    if parts:
+        rows.append(("Stations", _escape(", ".join(parts))))
+
+    if number("treemf.tecmax"):
+        value = "bound ±{}".format(number("treemf.tecmax", "TECU"))
+        prior = (text("treemf.tecprior") or "").lower()
+        if prior == "geometric":
+            value += ", geometric prior ({} at 100 km)".format(number("treemf.tecsig100", "TECU") or "default width")
+        elif prior:
+            value += ", prior {}".format(prior)
+        rows.append(("TEC", _escape(value)))
+    if has_delay and number("treemf.delaymax"):
+        parts = ["bound ±{}".format(number("treemf.delaymax", "ns"))]
+        if number("treemf.delaysigma"):
+            parts.append("Gaussian prior of {}".format(number("treemf.delaysigma", "ns")))
+        if text("treemf.delaycentre"):
+            centre = "window centre {}".format(text("treemf.delaycentre"))
+            if number("treemf.delaytrack_search"):
+                centre += " (search ±{}, blocks of {})".format(number("treemf.delaytrack_search", "ns"),
+                                                               number("treemf.delaytrack_block", "min") or "-")
+            parts.append(centre)
+        if number("treemf.delayadapt"):
+            parts.append("{} rounds of the delay-bound check".format(number("treemf.delayadapt")))
+        rows.append(("Delay", _escape(", ".join(parts))))
+    if enabled("treemf.propagate"):
+        value = "previous interval, TEC width {}".format(number("treemf.propagate_tecsigma", "TECU") or "-")
+        if has_delay and number("treemf.propagate_delaysigma"):
+            value += ", delay width {}".format(number("treemf.propagate_delaysigma", "ns"))
+        rows.append(("Prior from", _escape(value)))
+    if "treemf.delayshare" in settings or "treemf.offsetshare" in settings:
+        rows.append(("Directions", _escape("delay {}, phase offset {}".format(
+            "shared by all directions" if enabled("treemf.delayshare") else "per direction",
+            "shared by all directions" if enabled("treemf.offsetshare") else "per direction"))))
+    if text("treemf.tec3"):
+        tec3 = text("treemf.tec3")
+        value = "C3 fitted per {} block, up to {}".format(
+            number("treemf.tec3_block", "min") or "-", number("treemf.tec3_max", "MHz²") or "-") \
+            if tec3 == "auto" else "C3 fixed at {} MHz²".format(tec3)
+        rows.append(("Third-order term", _escape(value)))
+    if text("treemf.bandpass"):
+        bandpass = text("treemf.bandpass")
+        value = "measured from the data" if bandpass == "measure" else "template " + Path(bandpass).name
+        if number("treemf.bandpass_intl"):
+            value += ", international stations × {}".format(number("treemf.bandpass_intl"))
+        rows.append(("Amplitude template", _escape(value)))
+
+    rotation = (text("treemf.fr") or str(data.get("fr") or "none")).lower()
+    if rotation == "free":
+        value = "free rotation measure per station and solution"
+        if number("treemf.fr_rmmax"):
+            value += ", bound ±{}".format(number("treemf.fr_rmmax", "rad/m²"))
+        rows.append(("Faraday rotation", _escape(value)))
+    elif rotation == "tied":
+        parts = ["tied to the TEC (RM = κ TEC + slow RM)"]
+        kappa = text("treemf.fr_kappa")
+        if kappa == "auto":
+            parts.append("κ from spinifex times a fitted factor (prior width {})".format(
+                number("treemf.fr_kappasigma") or "-"))
+        elif kappa:
+            parts.append("κ from {}".format(kappa) if kappa == "spinifex" else "κ {}".format(kappa))
+        if number("treemf.fr_slowblock"):
+            parts.append("slow RM per {}".format(number("treemf.fr_slowblock", "min")))
+        if text("treemf.fr_term2"):
+            parts.append("slow RM starts from {}".format(
+                "the spinifex term 2" if text("treemf.fr_term2") == "spinifex" else "zero"))
+        if number("treemf.fr_npass"):
+            parts.append("{} tied passes".format(number("treemf.fr_npass")))
+        if number("treemf.fr_rmmax"):
+            parts.append("bound ±{}".format(number("treemf.fr_rmmax", "rad/m²")))
+        applied = text("treemf.fr_applied")
+        if applied:
+            parts.append("rotation already corrected in the data: {}".format(
+                applied if applied in ("none", "spinifex")
+                else "{} h5parm(s)".format(len([name for name in applied.strip("[]").split(",") if name.strip()]))))
+        rows.append(("Faraday rotation", _escape(", ".join(parts))))
+
+    if enabled("treemf.timetrack"):
+        parts = []
+        if number("treemf.timetrack_iter"):
+            parts.append("at least {} iterations".format(number("treemf.timetrack_iter")))
+        if number("treemf.timetrack_slow"):
+            slow = number("treemf.timetrack_slow")
+            parts.append("phase offset per window" if slow == "0" else "phase offset on {} s".format(slow))
+        if number("treemf.timetrack_maxwindow"):
+            parts.append("windows up to {}".format(number("treemf.timetrack_maxwindow", "s")))
+        if has_delay and number("treemf.timetrack_delaywin"):
+            parts.append("delay median over {}".format(number("treemf.timetrack_delaywin", "min")))
+        if number("treemf.timetrack_flagtime"):
+            parts.append("signal check per {}".format(number("treemf.timetrack_flagtime", "min")))
+        rows.append(("Time-axis tracker", _escape(", ".join(parts) or "on")))
+    return rows
+
+
+def _treemf_tracker_medians(direction):
+    """Median tracker signal-to-noise per slot and window (s) of the Dutch and international
+    stations of one direction: ((snr Dutch, snr intl), (window Dutch, window intl))."""
+    out = []
+    for key in ("snr", "window"):
+        pair = []
+        for groups in (("core", "remote"), ("international",)):
+            values = [station[key] for station in direction.get("stations") or []
+                      if station.get("group") in groups and station.get(key) is not None]
+            pair.append(_median(values))
+        out.append(tuple(pair))
+    return tuple(out)
+
+
+def _treemf_solve_table(frames):
+    """Diagnostics per solve (rows) of one measurement set and treeMF solve, the latest solve marked."""
+    directions = [direction for _, _, data in frames for direction in data.get("directions") or []]
+    multi = any(len(data.get("directions") or []) > 1 for _, _, data in frames)
+    has = {
+        "change": any(direction.get("tec_change") for direction in directions),
+        "rm": any(direction.get("rm") for direction in directions),
+        "rm_change": any(direction.get("rm_change") for direction in directions),
+        "kappa": any(data.get("kappa") is not None for _, _, data in frames),
+        "slow": any(direction.get("slow_rm_range") for direction in directions),
+        "delay": any(direction.get("delay") for direction in directions),
+        "c3": any(data.get("c3") is not None for _, _, data in frames),
+        "tracker": any(station.get("snr") is not None for direction in directions
+                       for station in direction.get("stations") or []),
+    }
+
+    def stat(direction, key, group, field):
+        return ((direction.get(key) or {}).get(group) or {}).get(field)
+
+    def pair(direction, key, field):
+        return _treemf_pair(stat(direction, key, "dutch", field), stat(direction, key, "international", field))
+
+    def change(direction, key):
+        values = direction.get(key) or {}
+        return _treemf_pair(values.get("dutch"), values.get("international")) if values else "-"
+
+    tec_columns = ["Median |TEC|", "Step rms"] + (["Change"] if has["change"] else [])
+    rm_columns = ((["Median |RM|"] + (["Change"] if has["rm_change"] else [])
+                   + (["κ (per TECU)"] if has["kappa"] else []) + (["Slow RM range"] if has["slow"] else []))
+                  if has["rm"] else [])
+    tracker_columns = ["S/N per slot", "Window (s)"] if has["tracker"] else []
+    top = '<th scope="col" rowspan="2">Solve</th>'
+    if multi:
+        top += '<th scope="col" rowspan="2">Direction</th>'
+    top += '<th scope="col" rowspan="2">Solved</th>'
+    top += '<th scope="colgroup" class="tmf-group" colspan="{}">TEC (TECU), Dutch / intl</th>'.format(len(tec_columns))
+    if rm_columns:
+        top += ('<th scope="colgroup" class="tmf-group" colspan="{}">Rotation measure (rad/m²), Dutch / intl</th>'
+                .format(len(rm_columns)))
+    if has["delay"]:
+        top += '<th scope="col" rowspan="2" class="tmf-first">Median |delay| (ns), Dutch / intl</th>'
+    if has["c3"]:
+        top += '<th scope="col" rowspan="2" class="tmf-first">C3 (MHz²)</th>'
+    if tracker_columns:
+        top += '<th scope="colgroup" class="tmf-group" colspan="2">Time-axis tracker, Dutch / intl</th>'
+    second = "".join(
+        '<th scope="col"{}>{}</th>'.format(' class="tmf-first"' if k == 0 else "", _escape(label))
+        for columns in (tec_columns, rm_columns, tracker_columns) for k, label in enumerate(columns))
+
+    rows = []
+    for index, (cycle, sky, data) in enumerate(frames):
+        latest = index == len(frames) - 1
+        solve_directions = data.get("directions") or []
+        for k, direction in enumerate(solve_directions):
+            cells = []
+            if k == 0:
+                cells.append('<th scope="row" rowspan="{}">{}{}</th>'.format(
+                    len(solve_directions), _escape(_series_cycle_label(cycle, sky)),
+                    ' <span class="chip">latest</span>' if latest and len(frames) > 1 else ""))
+            if multi:
+                cells.append("<td>{}</td>".format(_escape(direction.get("name") or "")))
+            solved = direction.get("solved")
+            values = [(None if solved is None else "{:.0f}%".format(100.0 * solved), False),
+                      (pair(direction, "tec", "median_abs"), True), (pair(direction, "tec", "step_rms"), False)]
+            if has["change"]:
+                values.append((change(direction, "tec_change"), False))
+            if has["rm"]:
+                values.append((pair(direction, "rm", "median_abs") if direction.get("rm") else "-", True))
+                if has["rm_change"]:
+                    values.append((change(direction, "rm_change"), False))
+                if has["kappa"]:
+                    kappa = _treemf_number(data.get("kappa"))
+                    if data.get("kappa_factor") is not None:
+                        kappa += " × {:.2f}".format(data["kappa_factor"])
+                    values.append((kappa, False))
+                if has["slow"]:
+                    slow = direction.get("slow_rm_range")
+                    values.append(("{:+.3f} .. {:+.3f}".format(*slow) if slow else "-", False))
+            if has["delay"]:
+                values.append((pair(direction, "delay", "median_abs") if direction.get("delay") else "-", True))
+            if has["c3"]:
+                values.append((_treemf_number(data.get("c3")), True))
+            if has["tracker"]:
+                snr, window = _treemf_tracker_medians(direction)
+                values.append((_treemf_pair(*snr), True))
+                values.append(("{} / {}".format(*("-" if value is None else "{:.0f}".format(value)
+                                                  for value in window)), False))
+            cells.extend('<td class="numeric{}">{}</td>'.format(" tmf-first" if first else "", _escape(value or "-"))
+                         for value, first in values)
+            rows.append('<tr{}>{}</tr>'.format(' class="tmf-latest"' if latest and len(frames) > 1 else "",
+                                               "".join(cells)))
+    return ('<div class="table-scroll"><table class="data-table tmf-table"><thead><tr>{}</tr><tr>{}</tr></thead>'
+            "<tbody>{}</tbody></table></div>".format(top, second, "".join(rows)))
+
+
+def _treemf_station_table(direction, reference):
+    """Diagnostics per station of one direction of a solve: (table HTML, number of marked stations)."""
+    stations = direction.get("stations") or []
+    has = {key: any(station.get(key) is not None for station in stations)
+           for key in ("rm", "delay", "window", "snr", "amplitude", "detection")}
+    head = ["Station", "Group", "Solved", "Median |TEC| (TECU)", "TEC step rms (TECU)"]
+    head += ["Median |RM| (rad/m²)"] if has["rm"] else []
+    head += ["Median |delay| (ns)"] if has["delay"] else []
+    head += [label for key, label in (("window", "Tracker window (s)"), ("snr", "S/N per slot"),
+                                      ("amplitude", "Coherent amplitude"), ("detection", "Detection"))
+             if has[key]]
+    rows, marked = [], 0
+    for station in stations:
+        is_reference = station.get("name") == reference
+        tec = station.get("tec") or {}
+        solved = station.get("solved")
+        few = solved is not None and solved < 0.5
+        noisy = (not is_reference and tec.get("step_rms") is not None and tec.get("median_abs")
+                 and tec["step_rms"] >= tec["median_abs"])
+        marked += 1 if few or noisy else 0
+        group = _escape(station.get("group") or "")
+        if is_reference:
+            group += ' <span class="chip">reference</span>'
+        elif station.get("tracked") is False:
+            group += ' <span class="chip" title="The time-axis tracker kept the solutions of the solve">not tracked</span>'
+        cells = ['<th scope="row">{}</th>'.format(_escape(station.get("name") or "")), "<td>{}</td>".format(group)]
+
+        def numeric(value, flag=False, title=""):
+            return '<td class="numeric{}"{}>{}</td>'.format(
+                " tmf-flag" if flag else "", ' title="{}"'.format(_escape(title)) if flag and title else "",
+                _escape(value))
+        cells.append(numeric("-" if solved is None else "{:.0f}%".format(100.0 * solved), few,
+                             "fewer than half of the solutions solved"))
+        if is_reference:
+            blank = '<td class="numeric tmf-muted">-</td>'
+            cells.append(blank * (len(head) - 3))
+        else:
+            cells.append(numeric(_treemf_number(tec.get("median_abs"))))
+            cells.append(numeric(_treemf_number(tec.get("step_rms")), noisy, "step rms as large as the TEC"))
+            if has["rm"]:
+                cells.append(numeric(_treemf_number((station.get("rm") or {}).get("median_abs"))))
+            if has["delay"]:
+                cells.append(numeric(_treemf_number((station.get("delay") or {}).get("median_abs"))))
+            if has["window"]:
+                cells.append(numeric("-" if station.get("window") is None else "{:.0f}".format(station["window"])))
+            for key in ("snr", "amplitude", "detection"):
+                if has[key]:
+                    cells.append(numeric(_treemf_number(station.get(key))))
+        rows.append("<tr>{}</tr>".format("".join(cells)))
+    table = ('<div class="table-scroll"><table class="data-table tmf-table"><thead><tr>{}</tr></thead>'
+             "<tbody>{}</tbody></table></div>".format(
+                 "".join('<th scope="col">{}</th>'.format(_escape(label)) for label in head), "".join(rows)))
+    return table, marked
+
+
+def _treemf_viewer(frames, run_root, site_dir):
+    """Viewer of the treeMF parameter plots of one measurement set and solve: a tab per plot (a
+    select with many directions) and the solves as frames, starting on the latest; '' without plots."""
+    kinds = [kind for kind, _ in _TREEMF_PLOT_KINDS]
+    labels = dict(_TREEMF_PLOT_KINDS)
+    series = defaultdict(list)
+    for cycle, sky, data in frames:
+        for plot in data.get("plots") or []:
+            path = run_root / plot
+            match = re.search(r"_(overview|tec|rm|offset|delay)_nolosoto\.png$", path.name)
+            if not match or not path.is_file():
+                continue
+            direction = _plot_direction_index(path.name) if "_dirDir" in path.name else None
+            series[(-1 if direction is None else direction, kinds.index(match.group(1)))].append(
+                [_series_cycle_label(cycle, sky), _relative_url(path, site_dir)])
+    if not series:
+        return ""
+    keys = sorted(series)
+    names = {key: "{}{}".format(kinds[key[1]], "" if key[0] < 0 else " dir{:02d}".format(key[0])) for key in keys}
+    series_frames = {names[key]: series[key] for key in keys}
+    first = series_frames[names[keys[0]]]
+    multi = len({key[0] for key in keys}) > 1
+
+    def label(key):
+        return labels[kinds[key[1]]] + (" · Dir{:02d}".format(key[0]) if multi else "")
+
+    tabs, select_hidden = "", " hidden"
+    if len(keys) <= 6:
+        tabs = '<div class="pill-group tmf-tabs" role="group" aria-label="Plot">{}</div>'.format("".join(
+            '<button type="button" class="pill-btn{}" data-blink-series-tab="{}" aria-pressed="{}">{}</button>'.format(
+                " active" if k == 0 else "", _escape(names[key]), "true" if k == 0 else "false", _escape(label(key)))
+            for k, key in enumerate(keys)))
+        options = "".join('<option value="{}">{}</option>'.format(_escape(names[key]), _escape(label(key)))
+                          for key in keys)
+    else:
+        select_hidden = ""
+        options = "".join(
+            '<optgroup label="{}">{}</optgroup>'.format(
+                "Dir{:02d}".format(direction) if direction >= 0 else "All directions",
+                "".join('<option value="{}">{}</option>'.format(_escape(names[key]), _escape(labels[kinds[key[1]]]))
+                        for key in keys if key[0] == direction))
+            for direction in sorted({key[0] for key in keys}))
+    return (
+        '<div class="blink-tool tmf-viewer" data-blink-tool data-blink-images="[]" data-blink-series="{series}" '
+        'data-blink-start="last">{tabs}'
+        '<div class="blink-controls">'
+        '<label class="blink-series"{hidden}>Plot<select data-blink-series-select>{options}</select></label>'
+        '<div class="blink-frame"><span>Solve (drag, or use the arrow keys)</span><span>'
+        '<button type="button" class="blink-step" data-blink-step="-1" aria-label="Previous solve">&lsaquo;</button>'
+        '<input type="range" min="0" max="{nmax}" step="1" value="{nmax}" data-blink-frame aria-label="Solve">'
+        '<button type="button" class="blink-step" data-blink-step="1" aria-label="Next solve">&rsaquo;</button>'
+        '<output data-blink-frame-output>{n} / {n}</output></span></div>'
+        '<label class="blink-rate">Blink interval'
+        '<span><input type="range" min="100" max="2000" step="100" value="700" '
+        'data-blink-interval aria-label="Blink interval in milliseconds">'
+        '<output data-blink-interval-output>700 ms</output></span></label>'
+        '<button type="button" data-blink-toggle aria-pressed="false">Start blinking</button>'
+        '</div>'
+        '<figure class="blink-preview"><div class="blink-viewport">'
+        '<a href="{src}" title="Open full-size image" data-blink-link>'
+        '<img data-blink-image src="{src}" alt="" loading="lazy" decoding="async"></a></div>'
+        '<figcaption><code data-blink-caption></code></figcaption></figure>'
+        '</div>'
+    ).format(
+        series=_escape(json.dumps(series_frames, separators=(",", ":"))), tabs=tabs, hidden=select_hidden,
+        options=options, nmax=len(first) - 1, n=len(first), src=_escape(first[-1][1]),
+    )
+
+
+def _treemf_card(card_id, ms_label, solve, frames, run_root, site_dir, is_open):
+    """One measurement set and treeMF solve: key settings, diagnostics per solve and per station
+    (latest solve) and the plot viewer. ``frames`` is [(cycle, sky, summary), ...] in solve order."""
+    cycle, sky, data = frames[-1]
+    latest_label = _series_cycle_label(cycle, sky)
+    settings = data.get("settings") or {}
+    chips = []
+    if data.get("model"):
+        chips.append(str(data["model"]))
+    if (data.get("fr") or "none") != "none":
+        chips.append("RM {}".format(data["fr"]))
+    if str(settings.get("treemf.timetrack", "")).lower() == "true":
+        chips.append("time-axis tracker")
+    if len(data.get("directions") or []) > 1:
+        chips.append("{} directions".format(len(data["directions"])))
+    chips.append("{} solve{}".format(len(frames), "" if len(frames) == 1 else "s"))
+    if data.get("start") is not None and data.get("end") is not None and data["end"] > data["start"]:
+        chips.append("{:.1f} h".format((data["end"] - data["start"]) / 3600.0))
+    parts = ['<summary><code>{}</code><span class="tmf-solve">{}</span>{}</summary>'.format(
+        _escape(ms_label), _escape(solve), "".join('<span class="chip">{}</span>'.format(_escape(c)) for c in chips))]
+
+    parts.append('<h4 class="tmf-heading">Key settings<span>{}</span></h4>'.format(_escape(latest_label)))
+    rows = _treemf_setting_rows(data) if settings else []
+    if rows:
+        parts.append('<dl class="tmf-settings">{}</dl>'.format("".join(
+            "<div><dt>{}</dt><dd>{}</dd></div>".format(_escape(label), value) for label, value in rows)))
+        solver = sorted((key, value) for key, value in settings.items() if key.startswith("treemf."))
+        if solver:
+            parts.append(
+                '<details><summary>All treeMF solver settings ({})</summary><dl class="config-grid">{}</dl></details>'
+                .format(len(solver), "".join(
+                    '<div class="config-row"><dt>{}</dt><dd><code>{}</code></dd></div>'.format(
+                        _escape(key[len("treemf."):]), _escape(value)) for key, value in solver)))
+    else:
+        parts.append('<p class="tmf-note">The summary of this solve lists no settings; '
+                     '<code>python facetselfcal/plotting/plot_treemf.py &lt;run directory&gt;</code> writes the '
+                     'summaries of a run directory with the settings and the diagnostics per station.</p>')
+
+    parts.append('<h4 class="tmf-heading">Key diagnostics<span>per solve</span></h4>')
+    parts.append(_treemf_solve_table(frames))
+
+    station_tables, marked_total, nstations = [], 0, 0
+    directions = data.get("directions") or []
+    for direction in directions:
+        if not direction.get("stations"):
+            continue
+        table, marked = _treemf_station_table(direction, data.get("reference"))
+        marked_total += marked
+        nstations = max(nstations, len(direction["stations"]))
+        heading = ('<h4 class="pol-subheading">{}</h4>'.format(_escape(direction.get("name") or ""))
+                   if len(directions) > 1 else "")
+        station_tables.append(heading + table)
+    if station_tables:
+        parts.append(
+            '<details{}><summary>Diagnostics per station, {} ({} stations{})</summary>{}'
+            '<p class="tmf-note">Marked in the table: fewer than half of the solutions solved, or a TEC step rms '
+            'as large as the median |TEC| (noise-dominated solutions).</p></details>'.format(
+                "", _escape(latest_label.lower()), nstations,
+                ", {} marked".format(marked_total) if marked_total else "", "".join(station_tables)))
+
+    viewer = _treemf_viewer(frames, run_root, site_dir)
+    if viewer:
+        parts.append('<h4 class="tmf-heading">Solutions<span>fitted parameters per station, relative to the '
+                     'reference station</span></h4>')
+        parts.append(viewer)
+    return '<details class="tmf-card" id="{}"{}>{}</details>'.format(
+        _escape(card_id), " open" if is_open else "", "".join(parts))
+
+
 def _treemf_section(run_root, site_dir, ms_inputs):
-    """treeMF solutions in their own parameters (TEC, rotation measure, phase offset, delay per station):
-    a summary of the latest cycle per measurement set and solve, the earlier cycles (collapsed) and the
-    plots of the latest cycle (treemf/<solve>_<ms>.json, written with the plots), or '' when absent."""
-    entries = []
+    """treeMF solves in their own parameters (TEC, rotation measure, phase offset, delay per station): per
+    measurement set and solve the key settings, the diagnostics per solve (the solve against a starting
+    sky model and every selfcal cycle) and per station, and a viewer of the parameter plots
+    (treemf/<solve>_<ms>.json, written with the plots), or '' when absent."""
+    groups = defaultdict(list)
     for path in sorted((run_root / "treemf").glob("treemf*_*selfcalcycle*.json")):
         try:
             data = json.loads(path.read_text())
@@ -9328,99 +9899,74 @@ def _treemf_section(run_root, site_dir, ms_inputs):
         match = re.match(r"(treemf\d+)_(sky)?selfcalcycle(\d+)$", str(data.get("solve") or ""))
         if not match or not data.get("ms"):
             continue
-        entries.append((data["ms"], match.group(1) + ("_sky" if match.group(2) else ""), int(match.group(3)), data))
-    if not entries:
+        groups[(data["ms"], match.group(1))].append((int(match.group(3)), bool(match.group(2)), data))
+    if not groups:
         return ""
+    for frames in groups.values():
+        frames.sort(key=lambda frame: (frame[0], not frame[1]))
 
-    def num(value, fmt):
-        return "-" if value is None else fmt.format(value)
-
-    def group_stat(direction, key, group, field):
-        return ((direction.get(key) or {}).get(group) or {}).get(field)
-
-    def cells(ms_name, solve, cycle, data):
-        """One row per direction: MS, solve, cycle, model, solved, TEC and RM per station group, kappa, slow RM."""
-        out = []
-        directions = data.get("directions") or []
-        for k, direction in enumerate(directions):
-            lead = ""
-            if k == 0:
-                rotation = data.get("fr") or "none"
-                lead = "".join('<td rowspan="{}">{}</td>'.format(len(directions), value) for value in (
-                    "<code>{}</code>".format(_escape(_configured_ms_label(ms_name, ms_inputs))),
-                    _escape(solve), cycle,
-                    _escape("{}{}".format(data.get("model") or "-", "" if rotation == "none" else ", RM " + rotation)),
-                ))
-            slow = direction.get("slow_rm_range")
-            out.append("<tr>{}{}</tr>".format(lead, "".join("<td>{}</td>".format(value) for value in (
-                _escape(direction.get("name") or ""),
-                num(100.0 * direction["solved"] if direction.get("solved") is not None else None, "{:.0f}%"),
-                _escape("{} / {}".format(num(group_stat(direction, "tec", "dutch", "median_abs"), "{:.3f}"),
-                                         num(group_stat(direction, "tec", "international", "median_abs"), "{:.3f}"))),
-                _escape("{} / {}".format(num(group_stat(direction, "tec", "dutch", "step_rms"), "{:.4f}"),
-                                         num(group_stat(direction, "tec", "international", "step_rms"), "{:.4f}"))),
-                _escape("{} / {}".format(num(group_stat(direction, "rm", "dutch", "median_abs"), "{:.4f}"),
-                                         num(group_stat(direction, "rm", "international", "median_abs"), "{:.4f}"))
-                        if direction.get("rm") else "-"),
-                _escape(num(data.get("kappa"), "{:.3f}")
-                        + (" × {:.2f}".format(data["kappa_factor"]) if data.get("kappa_factor") is not None else "")),
-                _escape("{:+.3f} .. {:+.3f}".format(*slow) if slow else "-"),
-            ))))
-        return "".join(out)
-
-    head = ('<th scope="col">Measurement set</th><th scope="col">Solve</th><th scope="col">Cycle</th>'
-            '<th scope="col">Model</th><th scope="col">Direction</th><th scope="col">Solved</th>'
-            '<th scope="col">Median |TEC| Dutch / intl (TECU)</th>'
-            '<th scope="col">TEC step rms Dutch / intl (TECU)</th>'
-            '<th scope="col">Median |RM| Dutch / intl (rad/m²)</th>'
-            '<th scope="col">κ (rad/m² per TECU)</th><th scope="col">Slow RM range (rad/m²)</th>')
-    latest = {}
-    for ms_name, solve, cycle, data in entries:
-        if (ms_name, solve) not in latest or cycle > latest[(ms_name, solve)][0]:
-            latest[(ms_name, solve)] = (cycle, data)
-    rows = [cells(ms_name, solve, cycle, data) for (ms_name, solve), (cycle, data) in sorted(latest.items())]
-    table = ('<div class="table-scroll"><table class="data-table"><thead><tr>' + head
-             + "</tr></thead><tbody>{}</tbody></table></div>".format("".join(rows)))
-    earlier = [cells(ms_name, solve, cycle, data) for ms_name, solve, cycle, data in
-               sorted(entries, key=lambda e: (-e[2], e[0], e[1])) if latest[(ms_name, solve)][0] != cycle]
-    if earlier:
-        table += ('<details><summary>Earlier cycles ({})</summary><div class="table-scroll"><table class="data-table">'
-                  "<thead><tr>{}</tr></thead><tbody>{}</tbody></table></div></details>".format(
-                      len(earlier), head, "".join(earlier)))
-    captions = {"overview": "all stations", "tec": "TEC per station", "rm": "rotation measure per station",
-                "offset": "phase offset per station", "delay": "delay per station"}
-    order = {"overview": 0, "tec": 1, "rm": 2, "offset": 3, "delay": 4}
-    galleries = []
-    for (ms_name, solve), (cycle, data) in sorted(latest.items()):
-        figures = []
-        paths = [run_root / p for p in data.get("plots") or [] if (run_root / p).is_file()]
-
-        def kind(path):
-            match = re.search(r"_(overview|tec|rm|offset|delay)_nolosoto\.png$", path.name)
-            return match.group(1) if match else ""
-        for path in sorted(paths, key=lambda p: (_plot_direction_index(p.name) or 0, order.get(kind(p), 9))):
-            direction = _plot_direction_index(path.name)
-            figures.append(_figure(path, site_dir, "{} {}: {}{}".format(
-                _configured_ms_label(ms_name, ms_inputs), solve, captions.get(kind(path), path.name),
-                "" if direction is None else " (Dir{:02d})".format(direction)), detail="cycle {}".format(cycle)))
-        if figures:
-            galleries.append('<h4 class="pol-subheading"><code>{}</code> {}, cycle {}</h4><div class="gallery">{}</div>'
-                             .format(_escape(_configured_ms_label(ms_name, ms_inputs)), _escape(solve), cycle,
-                                     "".join(figures)))
-    explanation = (
-        "<p>The solutions of the treeMF solves in the parameters treeMF fits, per station and relative to the "
+    cards, overview = [], []
+    for index, ((ms_name, solve), frames) in enumerate(sorted(groups.items()), start=1):
+        card_id = "treemf-{:02d}".format(index)
+        ms_label = _configured_ms_label(ms_name, ms_inputs)
+        cards.append(_treemf_card(card_id, ms_label, solve, frames, run_root, site_dir,
+                                  is_open=index == 1 or len(groups) <= 3))
+        cycle, sky, data = frames[-1]
+        solved = [direction["solved"] for direction in data.get("directions") or []
+                  if direction.get("solved") is not None]
+        rotation = data.get("fr") or "none"
+        overview.append(
+            '<tr><th scope="row"><code>{}</code></th><td>{}</td><td>{}</td><td class="numeric">{}</td><td>{}</td>'
+            '<td class="numeric">{}</td><td><a href="#{}" data-open-details>settings, diagnostics and plots</a></td>'
+            "</tr>".format(
+                _escape(ms_label), _escape(solve),
+                _escape("{}{}".format(data.get("model") or "-", "" if rotation == "none" else ", RM " + rotation)),
+                len(frames), _escape(_series_cycle_label(cycle, sky)),
+                "-" if not solved else "{:.0f}%".format(100.0 * min(solved)), _escape(card_id)))
+    overview_table = ""
+    if len(groups) > 1:
+        overview_table = (
+            '<div class="table-scroll"><table class="data-table tmf-table"><thead><tr>'
+            '<th scope="col">Measurement set</th><th scope="col">Solve</th><th scope="col">Model</th>'
+            '<th scope="col">Solves</th><th scope="col">Latest solve</th><th scope="col">Solved</th>'
+            '<th scope="col">Details</th></tr></thead><tbody>{}</tbody></table></div>'.format("".join(overview)))
+    intro = (
+        '<p class="page-intro">The treeMF solves in the parameters that treeMF fits per station, relative to the '
         "reference station: TEC, phase offset, delay (when the model has one) and, with a rotation fit "
-        "(--treemf-fr), the differential rotation measure. The other solution plots show the solutions as "
-        "applied, in the correlation basis of the data, where a rotation appears as amplitudes below one and as "
-        "cross-hand terms. In the rotation-measure plots the black line is the slow rotation measure per block; "
-        "with --treemf-fr tied the rest is tied to the TEC (κ times the TEC).</p>"
-        "<p><strong>TEC step rms:</strong> the scatter of the TEC change between consecutive solutions "
-        "(robust, divided by √2). When it is as large as the TEC itself the solutions are noise-dominated, and a "
-        "longer solution interval for that station group helps. 0.01 TECU is 2 rad of phase at 42 MHz and 1.4 rad at 60 MHz.</p>"
+        "(--treemf-fr), the differential rotation measure. Per measurement set and solve: the key settings, the "
+        "diagnostics of every solve (the solve against a starting sky model, then the selfcal cycles), the "
+        "diagnostics per station of the latest solve and the plots of the fitted parameters.</p>"
+    )
+    explanation = (
+        "<details><summary>How to read the diagnostics and the plots</summary>"
+        "<p>Values are given for the Dutch stations (core and remote, without the reference) and the international "
+        "stations, as Dutch / international. <strong>Solved:</strong> the fraction of the solutions (stations and "
+        "times) with a solution. <strong>Median |TEC|:</strong> the size of the TEC relative to the reference "
+        "station.</p>"
+        "<p><strong>Step rms:</strong> the scatter of the TEC change between consecutive solutions (robust, "
+        "divided by √2). When it is as large as the TEC itself the solutions are noise-dominated, and a longer "
+        "solution interval for that station group helps. 0.01 TECU is 2 rad of phase at 42 MHz and 1.4 rad at "
+        "60 MHz.</p>"
+        "<p><strong>Change:</strong> the robust rms of the difference with the solutions of the solve before it "
+        "(the previous selfcal cycle, or for cycle 0 the solve against the starting sky model). It falls from "
+        "cycle to cycle when the self-calibration converges; it is absent when the two solves do not have the "
+        "same solution times.</p>"
+        "<p><strong>Rotation measure:</strong> κ is the median rotation measure per TECU of the tie "
+        "(--treemf-fr tied), with the fitted factor on it when there is one; the slow RM range is the range of "
+        "the slow rotation measure per block, the black line in the rotation-measure plots.</p>"
+        "<p><strong>Time-axis tracker</strong> (--treemf-timetrack): the window is the time window the tracker "
+        "chose for a station (short for a strong station, long for a weak one), S/N per slot the measured "
+        "signal-to-noise of the station per time slot, and the coherent amplitude is 1 for a perfect model and "
+        "track.</p>"
+        "<p><strong>Plots:</strong> the overview shows all stations in one panel per parameter (Dutch stations "
+        "grey), the other plots one panel per station. The solution plots of the cycle galleries show the same "
+        "solutions as applied, in the correlation basis of the data, where a rotation appears as amplitudes below "
+        "one and as cross-hand terms. The solves can be stepped through or blinked to see how the solutions "
+        "change.</p></details>"
     )
     return _section(
         "treeMF solutions",
-        explanation + table + "".join(galleries),
+        intro + overview_table + "".join(cards) + explanation,
         "Soltype treemf: fitted TEC, phase offset, delay and rotation measure per station.",
         section_id="treemf",
     )

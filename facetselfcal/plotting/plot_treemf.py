@@ -58,8 +58,8 @@ def _text(value):
     return value
 
 
-def _history_settings(h5file):
-    """The ddecal.treemf.* settings from the HISTORY000 attribute of the first soltab, as a dict."""
+def _history_parset(h5file):
+    """The parset of the solve (key: value) from the HISTORY000 attribute of the first soltab."""
     import h5py
 
     try:
@@ -71,13 +71,43 @@ def _history_settings(h5file):
                     hist = hist.decode() if isinstance(hist, bytes) else str(hist)
                     out = {}
                     for line in hist.splitlines():
-                        if line.startswith("ddecal.treemf.") and "=" in line:
-                            key, value = line[len("ddecal.treemf."):].split("=", 1)
+                        key, sep, value = line.partition("=")
+                        if sep and re.match(r"^[A-Za-z][\w.]*$", key.strip()):
                             out[key.strip()] = value.strip()
                     return out
     except (OSError, KeyError):
         pass
     return {}
+
+
+def _history_settings(h5file):
+    """The ddecal.treemf.* settings of the solve, as a dict without that prefix."""
+    prefix = "ddecal.treemf."
+    return {key[len(prefix):]: value for key, value in _history_parset(h5file).items() if key.startswith(prefix)}
+
+
+# parset keys kept in the summary next to the ddecal.treemf.* settings (the solver ignores the other DP3 keys)
+SUMMARY_KEYS = ("solint", "solutions_per_direction", "nchan", "antenna_averaging_factors", "uvlambdamin",
+                "uvlambdamax", "uvmmin", "uvmmax", "modeldatacolumns")
+
+
+def solve_settings(h5file):
+    """
+    The settings of one treeMF solve for the summary: the solution intervals, averaging factors and
+    uv-range (ddecal.<key> as <key>), the data column (msin.datacolumn) and the treeMF settings
+    (ddecal.treemf.<key> as treemf.<key>; the direction coordinates are left out).
+    """
+    parset = _history_parset(h5file)
+    out = {}
+    for key in SUMMARY_KEYS:
+        if "ddecal." + key in parset:
+            out[key] = parset["ddecal." + key]
+    if "msin.datacolumn" in parset:
+        out["msin.datacolumn"] = parset["msin.datacolumn"]
+    for key, value in sorted(parset.items()):
+        if key.startswith("ddecal.treemf.") and key != "ddecal.treemf.dirs":
+            out[key[len("ddecal."):]] = value
+    return out
 
 
 def _as_tad(value, ndir=None):
@@ -307,30 +337,135 @@ def _stats(values, mask):
                 step_rms=float(1.4826 * np.median(np.abs(steps)) / np.sqrt(2)) if steps.size else None)
 
 
-def summary(par, solve, ms, plots):
-    """JSON-ready summary of one solve: settings, solved fraction and per-group statistics per direction."""
-    names = par["ant"]
+def _station_group(name):
+    """Station group of the summary: core (also the phased-up core), remote or international."""
+    return {"CS": "core", "ST": "core", "RS": "remote"}.get(name[:2], "international")
+
+
+def _group_masks(names):
+    """The station groups of the group statistics: Dutch (without the phased-up core) and international."""
     dutch = np.array([_is_dutch(n) for n in names])
+    return (("dutch", dutch & np.array([not n.startswith("ST") for n in names])), ("international", ~dutch))
+
+
+def _reference_station(par):
+    """The station all solutions are relative to (TEC and phase offset zero wherever solved), or None."""
+    found = []
+    for a, name in enumerate(par["ant"]):
+        tec, offset = par["tec"][:, a, :], par["offset"][:, a, :]
+        if np.isfinite(tec).any() and np.nanmax(np.abs(tec)) == 0 and np.nanmax(np.abs(offset)) == 0:
+            found.append(name)
+    return found[0] if len(found) == 1 else None
+
+
+def _tracker_info(h5file):
+    """Per station the values of the time-axis tracker (<h5parm>.timetrack.npz), or {} without it:
+    window (time window, s), snr (measured signal-to-noise per time slot), amplitude (coherent
+    amplitude, 1 for a perfect model and track), detection (cross-validated coherent sum over its
+    noise) and tracked (False where the solutions of the solve were kept), as far as the file has them."""
+    path = h5file + ".timetrack.npz"
+    if not os.path.isfile(path):
+        return {}
+    try:
+        d = np.load(path, allow_pickle=False)
+        names = [str(a) for a in _text(d["ant"])]
+        out = {name: {} for name in names}
+        for key, source in (("window", "window_seconds"), ("snr", "snr_slot"), ("amplitude", "amplitude"),
+                            ("detection", "detection")):
+            if source in d.files and len(d[source]) == len(names):
+                for name, value in zip(names, np.asarray(d[source], dtype=float)):
+                    out[name][key] = float(value) if np.isfinite(value) else None
+        if "used" in d.files and len(d["used"]) == len(names):
+            for name, value in zip(names, d["used"]):
+                out[name]["tracked"] = bool(value)
+        return out
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def previous_solve(h5file):
+    """
+    The h5parm of the solve before this one: the same solve of the previous selfcal cycle, or for
+    cycle 0 the solve against the starting sky model (skyselfcalcycle000). None when there is none.
+    """
+    directory, name = os.path.split(h5file)
+    match = H5_NAME.match(name)
+    if not match:
+        return None
+    cycle = int(match.group(2))
+    sky = "_skyselfcalcycle" in name
+    if cycle > 0:
+        candidates = [name.replace("selfcalcycle{:03d}".format(cycle), "selfcalcycle{:03d}".format(cycle - 1), 1)]
+    elif not sky:
+        candidates = [name.replace("_selfcalcycle000", "_skyselfcalcycle000", 1)]
+    else:
+        candidates = []
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(directory, candidate)):
+            return os.path.join(directory, candidate)
+    return None
+
+
+def _change(par, previous, key, scale, d):
+    """Robust rms (1.4826 x median absolute value) per station group of the change of a parameter
+    from the previous solve, or None when the two solves do not have the same times and stations."""
+    if previous is None or previous.get(key) is None or par.get(key) is None:
+        return None
+    now, before = par[key], previous[key]
+    if now.shape != before.shape or list(par["ant"]) != list(previous["ant"]) \
+            or not np.allclose(par["times"], previous["times"], rtol=0, atol=0.5):
+        return None
+    diff = (now[:, :, d] - before[:, :, d]) * scale
+    out = {}
+    for group, mask in _group_masks(par["ant"]):
+        finite = diff[:, mask]
+        finite = finite[np.isfinite(finite)]
+        out[group] = float(1.4826 * np.median(np.abs(finite))) if finite.size else None
+    return out
+
+
+def summary(par, solve, ms, plots, settings=None, tracker=None, previous=None, previous_name=None):
+    """
+    JSON-ready summary of one solve: settings, solved fraction, statistics per station group and per
+    station for every direction, the time-axis tracker values per station (tracker) and the change
+    from the previous solve (the parameters of that solve in previous, its name in previous_name).
+    """
+    names = par["ant"]
+    tracker = tracker or {}
     directions = []
     for d, dname in enumerate(par["dirs"]):
-        entry = dict(name=dname, solved=float(np.isfinite(par["tec"][:, :, d]).mean()))
-        for key, _, _, scale, wrapped in PARAMETERS:
-            if wrapped or not _present(par, key):
-                continue
+        solved = np.isfinite(par["tec"][:, :, d])
+        entry = dict(name=dname, solved=float(solved.mean()))
+        present = [(key, scale) for key, _, _, scale, wrapped in PARAMETERS if not wrapped and _present(par, key)]
+        for key, scale in present:
             values = par[key][:, :, d] * scale
-            entry[key] = {group: _stats(values, mask) for group, mask in
-                          (("dutch", dutch & np.array([not n.startswith("ST") for n in names])),
-                           ("international", ~dutch))}
+            entry[key] = {group: _stats(values, mask) for group, mask in _group_masks(names)}
+            change = _change(par, previous, key, scale, d)
+            if change is not None:
+                entry[key + "_change"] = change
         if par.get("slow_rm") is not None:
             slow = par["slow_rm"][:, :, d]
             finite = slow[np.isfinite(slow)]
             entry["slow_rm_range"] = [float(finite.min()), float(finite.max())] if finite.size else None
+        stations = []
+        for a in _station_order(names):
+            row = dict(name=names[a], group=_station_group(names[a]), solved=float(solved[:, a].mean()))
+            for key, scale in present:
+                stats = _stats(par[key][:, a:a + 1, d] * scale, np.array([True]))
+                row[key] = None if stats is None else dict(median_abs=stats["median_abs"], step_rms=stats["step_rms"])
+            if d == 0:
+                row.update(tracker.get(names[a], {}))
+            stations.append(row)
+        entry["stations"] = stations
         directions.append(entry)
     cycle = re.search(r"selfcalcycle(\d+)", solve)
+    times = np.asarray(par["times"], dtype=float)
     return dict(ms=ms, solve=solve, cycle=int(cycle.group(1)) if cycle else None, sky="skyselfcalcycle" in solve,
                 model=par["model"], fr=par["fr"] if par.get("rm") is not None else "none", source=par["source"],
-                stations=len(names), start=float(par["times"][0]), end=float(par["times"][-1]),
-                ntimes=len(par["times"]), kappa=par.get("kappa"),
+                stations=len(names), start=float(times[0]), end=float(times[-1]),
+                ntimes=len(times), time_step=float(np.median(np.diff(times))) if len(times) > 1 else None,
+                reference=_reference_station(par), tracker=bool(tracker), previous=previous_name,
+                settings=settings or {}, kappa=par.get("kappa"),
                 kappa_factor=float(np.nanmedian(par["kappa_factor"])) if par.get("kappa_factor") is not None else None,
                 c3=float(np.nanmedian(par["c3"])) if par.get("c3") is not None else None,
                 directions=directions, plots=plots)
@@ -372,9 +507,19 @@ def plot_treemf_solutions(h5file, ms, outplotname, run_directory="."):
                 outfile = "{}_{}_nolosoto.png".format(stem, key)
                 _station_grid(par, d, key, label, unit, scale, wrapped, title, outfile)
                 written.append(outfile)
+    previous, previous_name = None, None
+    previous_h5 = previous_solve(h5file)
+    if previous_h5 is not None:
+        try:
+            previous = read_treemf_parameters(previous_h5)
+            previous_name = H5_NAME.match(os.path.basename(previous_h5)).group(1)
+        except (ValueError, OSError, KeyError):
+            previous = None
     os.makedirs(os.path.join(run_directory, "treemf"), exist_ok=True)
     with open(os.path.join(run_directory, "treemf", "{}_{}.json".format(solve, ms)), "w") as f:
-        json.dump(summary(par, solve, ms, [os.path.relpath(p, run_directory) for p in written]), f, indent=1)
+        json.dump(summary(par, solve, ms, [os.path.relpath(p, run_directory) for p in written],
+                          settings=solve_settings(h5file), tracker=_tracker_info(h5file),
+                          previous=previous, previous_name=previous_name), f, indent=1)
     return written
 
 
