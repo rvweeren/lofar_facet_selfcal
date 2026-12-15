@@ -832,8 +832,12 @@ def build_parser():
                                    help='For soltype polalign: search range in rad/m^2 of the RM difference between data and model. The default is 10.',
                                    type=float,
                                    default=10.)
+    calibrationparser.add_argument('--polalign-rmrate',
+                                   help='For soltype polalign with more than one RM solution interval per observation: standard deviation in rad/m^2 per hour of the change of the RM between consecutive intervals (a random-walk prior). It keeps the RM of an interval from jumping to another maximum of its RM spectrum, such as a neighbouring lobe or the image of the instrumental leakage, and bridges intervals that are left out because something other than the model dominates them. Lower values smooth the RM over time; 0 fits every interval on its own. The default is 0.3.',
+                                   type=float,
+                                   default=0.3)
     calibrationparser.add_argument('--polalign-phimax',
-                                   help='For soltype polalign: largest |Faraday depth| in rad/m^2 of the polarised sources the Q/U model represents. It sets the number of model channels: a source at this Faraday depth depolarises by 4%% within one model channel. At most the largest number of channels of one MS is used. The default is 100.',
+                                   help='For soltype polalign: largest |Faraday depth| in rad/m^2 of the polarised sources the Q/U model represents. It sets the number of model channels: a source at this Faraday depth depolarises by 4%% within one model channel. The channel divisions are placed on boundaries between MS channels, so where the data have coarser channels every MS channel is a model channel. The default is 100.',
                                    type=float,
                                    default=100.)
     calibrationparser.add_argument('--polalign-groups',

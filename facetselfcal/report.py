@@ -333,6 +333,7 @@ html.run-live .live-pill { display: inline-flex; }
 .data-table td code { overflow-wrap: anywhere; }
 .data-table td.numeric { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 .data-table td.nowrap { white-space: nowrap; }
+.data-table td span.nowrap { white-space: nowrap; }
 .image-metrics-table { table-layout: fixed; }
 .image-metrics-table tr > :nth-child(1) { width: 13%; }
 .image-metrics-table tr > :nth-child(2) { width: 24%; }
@@ -732,6 +733,17 @@ def _report_css():
 .series-zero { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .pol-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 0 14px; }
 .pol-subheading { margin: 18px 0 8px; font-size: 15px; }
+.pa-settings { margin: 6px 0 18px; }
+.pa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.pa-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 32px; padding: 2px 16px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.pa-panel .tmf-heading { margin: 10px 0 2px; }
+.pa-panel .tmf-settings { grid-template-columns: 1fr; }
+.pa-panel .tmf-settings > div { grid-template-columns: 140px 1fr; }
+.pa-panel .tmf-settings > div:last-child { border-bottom: none; }
+.pa-sub { display: block; margin-top: 1px; color: var(--muted); font-size: 12px; }
+.pa-meter { display: inline-block; width: 84px; height: 6px; margin-right: 8px; vertical-align: middle; overflow: hidden; background: var(--line-light); border-radius: 3px; }
+.pa-meter > span { display: block; height: 100%; background: var(--teal); border-radius: 3px; }
+.pa-ms code { margin-right: 6px; white-space: nowrap; }
 .tmf-card > summary code { font-size: 13px; }
 .tmf-card > summary .tmf-solve { margin: 0 8px 0 6px; color: var(--ink); }
 .tmf-card > summary .chip { margin-left: 4px; font-weight: 500; }
@@ -3883,7 +3895,7 @@ def _dp3_workflow_step_record(kind, command, timestamp, run_root):
         name = "Calibration solve (DP3)"
     else:
         name = "Apply solutions (DP3)"
-    return {
+    record = {
         "kind": kind,
         "name": name,
         "timestamp": timestamp,
@@ -3892,6 +3904,23 @@ def _dp3_workflow_step_record(kind, command, timestamp, run_root):
         "ms_name": Path(ms_key).name if ms_key else None,
         "command": command,
     }
+    solver = _python_solver_name(command) if kind in ("solve", "apply") else None
+    if solver:
+        record["solver"] = solver
+    return record
+
+
+# PythonDPPP solver steps, named on their workflow step (a DDECal solve is not)
+_PYTHON_SOLVER_NAMES = {"polalign": "polalign", "xfsolve": "xfsolve", "blcal": "blcal"}
+
+
+def _python_solver_name(command):
+    for step_class in re.findall(
+        r"(?:^|\s)[A-Za-z0-9_]+\.python\.class=([^\s]+)", str(command), re.IGNORECASE
+    ):
+        if step_class.casefold() in _PYTHON_SOLVER_NAMES:
+            return _PYTHON_SOLVER_NAMES[step_class.casefold()]
+    return None
 
 
 def _workflow_steps_summary(step_details):
@@ -3959,6 +3988,8 @@ def _workflow_steps_html(step_details, id_prefix="segment", heading="Workflow st
 
     def step_label(step):
         label = step_labels.get(step["kind"], step["name"])
+        if step.get("solver"):
+            label = "{} · {}".format(label, step["solver"])
         stack_label = step.get("stack_label")
         if stack_label:
             return "{} · {}".format(label, stack_label)
@@ -9259,6 +9290,219 @@ def _closure_chi2_section(run_root, ms_inputs):
     )
 
 
+def _polalign_angle_text(arcsec):
+    """An angle given in arcsec, in the unit that keeps it readable."""
+    if arcsec < 120.0:
+        return "{:.1f}″".format(arcsec)
+    if arcsec < 7200.0:
+        return "{:.1f}′".format(arcsec / 60.0)
+    return "{:.2f}°".format(arcsec / 3600.0)
+
+
+def _short_labels(names):
+    """The part of the names that differs (common start and end removed at '_' or '.'), or the names."""
+    if len(names) < 2 or len(set(names)) < len(names):
+        return list(names)
+    prefix = os.path.commonprefix(names)
+    suffix = os.path.commonprefix([name[::-1] for name in names])[::-1]
+    cut = max(prefix.rfind("_"), prefix.rfind(".")) + 1
+    end = min(i for i in (suffix.find("_"), suffix.find("."), len(suffix)) if i >= 0)
+    labels = [name[cut:len(name) - (len(suffix) - end)] for name in names]
+    return labels if all(labels) and len(set(labels)) == len(labels) else list(names)
+
+
+def _polalign_settings_html(settings, cycle, ms_inputs, nintervals=None, track=None):
+    """
+    How the polalign step of a cycle ran (the 'settings' of polalign/polalign_selfcalcycleNNN.json, written
+    by facetselfcal/main.py polalign_solve): a row of chips with the main choices, then two panels, the
+    Q/U model (data, image, channels, deconvolution, model area) and the solve with the absolute frame.
+    nintervals is {MS: number of RM solution intervals}; track is {MS: (number of bridged intervals,
+    fallback to one RM)} for the MSs with a time-resolved fit. '' when the summary has no settings.
+    """
+    if not isinstance(settings, dict) or not settings:
+        return ""
+
+    def label(name):
+        return _configured_ms_label(name, ms_inputs)
+
+    # short names (what differs between the MSs), the full name on hover
+    known = sorted(set(settings.get("imaged_ms") or []) | set(settings.get("solint") or {})
+                   | set(settings.get("predict_channels") or {})
+                   | ({settings["reference"]} if settings.get("reference") not in (None, "mean") else set()))
+    short = dict(zip(known, _short_labels([label(name) for name in known])))
+
+    def ms_code(name):
+        return '<code title="{}">{}</code>'.format(_escape(label(name)), _escape(short.get(name, label(name))))
+
+    def ms_list(names):
+        return '<span class="pa-ms">{}</span>'.format("".join(ms_code(name) for name in names))
+
+    def sub(text):
+        return '<span class="pa-sub">{}</span>'.format(text)
+
+    def mhz_range(pair):
+        return "{:.1f}–{:.1f} MHz".format(pair[0], pair[1]) if pair and len(pair) == 2 else "-"
+
+    def uv_text(value):
+        if isinstance(value, list):
+            return " / ".join(uv_text(v) for v in value)
+        return "-" if value is None else "{:g}".format(value)
+
+    reference = settings.get("reference") or "mean"
+    ngroups = settings.get("n_groups")
+    imsize = settings.get("imsize")
+    pixel = settings.get("pixelscale_arcsec")
+    nout = settings.get("channels_out")
+
+    chips = []
+    if ngroups is not None:
+        chips.append("{} observation{}".format(ngroups, "" if ngroups == 1 else "s"))
+    chips.append("frame: mean of the groups" if reference == "mean"
+                 else "frame: " + short.get(reference, label(reference)))
+    if imsize and pixel:
+        chips.append("{0} × {0} px at {1:g}″".format(imsize, pixel))
+    if nout:
+        chips.append("{} model channel{}".format(nout, "" if nout == 1 else "s"))
+    if settings.get("rmmax") is not None:
+        chips.append("RM search ±{:g} rad/m²".format(settings["rmmax"]))
+
+    # Q/U model
+    model = []
+    imaged = settings.get("imaged_ms") or []
+    if settings.get("first_cycle"):
+        source = ("the observation of the reference" if reference != "mean"
+                  else "the first observation") + " (first polalign cycle)"
+    else:
+        source = "all measurement sets, with the alignment of the previous cycle applied"
+    model.append(("Imaged from", ms_list(imaged) + sub(_escape(source + ", column " + str(settings.get("datacolumn") or "-")))))
+    if imsize and pixel:
+        model.append(("Image", "{0} × {0} pixels at {1:g}″".format(imsize, pixel) + sub(_escape(
+            "{} across; {}".format(_polalign_angle_text(imsize * pixel),
+                                   "--polalign-imsize" if settings.get("imsize_option")
+                                   else "sized to the model area")))))
+    if nout:
+        width = settings.get("channel_width_mhz") or []
+        how = ("--polalign-channelsout {}".format(settings["channelsout_option"])
+               if settings.get("channelsout_option") else
+               "equal steps in λ², set by --polalign-phimax {:g} rad/m²".format(settings.get("phimax") or 0))
+        detail = "{} across {}".format(how, mhz_range(settings.get("band_mhz")))
+        text = "{} channel{}".format(nout, "" if nout == 1 else "s")
+        if len(width) == 2:
+            text += ", {:.2f}–{:.2f} MHz wide".format(width[0], width[1])
+        counts = []
+        if settings.get("imaged_channels") is not None and settings["imaged_channels"] != nout:
+            counts.append("imaged {} of them".format(settings["imaged_channels"]))
+        per_ms = settings.get("predict_channels") or {}
+        if per_ms:
+            counts.append("predicted per MS: " + " · ".join(
+                "{} {}".format(short.get(name, label(name)), count) for name, count in sorted(per_ms.items())))
+        model.append(("Channels", _escape(text) + sub(_escape(detail))
+                      + (sub(_escape("; ".join(counts))) if counts else "")))
+    deconv = ["multi-scale" + (" (up to {} scales)".format(settings["multiscale_maxscales"])
+                               if settings.get("multiscale_maxscales") else "")
+              if settings.get("multiscale") else "single scale"]
+    if settings.get("rm_deconvolution"):
+        deconv.append("RM deconvolution")
+    extra = []
+    if settings.get("niter") is not None:
+        extra.append("niter {}".format(settings["niter"]))
+    if settings.get("robust") is not None:
+        extra.append("robust {}".format(uv_text(settings["robust"])))
+    if settings.get("uvmin_lambda") is not None or settings.get("uvmax_lambda") is not None:
+        extra.append("uv {}–{} λ".format(uv_text(settings.get("uvmin_lambda")),
+                                         uv_text(settings.get("uvmax_lambda")) if settings.get("uvmax_lambda")
+                                         is not None else "∞"))
+    model.append(("Deconvolution", _escape(", ".join(deconv)) + sub(_escape(", ".join(extra)))))
+    area = []
+    if settings.get("radius_deg") is not None:
+        area.append("within {}".format(_polalign_angle_text(3600.0 * settings["radius_deg"])))
+    if settings.get("region"):
+        area.append("in " + os.path.basename(str(settings["region"])))
+    area_detail = ""
+    if settings.get("radius_deg") is not None and settings.get("hpbw_deg"):
+        area_detail = "{:.2f} × the primary-beam HPBW ({}); sources further out are left out".format(
+            settings["radius_deg"] / settings["hpbw_deg"], _polalign_angle_text(3600.0 * settings["hpbw_deg"]))
+    kept = settings.get("kept_fraction")
+    meter = ""
+    if kept is not None:
+        meter = '<span class="pa-meter" title="{0:.1f}% of the pixels"><span style="width:{1:.1f}%"></span></span>'.format(
+            100.0 * kept, max(min(100.0 * kept, 100.0), 0.0))
+        area_detail = ("{:.1f}% of the image pixels kept".format(100.0 * kept)
+                       + ("; " + area_detail if area_detail else ""))
+    model.append(("Model area", meter + _escape(" and ".join(area) or "the whole image") + sub(_escape(area_detail))))
+
+    # solve and frame
+    solve = []
+    solints = settings.get("solint") or {}
+    counts = nintervals or {}
+    if solints:
+        values = sorted(set(solints.values()))
+        if len(values) == 1:
+            text = values[0]
+            n = sorted(set(counts.values()))
+            if n:
+                many = "{}–{}".format(n[0], n[-1]) if len(n) > 1 else str(n[0])
+                text += ", {} interval{} per measurement set".format(many, "" if n == [1] else "s")
+            solve.append(("RM interval", _escape(text)))
+        else:
+            solve.append(("RM interval", "<br>".join(
+                "{} {}".format(ms_code(name), _escape(value)) for name, value in sorted(solints.items()))))
+    nchans = sorted(set((settings.get("nchan") or {}).values()))
+    if nchans:
+        solve.append(("Channels per cell", _escape(" / ".join(nchans))
+                      + sub("frequency averaging of the PolAlign solve (--nchan-list)")))
+    solve_uvmin = settings.get("solve_uvmin_lambda")
+    if solve_uvmin is not None or settings.get("solve_uvmax_lambda") is not None:
+        mins = sorted(set(v for v in (solve_uvmin or {}).values() if v is not None)) \
+            if isinstance(solve_uvmin, dict) else [solve_uvmin]
+        uvmax = settings.get("solve_uvmax_lambda")
+        solve.append(("uv range", _escape("{}–{} λ".format(
+            " / ".join(uv_text(v) for v in mins) or "0", "∞" if uvmax is None else uv_text(uvmax)))
+            + sub("the uv cut of the solves (--uvmin, --uvmax)")))
+    if settings.get("fit_band_mhz"):
+        solve.append(("Fitted band", _escape(mhz_range(settings["fit_band_mhz"]))
+                      + sub("the band of the imaged data; outside it the model would be extrapolated")))
+    if settings.get("rmmax") is not None:
+        solve.append(("RM search", "±{:g} rad/m²".format(settings["rmmax"]) + sub("--polalign-rmmax")))
+    if settings.get("rmrate") is not None:
+        if not settings["rmrate"]:
+            text, detail = "each interval on its own", "--polalign-rmrate 0"
+        else:
+            text = "random walk, {:g} rad/m² per hour".format(settings["rmrate"])
+            detail = "--polalign-rmrate; only with more than one RM interval per observation"
+            if track:
+                bridged = sum(n for n, _ in track.values())
+                fallback = sorted(name for name, (_, fb) in track.items() if fb)
+                detail = "--polalign-rmrate; {} interval{} left out and bridged".format(
+                    bridged, "" if bridged == 1 else "s")
+                if fallback:
+                    detail += "; one RM for " + ", ".join(short.get(n, label(n)) for n in fallback)
+        solve.append(("RM track", _escape(text) + sub(_escape(detail))))
+    psi0 = settings.get("psi0_solint")
+    solve.append(("Δψ<sub>0</sub> interval", _escape(psi0 if psi0 else "one per observation")
+                  + sub("--polalign-psi0-solint")))
+    groups_option = settings.get("groups_option") or "auto"
+    solve.append(("Observations", _escape("{} group{}".format(ngroups, "" if ngroups == 1 else "s")
+                                          if ngroups is not None else "-")
+                  + sub(_escape("--polalign-groups " + groups_option + (
+                      ": same observation in the OBSERVATION table" if groups_option == "auto" else "")))))
+    solve.append(("Absolute frame", (_escape("weighted mean of the groups set to zero") if reference == "mean"
+                                     else ms_code(reference)
+                                     + sub("its group set to zero"))
+                  + ("" if reference != "mean" else sub("--polalign-reference mean"))))
+
+    def panel(title, rows, note=""):
+        return ('<section class="pa-panel"><h4 class="tmf-heading">{}<span>{}</span></h4><dl class="tmf-settings">{}'
+                "</dl></section>").format(title, _escape(note), "".join(
+                    "<div><dt>{}</dt><dd>{}</dd></div>".format(name, value) for name, value in rows))
+
+    return ('<div class="pa-settings"><h4 class="pol-subheading">Settings of cycle {}</h4>'
+            '<div class="pa-chips">{}</div><div class="pa-panels">{}{}</div></div>').format(
+        cycle, "".join('<span class="chip">{}</span>'.format(_escape(c)) for c in chips),
+        panel("Q/U model", model, "imaged, masked and predicted into every MS"),
+        panel("Solve and frame", solve, "PolAlign step per MS, joint fit per group"))
+
+
 def _polalign_section(run_root, site_dir, ms_inputs):
     """Polarisation-angle and Faraday-rotation alignment (soltype polalign): the solutions of the latest
     cycle per MS with their change from the previous cycle, the earlier cycles (collapsed) and the
@@ -9278,6 +9522,10 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     def num(value, fmt):
         return "-" if value is None else fmt.format(value)
 
+    def excess(scale):
+        """Error scale (sqrt of the reduced chi^2, at least 1) as the scatter above the noise in percent."""
+        return "-" if scale is None else "{:.0f}%".format(100.0 * max(scale - 1.0, 0.0))
+
     def shifted(value, offset):
         return None if value is None else value - offset
 
@@ -9295,21 +9543,24 @@ def _polalign_section(run_root, site_dir, ms_inputs):
         rms = [value for value in fit.get("rm") or [] if value is not None]
         rm_range = "{:+.2f} .. {:+.2f}".format(min(rms) - gauge_rm, max(rms) - gauge_rm) if rms else "-"
         scales = [value for value in fit.get("err_scale") or [] if value is not None]
-        psi0_cell = "{} ± {}".format(num(psi0, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))
+        nowrap = '<span class="nowrap">{}</span>'
+        psi0_cell = nowrap.format(_escape("{} ± {}".format(num(psi0, "{:+.2f}"), num(fit.get("psi0_err_deg"), "{:.2f}"))))
         # the range of psi0 only when this MS spans more than one psi0 interval
         psi_t = sorted({round(value, 6) for value, rm in zip(fit.get("psi0_t_deg") or [], fit.get("rm") or [])
                         if value is not None and rm is not None})
         if len(psi_t) > 1:
-            psi0_cell += " (range {:+.1f} .. {:+.1f})".format(psi_t[0] - gauge_psi, psi_t[-1] - gauge_psi)
-        return "".join("<td>{}</td>".format(cell) for cell in (
-            "<code>{}</code>".format(_escape(_configured_ms_label(ms_name, ms_inputs))),
-            num(fit.get("group"), "{}"),
-            _escape(psi0_cell),
-            _escape("{} ± {}".format(num(rm_mean, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))),
-            _escape(rm_range),
-            _escape("{} / {}".format(num(fit.get("err_scale_psi0"), "{:.2f}"),
-                                     num(_median(scales) if scales else None, "{:.2f}"))),
-            num(100.0 * fit["downweighted"] if fit.get("downweighted") is not None else None, "{:.0f}%"),
+            psi0_cell += " " + nowrap.format(_escape("(range {:+.1f} .. {:+.1f})".format(
+                psi_t[0] - gauge_psi, psi_t[-1] - gauge_psi)))
+        # numbers, ranges and pairs stay on one line
+        return "".join('<td{}>{}</td>'.format(' class="nowrap"' if keep else "", cell) for cell, keep in (
+            ("<code>{}</code>".format(_escape(_configured_ms_label(ms_name, ms_inputs))), False),
+            (num(fit.get("group"), "{}"), False),
+            (psi0_cell, False),
+            (_escape("{} ± {}".format(num(rm_mean, "{:+.3f}"), num(fit.get("rm_mean_err"), "{:.3f}"))), True),
+            (_escape(rm_range), True),
+            (_escape("{} / {}".format(excess(fit.get("err_scale_psi0")),
+                                      excess(_median(scales) if scales else None))), True),
+            (num(100.0 * fit["downweighted"] if fit.get("downweighted") is not None else None, "{:.0f}%"), True),
         ))
 
     def change(current, error, previous, fmt):
@@ -9324,9 +9575,9 @@ def _polalign_section(run_root, site_dir, ms_inputs):
     def offset_text(data):
         return "ψ {:+.2f}°, RM {:+.3f} rad/m²".format(data.get("gauge_psi0_deg") or 0.0, data.get("gauge_rm") or 0.0)
 
-    head = ('<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">ψ<sub>0</sub> (deg)</th>'
-            '<th scope="col">Mean RM (rad/m²)</th><th scope="col">RM(t) range</th>'
-            '<th scope="col">Error scale ψ<sub>0</sub> / RM</th><th scope="col">Down-weighted</th>')
+    head = ('<th scope="col">Measurement set</th><th scope="col">Group</th><th scope="col">Δψ<sub>0</sub> (deg)</th>'
+            '<th scope="col">Mean ΔRM (rad/m²)</th><th scope="col">ΔRM(t) range</th>'
+            '<th scope="col">Scatter above noise Δψ<sub>0</sub> / ΔRM</th><th scope="col">Down-weighted</th>')
     cycles = sorted(results)
     latest = cycles[-1]
     previous = {name: (psi0, rm_mean) for name, _, psi0, rm_mean in values(results[cycles[-2]])} \
@@ -9339,9 +9590,9 @@ def _polalign_section(run_root, site_dir, ms_inputs):
             d_psi, big_psi = change(psi0, fit.get("psi0_err_deg"), prev_psi0, "{:+.2f}°")
             d_rm, big_rm = change(rm_mean, fit.get("rm_mean_err"), prev_rm, "{:+.3f}")
             text = "{} / {}".format(_escape(d_psi), _escape(d_rm))
-            cells += "<td>{}</td>".format("<strong>{}</strong>".format(text) if big_psi or big_rm else text)
+            cells += '<td class="nowrap">{}</td>'.format("<strong>{}</strong>".format(text) if big_psi or big_rm else text)
         rows.append("<tr>{}</tr>".format(cells))
-    change_head = ('<th scope="col">Change from cycle {}: ψ<sub>0</sub> / mean RM</th>'.format(cycles[-2])
+    change_head = ('<th scope="col">Change from cycle {}: Δψ<sub>0</sub> / mean ΔRM</th>'.format(cycles[-2])
                    if previous else "")
     table = (
         '<p>Cycle {}. Frame offset, subtracted from all measurement sets: {}.</p>'.format(
@@ -9365,35 +9616,51 @@ def _polalign_section(run_root, site_dir, ms_inputs):
             "<tbody>{}</tbody></table></div></details>".format(len(cycles) - 1, head, "".join(earlier_rows))
         )
     explanation = (
-        "<p>Per measurement set the rotation ψ<sub>0</sub> + RM(t) λ² that is applied, common to all "
-        "antennas, solved against a Stokes Q/U model of the field. It removes the change of the Faraday "
+        "<p>Per measurement set the correction Δψ<sub>0</sub> + ΔRM(t) λ² that is applied, a rotation common "
+        "to all antennas, solved against a Stokes Q/U model of the field. It removes the change of the Faraday "
         "rotation during each observation and aligns the observations with each other. The measurement sets of "
-        "one group (one observation) share ψ<sub>0</sub>; with a ψ<sub>0</sub> solution interval the table gives "
-        "its weighted mean, and its range when a measurement set spans more than one interval. ψ<sub>0</sub> and "
-        "the mean RM are given after the frame offset, which is subtracted from all measurement sets so that the "
+        "one group (one observation) share Δψ<sub>0</sub>; with a Δψ<sub>0</sub> solution interval the table gives "
+        "its weighted mean, and its range when a measurement set spans more than one interval. Δψ<sub>0</sub> and "
+        "the mean ΔRM are given after the frame offset, which is subtracted from all measurement sets so that the "
         "error-weighted mean over the groups, or the group of the reference measurement set, is zero.</p>"
+    )
+    reading = (
+        "<details><summary>How to read the table</summary>"
         "<p><strong>Change from the previous cycle:</strong> the solutions have converged when they no longer "
         "change by more than their errors; the size of the change is given in units of the error of this cycle, "
         "and changes larger than the error are in bold.</p>"
-        "<p><strong>Error scale:</strong> the factor by which the uncertainties from the visibility noise are "
-        "raised because the residual angles of the frequency groups scatter more than that noise (ψ<sub>0</sub> "
-        "over all intervals / median over the RM intervals). Well above 1 means structure in frequency that "
-        "ψ<sub>0</sub> + RM λ² does not describe (RFI, calibration or model differences). "
+        "<p><strong>Scatter above noise:</strong> how much more the measured polarisation angles scatter "
+        "around the fitted Δψ<sub>0</sub> + ΔRM λ² than the visibility noise explains (for Δψ<sub>0</sub> over "
+        "all intervals, for ΔRM the median over the RM intervals). 0% means the fit describes the data down to "
+        "the noise. Above 0% the uncertainties in the table are raised by that percentage; a large value "
+        "(say above 50%) points to structure the fit does not describe, such as RFI, calibration errors or "
+        "differences between the model and the data. "
         "<strong>Down-weighted:</strong> fraction of the weight that the robust fit removed from outlying "
         "(interval, frequency group) cells; about 10% is expected from noise alone.</p>"
+        "<p><strong>RM track:</strong> with more than one RM interval per observation the RM follows a random "
+        "walk in time (--polalign-rmrate), so that no interval jumps to another maximum of its RM spectrum. "
+        "Intervals in which a peak away from the track is stronger than the track (for example the image of "
+        "instrumental leakage, which varies in time) are left out and bridged by their neighbours; they are open "
+        "symbols in the RM plot, and the quality plot shows the leakage, that ratio and the interval weights "
+        "over time.</p></details>"
     )
     figures = []
+    # one solution interval per MS: the corrections of all MSs in one plot, in place of the time plots
+    for path in sorted((run_root / "polalign").glob("polalign*_selfcalcycle{:03d}_per_ms_nolosoto.png".format(latest))):
+        figures.append(_figure(path, site_dir, "Corrections per measurement set (one solution interval each)",
+                               detail="cycle {}".format(latest)))
     for ms_name in sorted((results[latest].get("ms") or {})):
         plot_dir = run_root / ("solution_plots_" + ms_name)
         paths = sorted(plot_dir.glob("polalign*_selfcalcycle{:03d}*_nolosoto.png".format(latest)))
-        order = {"": 0, "lambda2": 1, "weights": 2}
+        order = {"": 0, "quality": 1, "lambda2": 2, "weights": 3}
 
         def kind(path):
-            match = re.search(r"_selfcalcycle\d+_?(lambda2|weights)?_nolosoto\.png$", path.name)
+            match = re.search(r"_selfcalcycle\d+_?(lambda2|weights|quality)?_nolosoto\.png$", path.name)
             return (match.group(1) or "") if match else ""
-        for path in sorted(paths, key=lambda p: order.get(kind(p), 3)):
+        for path in sorted(paths, key=lambda p: order.get(kind(p), 4)):
             caption = {"": "RM(t) and rotation at the band edges", "lambda2": "rotation vs λ² per interval",
-                       "weights": "robust weights and mean residual"}.get(kind(path), path.name)
+                       "weights": "robust weights and mean residual",
+                       "quality": "leakage, contamination and interval weights"}.get(kind(path), path.name)
             figures.append(_figure(path, site_dir, "{}: {}".format(
                 _configured_ms_label(ms_name, ms_inputs), caption), detail="cycle {}".format(latest)))
     gallery = (
@@ -9401,9 +9668,15 @@ def _polalign_section(run_root, site_dir, ms_inputs):
             latest, "".join(figures))
         if figures else ""
     )
+    nintervals = {name: len(entry.get("rm") or [])
+                  for name, entry in (results[latest].get("ms") or {}).items()}
+    track = {name: (sum(1 for w, r in zip(entry.get("interval_weight") or [], entry.get("rm") or [])
+                        if r is not None and w == 0), bool(entry.get("fallback")))
+             for name, entry in (results[latest].get("ms") or {}).items() if entry.get("interval_weight") is not None}
+    settings_html = _polalign_settings_html(results[latest].get("settings"), latest, ms_inputs, nintervals, track)
     return _section(
         "Polarisation-angle and Faraday-rotation alignment",
-        explanation + table + gallery,
+        explanation + settings_html + table + reading + gallery,
         "Soltype polalign: rotation of the polarisation angle per measurement set.",
         section_id="polalign",
     )

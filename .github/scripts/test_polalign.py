@@ -47,8 +47,9 @@ def random_model(rng, shape, pfrac=0.05):
     return stokes_to_linear(c(1.), c(pfrac), c(pfrac), c(0.001))
 
 
-def simulate(rng, feedtype, nt=5, nf=16, nbl=200, psi0=np.radians(12.), rm=None, noise=0.05):
-    freqs = np.linspace(0.9e9, 1.67e9, nf)
+def simulate(rng, feedtype, nt=5, nf=16, nbl=200, psi0=np.radians(12.), rm=None, noise=0.05, freqs=None):
+    freqs = np.linspace(0.9e9, 1.67e9, nf) if freqs is None else np.asarray(freqs, dtype=float)
+    nf = len(freqs)
     lam2 = (C_LIGHT / freqs) ** 2
     rm = np.linspace(-0.5, 1.5, nt) if rm is None else rm
     beta = beta_model(psi0, rm, lam2)
@@ -318,6 +319,35 @@ def test_dp3_polalign_frequency_range(simulated_ms):
     np.testing.assert_allclose(sums['range']['sum'][:, 1], sums['good']['sum'][:, 1], rtol=1e-6)
 
 
+def test_dp3_polalign_uv_cut(simulated_ms):
+    """uvlambdamin/uvlambdamax leave out the baselines and channels outside the uv range, as DDECal."""
+    from casacore.tables import table
+    feedtype, ms, workdir = simulated_ms
+    with table(str(ms), ack=False) as t:
+        uvw, a1, a2, times = t.getcol('UVW'), t.getcol('ANTENNA1'), t.getcol('ANTENNA2'), t.getcol('TIME')
+        used = (a1 != a2) & ~t.getcol('FLAG_ROW')  # DP3 flags the rows with FLAG_ROW set
+    freqs = np.array([1.0e9, 1.6e9])
+    uvl = np.hypot(uvw[:, 0], uvw[:, 1])[:, None] * freqs[None, :] / C_LIGHT
+    uvmin, uvmax = np.percentile(uvl[used, 0], 30), np.percentile(uvl[used, 1], 80)
+    keep = used[:, None] & (uvl >= uvmin) & (uvl <= uvmax)
+    assert 0 < keep.sum() < 2 * used.sum()
+    block = np.searchsorted(np.unique(times), times) // SOLINT
+    expected = np.array([[keep[block == b, c].sum() for c in range(2)] for b in range(block.max() + 1)])
+    h5 = workdir / "polalign_uvcut.h5"
+    run([DP3, f"msin={ms}", "msout=", "steps=[pa]", "pa.type=PythonDPPP", "pa.python.module=polalign",
+         "pa.python.class=PolAlign", f"pa.h5parm={h5}", "pa.modelcolumn=MODEL_POL", f"pa.solint={SOLINT}",
+         "pa.rmmax=5", f"pa.uvlambdamin={uvmin}", f"pa.uvlambdamax={uvmax}"], workdir)
+    np.testing.assert_array_equal(np.load(str(h5) + '.sums.npz')['nvis'], expected)
+    fit = json.load(open(str(h5) + '.fit.json'))  # noiseless data: the cut keeps the solution
+    np.testing.assert_allclose(fit['rm'], RMS, atol=1e-4)
+    # XfSolve (sums with unit weights per cross-hand: 2 per kept visibility)
+    h5 = workdir / "xf_uvcut.h5"
+    run([DP3, f"msin={ms}", "msout=", "steps=[xf]", "xf.type=PythonDPPP", "xf.python.module=xfsolve",
+         "xf.python.class=XfSolve", f"xf.h5parm={h5}", "xf.modelcolumn=MODEL_POL",
+         f"xf.uvlambdamin={uvmin}", f"xf.uvlambdamax={uvmax}"], workdir)
+    np.testing.assert_allclose(np.load(str(h5) + '.sums.npz')['weight'][0], 2 * keep.sum(axis=0))
+
+
 def test_model_freqrange_and_solve_command():
     from submods.polalign_run import model_freqrange, solve_command
     lo, hi = model_freqrange([np.array([1.0e9, 1.1e9, 1.2e9]), np.array([0.95e9, 1.0e9])])
@@ -325,6 +355,24 @@ def test_model_freqrange_and_solve_command():
     cmd = solve_command('a.ms', 'a.h5', 10, 1, 10., freqrange=(lo, hi))
     assert 'pa.freqmin=925000000.0' in cmd and 'pa.freqmax=1250000000.0' in cmd
     assert 'freqmin' not in solve_command('a.ms', 'a.h5', 10, 1, 10.)
+    cmd = solve_command('a.ms', 'a.h5', 10, 1, 10., uvlambdamin=350., uvlambdamax=2e5)
+    assert 'pa.uvlambdamin=350.0' in cmd and 'pa.uvlambdamax=200000.0' in cmd
+    assert 'uvlambda' not in solve_command('a.ms', 'a.h5', 10, 1, 10., uvlambdamin=0., uvlambdamax=None)
+
+
+def test_blocks_split_as_ddecal_and_uv_mask():
+    """Channel blocks as DDECal splits them (floor(b n / n_block)); the uv cut on sqrt(u^2 + v^2)."""
+    from submods.xfsolve import balanced_blocks, uv_cut_mask
+    for n, size in [(10, 4), (125, 8), (3723, 16), (7, 7), (5, 0), (4, 10)]:
+        nb = 1 if size <= 0 else -(-n // size)
+        starts = [b * n // nb for b in range(nb + 1)]  # DDECal: SolveData.cc
+        expected = np.repeat(np.arange(nb), np.diff(starts))
+        np.testing.assert_array_equal(balanced_blocks(n, size), expected)
+    uvw = np.array([[30., 40., 1000.], [300., 400., 0.]])  # 50 m and 500 m
+    freqs = np.array([299792458.0, 2 * 299792458.0])  # 1 m and 0.5 m wavelength
+    assert uv_cut_mask(uvw, freqs) is None
+    np.testing.assert_array_equal(uv_cut_mask(uvw, freqs, 60.), [[True, False], [False, False]])
+    np.testing.assert_array_equal(uv_cut_mask(uvw, freqs, 0., 600.), [[False, False], [False, True]])
 
 
 def test_model_radius():
@@ -376,7 +424,8 @@ def test_predict_channel_options():
 
 
 def test_model_channel_grid():
-    """polalign_run.channel_grid: channels equally spaced in lambda^2, none without channels of an MS."""
+    """polalign_run.channel_grid: channels equally spaced in lambda^2 with the divisions on channel
+    boundaries, none without data; one output channel per channel where the data are coarser."""
     from submods.polalign_run import channel_grid
 
     def nonempty(divfreqs, n, freqs):
@@ -387,17 +436,26 @@ def test_model_channel_grid():
     lam2 = np.concatenate([[(C_LIGHT / chans.max()) ** 2], np.sort((C_LIGHT / np.array(divfreqs)) ** 2),
                            [(C_LIGHT / chans.min()) ** 2]])
     assert len(divfreqs) == n - 1 and np.all(np.diff(divfreqs) > 0)
-    assert np.allclose(np.diff(lam2), np.diff(lam2)[0])
-    assert np.diff(lam2)[0] <= 0.5 / 100. + 1e-12  # phimax 100 rad/m^2: phimax * dlam2 <= 0.5 rad
+    mids = 0.5 * (chans[1:] + chans[:-1])
+    assert np.allclose([np.min(np.abs(mids - d)) for d in divfreqs], 0.)  # on channel boundaries
+    assert np.allclose(np.diff(lam2), np.diff(lam2)[0], atol=1e-4)    # equal within a channel
+    assert np.diff(lam2).max() <= 0.5 / 100. + 1e-4  # phimax 100 rad/m^2: phimax * dlam2 <= 0.5 rad
     assert n == int(np.ceil((lam2[-1] - lam2[0]) * 100. / 0.5))
     assert channel_grid([chans], phimax=20.)[1] == int(np.ceil((lam2[-1] - lam2[0]) * 20. / 0.5))
-    assert channel_grid([chans[::512]])[1] <= 8  # at most the channels of one MS
+    coarse = chans[::512]  # at most one output channel per channel, none empty
+    divfreqs, n = channel_grid([coarse])
+    assert n <= 8 and nonempty(divfreqs, n, coarse)
     assert channel_grid([chans], channelsout=5)[1] == 5
     assert channel_grid([chans], channelsout=1) == ([], 1)
-    # a second MS with a smaller band: the edge channels are merged until they hold its channels
+    assert channel_grid([chans[:1]]) == ([], 1)
+    # a second MS with a smaller band: the grid only needs channels of one of the MSs
     narrow = np.linspace(950e6, 1650e6, 1000)
     divfreqs, n = channel_grid([chans, narrow])
-    assert nonempty(divfreqs, n, chans) and nonempty(divfreqs, n, narrow) and n > 10
+    assert nonempty(divfreqs, n, np.concatenate([chans, narrow]))
+    # LOFAR HBA, 390.6 kHz channels: the lambda^2 steps of phimax 100 are narrower than a channel
+    hba = np.arange(125) * 390625. + 115.135e6
+    divfreqs, n = channel_grid([hba, hba[:100]], phimax=100.)
+    assert n == 125 and nonempty(divfreqs, n, hba)
     # two bands with a gap
     gap = np.concatenate([np.linspace(900e6, 1000e6, 50), np.linspace(1400e6, 1670e6, 50)])
     divfreqs, n = channel_grid([gap])
@@ -405,7 +463,35 @@ def test_model_channel_grid():
     # few wide channels
     wide = np.array([950e6, 1150e6, 1350e6, 1550e6])
     divfreqs, n = channel_grid([wide], channelsout=4)
-    assert nonempty(divfreqs, n, wide)
+    assert nonempty(divfreqs, n, wide) and n == 4
+
+
+def test_subgrid_and_predict_links(tmp_path, monkeypatch):
+    """polalign_run.subgrid and predict_model_links: each MS gets the channels of the shared grid that
+    hold its channels (none empty), and its predict the matching model images, renumbered from 0."""
+    from submods.polalign_run import channel_grid, predict_model_links, subgrid
+    wide = np.arange(125) * 390625. + 115.135e6           # 115.1-163.6 MHz
+    short = wide[:100]                                     # 115.1-153.8 MHz
+    divfreqs, n = channel_grid([wide, short], phimax=100.)
+    assert n == 125
+    div_s, used_s = subgrid(divfreqs, [short])
+    assert used_s == list(range(len(used_s))) and len(used_s) < n and len(div_s) == len(used_s) - 1
+    counts = np.bincount(np.searchsorted(div_s, short, side='right'), minlength=len(used_s))
+    assert np.all(counts > 0)                              # WSClean refuses an empty output channel
+    assert subgrid(divfreqs, [wide]) == (divfreqs, list(range(n)))
+    # imaged from the short MS only (first cycle): the predict into the wide MS uses the nearest channel
+    monkeypatch.chdir(tmp_path)
+    nimg = len(used_s)
+    for k in range(nimg):
+        for pol in 'IQUV':
+            (tmp_path / ('m-%04d-%s-model.fits' % (k, pol))).write_text(str(k))
+    pred_div, npred = predict_model_links('m', (divfreqs, used_s), wide, 'p')
+    assert npred == n and pred_div == divfreqs
+    assert (tmp_path / 'p-0000-Q-model.fits').read_text() == '0'
+    assert (tmp_path / ('p-%04d-U-model.fits' % (n - 1))).read_text() == str(nimg - 1)
+    pred_div, npred = predict_model_links('m', (divfreqs, used_s), short, 'p')
+    assert npred == nimg and len(list(tmp_path.glob('p-*-Q-model.fits'))) == nimg  # earlier links replaced
+    assert all((tmp_path / ('p-%04d-V-model.fits' % k)).read_text() == str(k) for k in range(nimg))
 
 
 def test_mask_model(tmp_path):
@@ -460,7 +546,7 @@ def test_diagnostic_plots_and_report_section(tmp_path):
     assert 'id="polalign"' in html and html.count('<tr>') == 3  # header + 2 MSs
     assert html.count('<img ') == 6
     assert '../solution_plots_a.ms/polalign1_selfcalcycle003_lambda2_nolosoto.png' in html
-    assert '<details>' not in html and 'Change from cycle' not in html
+    assert 'Earlier cycles' not in html and 'Change from cycle' not in html
     # an earlier cycle: collapsed table with the frame offset once per cycle, and the change per MS
     earlier = json.loads(json.dumps(out))
     earlier['ms']['a.ms']['psi0_deg'] += 10. * earlier['ms']['a.ms']['psi0_err_deg']
@@ -470,6 +556,68 @@ def test_diagnostic_plots_and_report_section(tmp_path):
     assert html.count('rowspan="2"') == 2 and html.count('<strong>') >= 1
     assert html.count('<img ') == 6  # plots of the latest cycle only
     assert _polalign_section(tmp_path / "empty", site, names) == ""
+
+
+def test_short_ms_labels():
+    """polalign_run.short_ms_labels: the part of the names that differs, cut at '_' or '.'."""
+    from submods.polalign_run import short_ms_labels
+    assert short_ms_labels(['F_sub6_L798074_uv.ms.copy', 'F_sub6_L798092_uv.ms.copy']) == ['L798074', 'L798092']
+    assert short_ms_labels(['obs1.ms', 'obs2.ms']) == ['obs1', 'obs2']
+    assert short_ms_labels(['a.ms']) == ['a.ms']
+    assert short_ms_labels(['x.ms', 'x.ms.copy']) == ['x.ms', 'x.ms']  # same name after plot_name
+
+
+def test_per_ms_plot_and_report(tmp_path):
+    """One solution interval per MS: one plot with the MSs along x, shown first in the report gallery."""
+    pytest.importorskip("matplotlib")
+    from submods.polalign_run import plot_solutions_per_ms, summarise
+    from facetselfcal.report import _polalign_section
+    rng = np.random.default_rng(5)
+    run = tmp_path / "run"
+    (run / "polalign").mkdir(parents=True)
+    names, sumsfiles, fits = ['f_L1.ms', 'f_L2.ms', 'f_L3.ms'], [], []
+    for name in names:
+        sim = simulate(rng, 'linear', nt=1, nf=40, nbl=50)
+        fits.append(fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=5))
+        freqs = C_LIGHT / np.sqrt(sim['lam2'])
+        sumsfiles.append(str(tmp_path / (name + '.sums.npz')))
+        np.savez(sumsfiles[-1], sum=sim['S'], freqs=freqs, chan_freqs=freqs, time=np.array([0.]),
+                 time_edges=np.array([[-1800., 1800.]]))
+    overview = run / "polalign" / "polalign1_selfcalcycle003_per_ms_nolosoto.png"
+    plot_solutions_per_ms(names, sumsfiles, fits, (0., 0.), str(overview), msgroup=[0, 0, 1])
+    assert overview.stat().st_size > 0
+    summarise(names, fits, (0., 0.), str(run / "polalign" / "polalign_selfcalcycle003.json"))
+    site = run / "html_overview"
+    site.mkdir()
+    html = _polalign_section(run, site, names)
+    assert html.count('<img ') == 1 and 'polalign1_selfcalcycle003_per_ms_nolosoto.png' in html
+
+
+def test_report_settings_block():
+    """The settings of the polalign step in the report: chips, the Q/U model and the solve panels."""
+    from facetselfcal.report import _polalign_settings_html, _short_labels
+    assert _short_labels(['F_sub6_L798074_uv.ms', 'F_sub6_L798092_uv.ms']) == ['L798074', 'L798092']
+    assert _polalign_settings_html({}, 1, []) == '' and _polalign_settings_html(None, 1, []) == ''
+    names = ['F_sub6_L798074_uv.ms', 'F_sub6_L798092_uv.ms']
+    settings = {
+        'reference': names[1], 'groups_option': 'auto', 'n_groups': 2, 'first_cycle': True,
+        'imaged_ms': names[1:], 'datacolumn': 'DATA', 'imsize': 600, 'imsize_option': False,
+        'pixelscale_arcsec': 1.5, 'channels_out': 24, 'channelsout_option': None, 'phimax': 20.0,
+        'channel_width_mhz': [1.2, 2.9], 'band_mhz': [120.0, 168.0], 'fit_band_mhz': [119.9, 168.1],
+        'multiscale': True, 'multiscale_maxscales': 4, 'rm_deconvolution': True, 'niter': 5000,
+        'robust': [-0.5, 0.0], 'uvmin_lambda': 80.0, 'uvmax_lambda': None, 'radius_deg': 0.75,
+        'hpbw_deg': 2.5, 'region': '/data/pol.reg', 'kept_fraction': 0.25, 'rmmax': 10.0,
+        'psi0_solint': '1h', 'solint': {names[0]: '20min', names[1]: '30min'}, 'nchan': {names[0]: '1', names[1]: '1'},
+        'solve_uvmin_lambda': {names[0]: 350.0, names[1]: 350.0}, 'solve_uvmax_lambda': None}
+    html = _polalign_settings_html(settings, 3, names, {names[0]: 12, names[1]: 8})
+    assert '350–∞ λ' in html
+    for text in ('Settings of cycle 3', '2 observations', 'frame: L798092', '600 × 600 px at 1.5″',
+                 '24 model channels', '15.0′ across', 'multi-scale (up to 4 scales), RM deconvolution',
+                 'robust -0.5 / 0', 'within 45.0′ and in pol.reg', '25.0% of the image pixels kept',
+                 'width:25.0%', '0.30 × the primary-beam HPBW', '20min', '30min', '1h',
+                 '--polalign-groups auto', 'first polalign cycle'):
+        assert text in html, text
+    assert html.count('class="pa-panel"') == 2
 
 
 def test_input_check_refuses_dde_and_two_radii():
@@ -629,6 +777,25 @@ def test_changes_nothing():
     assert not changes_nothing([1, 1], bands, [0, 1])               # two observations
 
 
+def test_reference_index_finds_working_copies():
+    """polalign_run.reference_index: --polalign-reference names an input MS; the working MSs carry suffixes."""
+    from submods.polalign_run import reference_index
+    inputs = ['/data/obsA.ms', '/data/obsB.ms']
+    work = ['/run/obsA.ms.copy.avg.phaseup', '/run/obsB.ms.copy.avg.phaseup']
+    assert reference_index(work, '/data/obsB.ms', inputs=inputs) == 1
+    assert reference_index(work, 'obsA.ms', inputs=inputs) == 0
+    assert reference_index(work, work[1], inputs=inputs) == 1                     # a working name
+    split = ['/run/split_measurements/obsA.ms.copy_chunk_002.ms', '/run/obsB.ms.avg']
+    assert reference_index(split, 'obsA.ms', inputs=inputs) == 0                  # time-split parts
+    # an input whose name starts with the name of another input is not mistaken for it
+    nested = ['/data/obs.ms', '/data/obs.ms.sub']
+    work = ['/run/obs.ms.sub.copy', '/run/obs.ms.copy']
+    assert reference_index(work, 'obs.ms', inputs=nested) == 1
+    assert reference_index(work, 'obs.ms.sub', inputs=nested) == 0
+    with pytest.raises(ValueError):
+        reference_index(work, 'other.ms', inputs=nested)
+
+
 def test_plot_name():
     from submods.polalign_run import plot_name
     assert plot_name('/data/P5.avg.ms.copy') == 'P5.avg.ms'
@@ -785,3 +952,226 @@ def test_rm_start_grid_contains_zero():
     fit = fit_psi0_rm(sim['S'], sim['lam2'], mpow=sim['mpow'], dpow=sim['dpow'], nvis=sim['nvis'],
                       rmmax=0.01, rmstep=1.0)
     assert np.allclose(fit['rm'], 0.3, atol=0.05)
+
+
+# ---------------------------------------------------------------------------------------------------
+# time-resolved fit with the random-walk prior (fit_joint rm_time/rmrate)
+
+HBA = np.linspace(115e6, 164e6, 48)
+
+
+def contaminate(rng, sim, blocks, ratio=1.5, phi=-6.):
+    """Add to the sums of some intervals a component at Faraday depth phi with a random phase per
+    interval, ratio times the signal of the model: like leakage at Faraday depth 0 against a model
+    source at -phi."""
+    S = sim['S'].copy()
+    for k in blocks:
+        base = np.abs(np.sum(S[k])) / S.shape[1]
+        S[k] = S[k] + ratio * base * np.exp(2j * (phi * sim['lam2'] + rng.uniform(0, np.pi)))
+    return S
+
+
+def test_leakage_fraction():
+    """Stokes I leaking into Q + iU (real fraction per Stokes parameter) is measured by the leakage terms."""
+    from submods.polalign_fit import leakage_fraction
+    rng = np.random.default_rng(31)
+    shape = (4, 8, 300)
+    i = rng.normal(size=shape) + 1j * rng.normal(size=shape) + 3.
+    lq, lu = 0.012, -0.007
+    for feedtype in ('linear', 'circular'):
+        data = stokes_to_linear(i, lq * i, lu * i, 0. * i)
+        model = random_model(rng, shape)
+        if feedtype == 'circular':
+            data, model = data @ LIN2CIRC.T, model @ LIN2CIRC.T
+        out = cell_terms(data, model, np.ones(data.shape), np.zeros(data.shape, bool), feedtype, leakage=True)
+        assert len(out) == 6
+        np.testing.assert_allclose(out[0], cell_terms(data, model, np.ones(data.shape), np.zeros(data.shape, bool),
+                                                      feedtype)[0])
+        lsum, ipow = out[4].sum(-1), out[5].sum(-1)
+        np.testing.assert_allclose(leakage_fraction(lsum, ipow), np.hypot(lq, lu), rtol=1e-6)
+        np.testing.assert_allclose(leakage_fraction(lsum, ipow, np.array([0, 0, 1, 1]), 2), np.hypot(lq, lu),
+                                   rtol=1e-6)
+
+
+def _track_fit(sim, S=None, rmrate=0.3, rmmax=10., dt=900., **kw):
+    times = 1e9 + dt * np.arange(sim['S'].shape[0])
+    return fit_psi0_rm(sim['S'] if S is None else S, sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=rmmax,
+                       times=times, rmrate=rmrate, **kw)
+
+
+def test_track_ignores_alias_block():
+    """A block of intervals dominated by a component at -6 rad/m^2 is not followed (the plain fit locks
+    onto it); the intervals are marked as contaminated."""
+    rng = np.random.default_rng(32)
+    nt = 24
+    rm = 0.05 * np.sin(np.linspace(0, 3, nt))
+    sim = simulate(rng, 'linear', nt=nt, nbl=60, rm=rm, psi0=0.2, noise=0.15, freqs=HBA)
+    blocks = [3, 4, 5, 6]
+    S = contaminate(rng, sim, blocks)
+    plain = fit_psi0_rm(S, sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    assert np.sum(np.abs(plain['rm'] - rm) > 3.) >= 3  # locked on the alias
+    fit = _track_fit(sim, S)
+    assert fit['track'] and not np.any(fit['fallback'])
+    assert np.all(fit['contaminated'][blocks]) and np.all(fit['contamination'][blocks] >= 1)
+    assert np.sum(fit['contaminated']) == len(blocks)
+    assert np.all(np.abs(fit['rm'] - rm) < np.maximum(5 * fit['rm_err'], 0.03))
+    assert abs(fit['psi0'] - 0.2) < 5 * fit['psi0_err']
+
+
+def test_track_bridges_first_and_last_interval():
+    rng = np.random.default_rng(33)
+    nt = 16
+    rm = np.linspace(-0.05, 0.05, nt)
+    sim = simulate(rng, 'linear', nt=nt, nbl=60, rm=rm, psi0=-0.4, noise=0.15, freqs=HBA)
+    S = contaminate(rng, sim, [0, nt - 1], ratio=2.)
+    fit = _track_fit(sim, S)
+    assert fit['contaminated'][0] and fit['contaminated'][-1]
+    assert np.all(np.abs(fit['rm'] - rm) < np.maximum(5 * fit['rm_err'], 0.03))
+
+
+def test_track_rejects_inconsistent_interval():
+    """An interval whose own RM disagrees with its neighbours (here: shifted by 0.4 rad/m^2) gets weight 0
+    and the RM the others predict; the plain fit follows it."""
+    rng = np.random.default_rng(41)
+    nt = 20
+    rm = np.full(nt, 0.05)
+    rm_data = rm.copy()
+    rm_data[8] += 0.4
+    sim = simulate(rng, 'linear', nt=nt, nbl=100, rm=rm_data, psi0=0.1, noise=0.05, freqs=HBA)
+    fit = _track_fit(sim)
+    assert fit['interval_weight'][8] == 0 and np.all(np.delete(fit['interval_weight'], 8) > 0.5)
+    # half a lobe away: the data of the interval have no maximum near the track (rm_own NaN)
+    assert abs(fit['rm'][8] - 0.05) < 0.05 and not abs(fit['rm_own'][8] - 0.05) < 0.2
+    assert not fit['contaminated'][8]
+
+
+def test_track_follows_real_change():
+    """A real, well measured RM change faster than the prior's typical rate is followed."""
+    rng = np.random.default_rng(34)
+    nt = 32
+    rm = 0.4 * np.sin(np.linspace(0, 2 * np.pi, nt))  # up to ~0.4 rad/m^2 per hour
+    sim = simulate(rng, 'linear', nt=nt, nbl=200, rm=rm, psi0=0.3, noise=0.05, freqs=HBA)
+    plain = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    fit = _track_fit(sim)
+    assert np.all(fit['interval_weight'] > 0.5)
+    assert np.all(np.abs(fit['rm'] - rm) < 5 * fit['rm_err'])
+    np.testing.assert_allclose(fit['rm'], plain['rm'], atol=3 * np.max(plain['rm_err']))
+
+
+def test_track_avoids_lobe_jumps_at_low_snr():
+    """At low S/N per interval, single intervals of the plain fit jump to other maxima of the RM
+    spectrum; the track does not, and a tighter prior lowers the scatter further."""
+    rng = np.random.default_rng(35)
+    nt = 40
+    rm = np.full(nt, 0.1)
+    sim = simulate(rng, 'linear', nt=nt, nbl=8, rm=rm, psi0=0.1, noise=1.0, freqs=HBA)
+    plain = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    fit = _track_fit(sim)
+    tight = _track_fit(sim, rmrate=0.02)
+    jumps_plain = np.sum(np.abs(plain['rm'] - rm) > 0.3)
+    assert jumps_plain >= 2
+    assert np.sum(np.abs(fit['rm'] - rm) > 0.3) == 0
+    good = np.abs(plain['rm'] - rm) < 0.3
+    assert np.std(tight['rm'] - rm) < 0.7 * np.std((plain['rm'] - rm)[good])
+
+
+def test_track_high_snr_unchanged():
+    """At high S/N the prior changes the solutions by much less than their uncertainties."""
+    rng = np.random.default_rng(36)
+    nt = 20
+    rm = np.linspace(-0.1, 0.1, nt) + 0.02 * rng.normal(size=nt)
+    sim = simulate(rng, 'linear', nt=nt, nbl=200, rm=rm, psi0=0.1, noise=0.02, freqs=HBA)
+    plain = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    fit = _track_fit(sim)
+    assert np.all(np.abs(fit['rm'] - plain['rm']) < 0.3 * plain['rm_err'])
+
+
+def test_track_fallback_when_all_intervals_contaminated():
+    rng = np.random.default_rng(37)
+    nt = 12
+    sim = simulate(rng, 'linear', nt=nt, nbl=60, rm=np.full(nt, 0.2), psi0=0.1, noise=0.1, freqs=HBA)
+    S = contaminate(rng, sim, range(nt), ratio=1.3)
+    fit = _track_fit(sim, S)
+    assert np.all(fit['fallback'])
+    assert np.ptp(fit['rm']) < 1e-3 and abs(fit['rm'][0] - 0.2) < 0.05
+
+
+def test_track_wide_rmsf_offset():
+    """L band (wide RM resolution): an RM offset of 5 rad/m^2 with a slow drift is fitted as without the
+    prior."""
+    rng = np.random.default_rng(38)
+    nt = 16
+    rm = 5. + np.linspace(-1., 1., nt)
+    sim = simulate(rng, 'linear', nt=nt, nf=32, nbl=100, rm=rm, psi0=0.5, noise=0.05)
+    plain = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    fit = _track_fit(sim)
+    assert np.all(np.abs(fit['rm'] - rm) < 5 * fit['rm_err'])
+    assert np.all(np.abs(fit['rm'] - plain['rm']) < plain['rm_err'])
+
+
+def test_no_times_is_the_plain_fit():
+    sim = simulate(np.random.default_rng(39), 'linear', nt=8, freqs=HBA, rm=np.full(8, 0.3))
+    a = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10.)
+    b = fit_psi0_rm(sim['S'], sim['lam2'], sim['mpow'], sim['dpow'], sim['nvis'], rmmax=10., rmrate=0.3)
+    c = _track_fit(sim, rmrate=0.)
+    for other in (b, c):
+        assert not other['track']
+        for key in ('rm', 'rm_err', 'psi0', 'psi0_err', 'err_scale'):
+            np.testing.assert_array_equal(a[key], other[key])
+
+
+def test_track_in_fit_groups_summary_plots_and_report(tmp_path):
+    """fit_groups with rmrate: frequency-split MSs share the track; leakage and the track diagnostics
+    reach the summary, the log lines, the quality plot and the report."""
+    pytest.importorskip("matplotlib")
+    from submods.polalign_fit import align_and_write, fit_groups
+    from submods.polalign_run import plot_quality, plot_solutions, summarise, track_messages
+    from facetselfcal.report import _polalign_section, _polalign_settings_html
+    rng = np.random.default_rng(40)
+    nt = 16
+    rm = np.linspace(-0.05, 0.05, nt)
+    sim = simulate(rng, 'linear', nt=nt, nbl=60, rm=rm, psi0=0.2, noise=0.15, freqs=HBA)
+    sim['S'] = contaminate(rng, sim, [4, 5])
+    freqs = HBA
+    times = 1e9 + 900. * np.arange(nt)
+    edges = np.stack([times - 450., times + 450.], axis=1)
+    files = [_save_sums(tmp_path / ('f%d.npz' % i), sim, slice(None), sl, times, freqs, edges)
+             for i, sl in enumerate([slice(0, 24), slice(24, 48)])]
+    for f in files:  # leakage terms: 1% leakage
+        d = dict(np.load(f))
+        d['ipow'] = np.ones_like(d['dpow'])
+        d['lsum'] = 0.01 * np.ones_like(d['dpow']) * np.exp(0.3j)
+        np.savez(f, **d)
+    fits, groupfits = fit_groups(files, [0, 0], rmmax=10., rmrate=0.3)
+    for fit in fits:
+        assert fit['track'] and np.all(fit['contaminated'][[4, 5]])
+        np.testing.assert_allclose(fit['leakage'], 0.01)
+        assert np.all(np.abs(fit['rm'] - rm) < np.maximum(5 * fit['rm_err'], 0.02))
+    plain, _ = fit_groups(files, [0, 0], rmmax=10.)
+    assert not plain[0]['track'] and 'interval_weight' not in plain[0]
+    h5 = [str(tmp_path / 'a.h5'), str(tmp_path / 'b.h5')]
+    fits, gauge, _ = align_and_write(files, h5, rmmax=10., msgroup=[0, 0], rmrate=0.3)
+    lines = track_messages('a.ms', files[0], fits[0])
+    assert any('leakage' in line and '1.00%' in line for line in lines)
+    assert any('2 of 16 intervals dominated' in line and '1.00-1.50 h' in line for line in lines)
+    run = tmp_path / 'run'
+    (run / 'polalign').mkdir(parents=True)
+    names = ['a.ms', 'b.ms']
+    out = summarise(names, fits, gauge, str(run / 'polalign' / 'polalign_selfcalcycle002.json'),
+                    settings={'rmrate': 0.3, 'rmmax': 10.})
+    entry = out['ms']['a.ms']
+    assert entry['contaminated'][4] and entry['leakage'][0] == pytest.approx(0.01)
+    assert entry['rmrate'] == 0.3 and entry['fallback'] is False and len(entry['contamination']) == nt
+    for name, fit, f in zip(names, fits, files):
+        plotdir = run / ('solution_plots_' + name)
+        plotdir.mkdir()
+        plot_solutions(f, fit, gauge, str(plotdir / 'polalign1_selfcalcycle002_nolosoto.png'))
+        plot_quality(f, fit, str(plotdir / 'polalign1_selfcalcycle002_quality_nolosoto.png'), title=name)
+    site = run / 'html_overview'
+    site.mkdir()
+    html = _polalign_section(run, site, names)
+    assert 'leakage, contamination and interval weights' in html
+    assert html.index('_selfcalcycle002_nolosoto.png') < html.index('_quality_nolosoto.png')
+    assert 'random walk, 0.3 rad/m² per hour' in html and 'intervals left out and bridged' in html
+    html = _polalign_settings_html({'rmrate': 0.0, 'reference': 'mean'}, 2, names)
+    assert 'each interval on its own' in html

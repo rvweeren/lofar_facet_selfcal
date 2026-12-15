@@ -65,13 +65,48 @@ def get_parset_value(parset, key, default, kind='string'):
 def balanced_blocks(n, size):
     """
     Block index of each of n elements (time slots or channels) for blocks of at most size elements.
-    The blocks differ in length by at most one element (as in DDECal), so that every element is closer
-    to the centre of its own block than to that of a neighbouring block: DP3 applycal with
-    interpolation=nearest then gives each element the solution of the block it was solved in.
-    size <= 0 gives one block.
+    There are ceil(n / size) blocks; block b holds the elements floor(b n / n_block) up to
+    floor((b + 1) n / n_block) - 1, the split of DDECal's channel blocks, so the blocks differ in length
+    by at most one element (the longer ones last). Every element is then closer to the centre of its
+    own block than to that of a neighbouring block: DP3 applycal with interpolation=nearest gives each
+    element the solution of the block it was solved in. size <= 0 gives one block.
     """
     n_block = 1 if size <= 0 else int(np.ceil(n / size))
-    return np.arange(n) * n_block // n
+    return ((np.arange(n) + 1) * n_block - 1) // n
+
+
+def read_uv_cut(parset, prefix, step):
+    """
+    The uv cut of a step (keys uvlambdamin, uvlambdamax in wavelengths, as in DDECal): (min, max),
+    with 0 and inf when not set.
+    """
+    uvmin = float(get_parset_value(parset, prefix + "uvlambdamin", "0"))
+    uvmax = float(get_parset_value(parset, prefix + "uvlambdamax", "inf"))
+    if uvmax <= uvmin:
+        sys.exit(step + ": uvlambdamax (" + str(uvmax) + ") should be larger than uvlambdamin ("
+                 + str(uvmin) + ")")
+    return uvmin, uvmax
+
+
+def uv_cut_mask(uvw, freqs, uvlambdamin=0., uvlambdamax=np.inf):
+    """
+    Samples left out by a uv cut, as DDECal's uvlambdamin and uvlambdamax: True for each (baseline,
+    channel) whose uv distance sqrt(u^2 + v^2) in wavelengths is below uvlambdamin or above
+    uvlambdamax. None when there is no cut.
+
+    Parameters
+    ----------
+    uvw : array (n_baseline, 3)
+        UVW coordinates (m) of one time slot.
+    freqs : array (n_channel,)
+        Channel frequencies (Hz).
+    uvlambdamin, uvlambdamax : float
+        The cut (wavelengths).
+    """
+    if uvlambdamin <= 0 and not np.isfinite(uvlambdamax):
+        return None
+    uvl = np.hypot(uvw[:, 0], uvw[:, 1])[:, None] * np.asarray(freqs)[None, :] / 299792458.0
+    return (uvl < uvlambdamin) | (uvl > uvlambdamax)
 
 
 class XfSolve(Step):
@@ -119,10 +154,14 @@ class XfSolve(Step):
       solint       solution interval in time slots, default 0 (one solution for the whole observation)
       nchan        channels per solution, default 1
                    The time slots and channels are split into ceil(n / solint) and ceil(n / nchan) blocks
-                   whose lengths differ by at most one (at most solint slots or nchan channels each). A
+                   whose lengths differ by at most one (at most solint slots or nchan channels each, the
+                   longer blocks last, as DDECal splits the channels). A
                    solution is written at the centre of its block (the mid time of its slots, the mean
                    frequency of its channels), so applycal with interpolation=nearest applies it to the
                    slots and channels it was solved on.
+      uvlambdamin  leave out the baselines and channels with a uv distance (sqrt(u^2 + v^2), wavelengths)
+                   below this value, default 0 (as in DDECal; not with mode=diode)
+      uvlambdamax  leave out those above this value, default no limit (not with mode=diode)
       diodefile    JSON file with the diode-on time ranges (mode=diode, required):
                    {antenna name: [[t_start, t_end], ...]} in MS TIME (s); antennas not in the file
                    have no diode-on data
@@ -161,6 +200,9 @@ class XfSolve(Step):
         self.nchan_sol = max(1, get_parset_value(parset, prefix + "nchan", 1, kind='int'))
         self.diodefile = get_parset_value(parset, prefix + "diodefile", "")
         self.offguard = float(get_parset_value(parset, prefix + "offguard", "-1"))
+        self.uvlambdamin, self.uvlambdamax = read_uv_cut(parset, prefix, "XfSolve")
+        if self.mode == 'diode' and (self.uvlambdamin > 0 or np.isfinite(self.uvlambdamax)):
+            sys.exit("XfSolve: mode=diode uses the autocorrelations, uvlambdamin/uvlambdamax do not apply")
         if self.mode == 'diode':
             if not self.diodefile:
                 sys.exit("XfSolve: mode=diode needs diodefile")
@@ -382,6 +424,8 @@ class XfSolve(Step):
             print("  offguard:      " + str(self.guard) + " s")
         print("  solint:        " + str(self.solint) + " (time slots, 0 is the whole observation)")
         print("  nchan:         " + str(self.nchan_sol))
+        if self.uvlambdamin > 0 or np.isfinite(self.uvlambdamax):
+            print("  uv range:      " + str(self.uvlambdamin) + " - " + str(self.uvlambdamax) + " lambda")
         print("  h5parm:        " + self.h5parm)
 
     def read_model(self, time, shape):
@@ -446,6 +490,11 @@ class XfSolve(Step):
         d12, d21 = data[self.crosscorr, :, 1], data[self.crosscorr, :, 2]
         w12 = np.where(flags[self.crosscorr, :, 1], 0., weights[self.crosscorr, :, 1])
         w21 = np.where(flags[self.crosscorr, :, 2], 0., weights[self.crosscorr, :, 2])
+        cut = uv_cut_mask(np.array(dpbuffer.get_uvw(), copy=False)[self.crosscorr], self.freqs,
+                          self.uvlambdamin, self.uvlambdamax)
+        if cut is not None:
+            w12 = np.where(cut, 0., w12)
+            w21 = np.where(cut, 0., w21)
         if self.mode == 'model':
             model = self.read_model(dpbuffer.get_time(), data.shape)
             m12, m21 = model[self.crosscorr, :, 1], model[self.crosscorr, :, 2]

@@ -17,6 +17,7 @@ from facetselfcal.resource_chart import (  # noqa: E402
     _BrokenTimeAxis,
     describe_command,
     downsample_resource_samples,
+    dp3_workflow_step_kinds,
     find_resource_gaps,
     generate_resource_svg,
     phase_coverage,
@@ -48,6 +49,38 @@ class DescribeCommandTests(unittest.TestCase):
         for command, label in cases.items():
             with self.subTest(command=command):
                 self.assertEqual(describe_command(command), label)
+
+
+class WorkflowStepKindTests(unittest.TestCase):
+    def test_python_solve_steps(self):
+        cases = {
+            "DP3 msin=a.ms msout= steps=[pa] pa.type=PythonDPPP pa.python.module=polalign "
+            "pa.python.class=PolAlign pa.h5parm=x.h5": ["solve"],
+            "DP3 msin=a.ms msout= steps=[pa,xf] pa.type=PythonDPPP pa.python.class=ParAng "
+            "xf.type=PythonDPPP xf.python.module=xfsolve xf.python.class=XfSolve": ["solve"],
+            "DP3 msin=a.ms msout= steps=[bl] bl.type=PythonDPPP bl.python.class=BlCal "
+            "bl.mode=solve": ["solve"],
+            "DP3 msin=a.ms msout=. steps=[bl] bl.type=PythonDPPP bl.python.class=BlCal "
+            "bl.mode=apply": ["apply"],
+            "DP3 msin=a.ms msout=. steps=[ddecal,closurechi2] ddecal.type=ddecal "
+            "closurechi2.type=PythonDPPP closurechi2.python.class=ClosureChi2": ["solve"],
+            "DP3 msin=a.ms msout=. steps=[p] p.type=PythonDPPP p.python.class=PolConv": [],
+            "python /x/submods/treemf/DP3_Python_treeMF.py msin=a steps=[ddecal] "
+            "ddecal.type=ddecal": ["solve"],
+        }
+        for command, kinds in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(dp3_workflow_step_kinds(command), kinds)
+
+    def test_python_solver_named_on_step(self):
+        from datetime import datetime
+        from facetselfcal.report import _dp3_workflow_step_record
+        now = datetime(2026, 1, 1)
+        xf = ("DP3 msin=a.ms msout= steps=[pa,xf] pa.type=PythonDPPP pa.python.class=ParAng "
+              "xf.type=PythonDPPP xf.python.class=XfSolve")
+        self.assertEqual(_dp3_workflow_step_record("solve", xf, now, ".")["solver"], "xfsolve")
+        ddecal = "DP3 msin=a.ms msout=. steps=[ddecal] ddecal.type=ddecal"
+        self.assertNotIn("solver", _dp3_workflow_step_record("solve", ddecal, now, "."))
 
 
 def _event(epoch, phase, event, cycle=0, detail=""):
