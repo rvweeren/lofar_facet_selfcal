@@ -82,7 +82,7 @@ def split_columns(ms, outms, column='CORRECTED_DATA'):
     return
 
 
-def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, compress_target_only=True, fix_uvw_coordinates=True):
+def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, compress_target_only=True, fix_uvw_coordinates=True, avgfreqstep=1):
     """
     Splits a multisource Measurement Set (MS) into separate single-source MS files.
 
@@ -100,6 +100,8 @@ def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, comp
         If True, only the target MS will be compressed. The target source MS is assumed to be the one with the most time integration. Default is True.
     fix_uvw_coordinates : bool, optional
         If True, the UVW coordinates will be fixed. Default is True.
+    avgfreqstep : int, optional
+        Frequency averaging step for the output MS. Default is 1.
 
     Returns
     -------
@@ -111,6 +113,7 @@ def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, comp
     -----
     - If the input MS is already a single-source MS, no splitting is performed.
     - Each output MS will contain data for only one source, with FIELD_ID and SOURCE_ID reset to 0.
+    - Frequency averaging and Dysco compression run in one DP3 pass when both apply.
     - Existing output MS directories will be removed before new ones are created.
     """
     # in case ms is a list, we loop over the list and call this function for each ms in the list, and then we return a list of lists of ms, we flatten this list of lists to a single list of ms
@@ -202,41 +205,34 @@ def split_multidir_ms(ms, field_names=None, dryrun=False, compressed=False, comp
                 # Set 'FIELD_ID' to 0 in the main table.
                 taql("update {} set FIELD_ID=0".format(outname))
 
-                # compress the output with DP3 if compressed is True
-            if compressed:
-                cmddp3 = 'DP3 msin=' + outname + ' steps=[] ' + dp3_dysco_args(None)
-                cmddp3 += 'msout=' + outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]) + ' '
-                if not metadata_compression:
-                    cmddp3 += 'msout.uvwcompression=False '
-                    cmddp3 += 'msout.antennacompression=False '
-                    #cmddp3 += 'msout.scalarflags=False '
+            average_field = avgfreqstep > 1
+            compress_field = compressed and (not compress_target_only or field_id == target_field_id)
+            if average_field or compress_field:
+                suffix = f'.avg{avgfreqstep}' if average_field else ''
+                if compress_field:
+                    suffix += '.dysco'
+                source_suffix = '.' + source_names[field_id]
+                processed_outname = outname.replace(source_suffix, suffix + source_suffix)
 
-                if not compress_target_only: # always compress if compress_target_only is False
-                    terminal_print('Compressing the output MS with DP3 and dysco...')
-                    # remove MS if it exists
-                    if os.path.isdir(outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id])) and not dryrun:
-                        shutil.rmtree(outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]), ignore_errors=True)
-                    terminal_print('DP3 command:', cmddp3)
-                    if not dryrun:
-                        run(cmddp3)
-                        # remove uncompressed MS
-                        shutil.rmtree(outname, ignore_errors=True)
-                        if fix_uvw_coordinates:
-                            fix_uvw([outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id])])
-                    outname = outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]) # so the append works at the end of the loop
-                elif compress_target_only and field_id == target_field_id: # only compress if this is the target source
-                    terminal_print('Compressing the target source MS with DP3 and dysco...')
-                    # remove MS if it exists
-                    if os.path.isdir(outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id])) and not dryrun:
-                        shutil.rmtree(outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]), ignore_errors=True)
-                    terminal_print('DP3 command:', cmddp3)
-                    if not dryrun:
-                        run(cmddp3)        
-                        # remove uncompressed MS
-                        shutil.rmtree(outname, ignore_errors=True)
-                        if fix_uvw_coordinates:
-                            fix_uvw([outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id])])
-                    outname = outname.replace('.' + source_names[field_id], '.dysco.' + source_names[field_id]) # so the append works at the end of the loop
+                cmd = f'DP3 msin={outname} msout={processed_outname}'
+                if average_field:
+                    cmd += f' steps=[averager] averager.freqstep={avgfreqstep}'
+                else:
+                    cmd += ' steps=[]'
+                if compress_field:
+                    cmd += ' ' + dp3_dysco_args(None).rstrip()
+                    if not metadata_compression:
+                        cmd += ' msout.uvwcompression=False msout.antennacompression=False'
+
+                terminal_print('DP3 command:', cmd)
+                if not dryrun:
+                    if os.path.isdir(processed_outname):
+                        shutil.rmtree(processed_outname, ignore_errors=True)
+                    run(cmd)
+                    shutil.rmtree(outname, ignore_errors=True)
+                    if compress_field and fix_uvw_coordinates:
+                        fix_uvw([processed_outname])
+                outname = processed_outname
 
             mslistout.append(outname)
     terminal_print(f"Splitting completed. Created {len(mslistout)} single source MS.")
