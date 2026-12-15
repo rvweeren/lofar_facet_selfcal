@@ -132,6 +132,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_run_control.py
 
+      - name: Test removal of an earlier run's products at the start of a run
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_fresh_start_cleanup.py
+
       - name: Test resource-monitor phases and step labels
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
