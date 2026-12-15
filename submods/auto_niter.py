@@ -572,6 +572,27 @@ def read_state():
     return {'version': 1, 'cycles': {}}
 
 
+def drop_cycles(start):
+    """
+    Remove the entries of cycle ``start`` and later from ``misc/auto_niter.json``: a run from cycle
+    ``start`` replaces them (the report would otherwise show them until the cycle is redone).
+
+    Returns
+    -------
+    int
+        Number of entries removed.
+    """
+    if not os.path.isfile(STATE_FILE):
+        return 0
+    state = read_state()
+    stale = [key for key in state['cycles'] if key.isdigit() and int(key) >= start]
+    for key in stale:
+        del state['cycles'][key]
+    if stale:
+        _write_state(state)
+    return len(stale)
+
+
 def _fmt(value, spec='%.2f'):
     return '-' if value is None else spec % value
 
