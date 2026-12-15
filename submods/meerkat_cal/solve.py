@@ -504,7 +504,8 @@ def normalise_amplitudes(h5in):
 
 
 @_track_resource_phase("solve")
-def solve_xf(ms, h5out, incol, modelcol='MODEL_FEED', mode='model', nchan=1):
+def solve_xf(ms, h5out, incol, modelcol='MODEL_FEED', mode='model', nchan=1, uvlambdamin=None,
+             uvlambdamax=None):
     """
     Cross-hand phase (one solution for the MS) with the xfsolve.py DP3 step.
 
@@ -522,10 +523,16 @@ def solve_xf(ms, h5out, incol, modelcol='MODEL_FEED', mode='model', nchan=1):
         'model' or 'nullv'. Default 'model'.
     nchan : int, optional
         Channels per solution. Default 1.
+    uvlambdamin, uvlambdamax : float or None, optional
+        uv cut of the solve (wavelengths), as for DDECal. Default None (no cut).
     """
     cmd = (f'DP3 numthreads={nthreads()} msin={ms} msin.datacolumn={incol} msin.weightcolumn=WEIGHT_SPECTRUM '
            'msout= steps=[xf] xf.type=PythonDPPP xf.python.module=xfsolve xf.python.class=XfSolve '
            f'xf.h5parm={h5out} xf.mode={mode} xf.modelcolumn={modelcol} xf.solint=0 xf.nchan={nchan}')
+    if uvlambdamin is not None:
+        cmd += f' xf.uvlambdamin={uvlambdamin}'
+    if uvlambdamax is not None:
+        cmd += f' xf.uvlambdamax={uvlambdamax}'
     terminal_print('xfsolve:', cmd)
     run(cmd, log=True)
 

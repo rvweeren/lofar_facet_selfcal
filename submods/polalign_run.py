@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
@@ -200,51 +201,127 @@ def channel_grid(chan_freqs, channelsout=None, phimax=PHIMAX_MODEL):
     Output channels of the polarised model, shared by all MSs.
 
     The channels are equally spaced in lambda^2 between the lowest and highest channel frequency of
-    all MSs. WSClean refuses an output channel without channels of the MS (in imaging and in a
-    predict), so output channels that miss the channels of one of the MSs (band edges of an MS with
-    a smaller band, a gap, or output channels narrower than the MS channels) are merged with a
-    neighbour.
+    all MSs, with every division moved to the nearest boundary between channels of the MSs (duplicates
+    dropped). So no output channel is without data (WSClean refuses one), and where the lambda^2 steps
+    are narrower than the channels of the data (low frequencies, a large phimax) every channel is an
+    output channel of its own. A channel needs channels of one MS only: the imaging and each predict
+    use the part of the grid their MSs cover (subgrid, predict_model_links).
 
     Parameters
     ----------
     chan_freqs : list of array_like
         Channel frequencies (Hz), one array per MS.
     channelsout : int or None, optional
-        Number of output channels before merging; None sets it from phimax, at most the largest number
-        of channels of one MS.
+        Number of lambda^2 steps before the divisions are moved to channel boundaries; None sets it from
+        phimax.
     phimax : float, optional
         Largest |Faraday depth| (rad/m^2) of the model sources, when channelsout is None: the output
-        channels are PHI_DLAM2 / phimax wide in lambda^2.
+        channels are at most PHI_DLAM2 / phimax wide in lambda^2 where the channels of the data allow.
 
     Returns
     -------
     tuple
         (division frequencies in Hz, ascending, for -channel-division-frequencies; number of channels).
     """
-    chan_freqs = [np.unique(np.asarray(f, dtype=float)) for f in chan_freqs]
-    fmin = min(f.min() for f in chan_freqs)
-    fmax = max(f.max() for f in chan_freqs)
-    lam2_lo, lam2_hi = (C_LIGHT / fmax) ** 2, (C_LIGHT / fmin) ** 2
+    allfreqs = np.unique(np.concatenate([np.asarray(f, dtype=float) for f in chan_freqs]))
+    if len(allfreqs) < 2:
+        return [], 1
+    lam2_lo, lam2_hi = (C_LIGHT / allfreqs[-1]) ** 2, (C_LIGHT / allfreqs[0]) ** 2
     if channelsout is None:
-        nchanmax = max(len(f) for f in chan_freqs)
-        channelsout = int(min(max(2, math.ceil((lam2_hi - lam2_lo) * phimax / PHI_DLAM2)), nchanmax))
+        channelsout = max(2, math.ceil((lam2_hi - lam2_lo) * phimax / PHI_DLAM2))
     channelsout = int(channelsout)
     if channelsout < 2:
         return [], 1
-    lam2_edges = np.linspace(lam2_lo, lam2_hi, channelsout + 1)[1:-1]
-    divfreqs = list(np.sort(C_LIGHT / np.sqrt(lam2_edges)))
-    while divfreqs:  # merge output channels that miss the channels of an MS
-        empty = set()
-        for f in chan_freqs:
-            counts = np.bincount(np.searchsorted(divfreqs, f, side='right'), minlength=len(divfreqs) + 1)
-            empty.update(np.flatnonzero(counts == 0).tolist())
-        if not empty:
-            break
-        k = min(empty)
-        del divfreqs[k if k < len(divfreqs) else k - 1]
-    if not divfreqs:
-        return [], 1
-    return [float(f) for f in divfreqs], len(divfreqs) + 1
+    targets = np.sort(C_LIGHT / np.sqrt(np.linspace(lam2_lo, lam2_hi, channelsout + 1)[1:-1]))
+    boundaries = 0.5 * (allfreqs[1:] + allfreqs[:-1])  # between consecutive channels of the MSs
+    above = np.clip(np.searchsorted(boundaries, targets), 0, len(boundaries) - 1)
+    below = np.clip(above - 1, 0, len(boundaries) - 1)
+    nearest = np.where(np.abs(targets - boundaries[below]) <= np.abs(boundaries[above] - targets), below, above)
+    if len(targets) <= len(boundaries):
+        # as many output channels as asked: the nearest free boundary, in order
+        for t in range(len(targets)):
+            low = nearest[t - 1] + 1 if t > 0 else 0
+            nearest[t] = min(max(nearest[t], low), len(boundaries) - (len(targets) - t))
+    snapped = boundaries[nearest]
+    divfreqs = [float(f) for f in np.unique(snapped)]
+    return divfreqs, len(divfreqs) + 1
+
+
+def subgrid(divfreqs, chan_freqs):
+    """
+    The part of the shared grid that a set of MSs covers: the shared channels that hold their
+    channels, and the divisions between those channels. Shared channels without channels of these
+    MSs (outside their band, or in a gap) are added to the channel below them (the lowest one to the
+    channel above), so that WSClean gets no output channel without data.
+
+    Parameters
+    ----------
+    divfreqs : list of float
+        Division frequencies (Hz) of the shared grid (channel_grid).
+    chan_freqs : list of array_like
+        Channel frequencies (Hz) of the MSs, one array per MS.
+
+    Returns
+    -------
+    tuple
+        (division frequencies (Hz) for these MSs, list with the shared channel of each of their output
+        channels).
+    """
+    freqs = np.unique(np.concatenate([np.asarray(f, dtype=float) for f in chan_freqs]))
+    used = np.unique(np.searchsorted(divfreqs, freqs, side='right'))
+    # the division below every used channel after the first: its lower edge in the shared grid
+    return [float(divfreqs[u - 1]) for u in used[1:]], [int(u) for u in used]
+
+
+def model_file(name, channel, nchan, pol):
+    """Name of a WSClean model image: with the channel number when there is more than one channel."""
+    if nchan > 1:
+        return '%s-%04d-%s-model.fits' % (name, channel, pol)
+    return '%s-%s-model.fits' % (name, pol)
+
+
+def predict_model_links(name, imaged, chan_freqs, linkname):
+    """
+    Model images for the predict into one MS: the imaged model channels that its channels need,
+    renumbered from 0 as symbolic links linkname-NNNN-<pol>-model.fits, with the division frequencies
+    and number of output channels of that predict.
+
+    Parameters
+    ----------
+    name : str
+        WSClean -name of the imaged model.
+    imaged : tuple
+        (shared division frequencies, shared channel of every imaged output channel): the shared grid
+        and subgrid(...)[1] of the imaging.
+    chan_freqs : array_like
+        Channel frequencies (Hz) of the MS.
+    linkname : str
+        -name for the predict; links with this name are replaced.
+
+    Returns
+    -------
+    tuple
+        (division frequencies (Hz) of the predict, number of output channels).
+
+    Notes
+    -----
+    A shared channel that was not imaged (outside the band of the imaged MSs, or in a gap) uses the
+    nearest imaged channel. Outside the imaged band the solve leaves these frequencies out
+    (model_freqrange).
+    """
+    divfreqs, imaged_channels = imaged
+    pred_div, pred_channels = subgrid(divfreqs, [chan_freqs])
+    nimg, npred = len(imaged_channels), len(pred_channels)
+    imaged_channels = np.asarray(imaged_channels)
+    for f in glob.glob(linkname + '-*-model.fits'):
+        os.remove(f)
+    for k, shared in enumerate(pred_channels):
+        src = int(np.argmin(np.abs(imaged_channels - shared)))  # the imaged channel, or the nearest one
+        for pol in ('I', 'Q', 'U', 'V'):
+            target = model_file(name, src, nimg, pol)
+            link = model_file(linkname, k, npred, pol)
+            os.symlink(os.path.relpath(target, os.path.dirname(link) or '.'), link)
+    return pred_div, npred
 
 
 def grid_options(divfreqs, channelsout):
@@ -589,10 +666,13 @@ def predict_command(ms, name, divfreqs, channelsout, ncpu=None, storagemanager=N
     return cmd
 
 
-def solve_command(ms, h5parm, solint, nchan, rmmax, numthreads=None, freqrange=None):
+def solve_command(ms, h5parm, solint, nchan, rmmax, numthreads=None, freqrange=None, uvlambdamin=None,
+                  uvlambdamax=None, rmrate=None):
     """
     DP3 command of the PolAlign step on DATA against MODEL_COLUMN (nothing is written to the MS).
     freqrange (Hz, Hz): solve only on the channels inside it, the band covered by the model.
+    uvlambdamin, uvlambdamax (wavelengths, None for no cut): the uv cut of the solve, as for DDECal.
+    rmrate (rad/m^2 per hour, None for the step's default): random-walk prior of the time-resolved fit.
     """
     cmd = 'DP3 msin=' + ms + ' msin.datacolumn=DATA msout= steps=[pa] '
     if numthreads is not None:
@@ -602,6 +682,12 @@ def solve_command(ms, h5parm, solint, nchan, rmmax, numthreads=None, freqrange=N
             + ' pa.nchan=' + str(nchan) + ' pa.rmmax=' + str(rmmax))
     if freqrange is not None:
         cmd += ' pa.freqmin=%.1f pa.freqmax=%.1f' % (freqrange[0], freqrange[1])
+    if uvlambdamin is not None and uvlambdamin > 0:
+        cmd += ' pa.uvlambdamin=' + str(uvlambdamin)
+    if uvlambdamax is not None:
+        cmd += ' pa.uvlambdamax=' + str(uvlambdamax)
+    if rmrate is not None:
+        cmd += ' pa.rmrate=' + str(rmrate)
     return cmd
 
 
@@ -680,16 +766,19 @@ def mask_model(name, center, radius=None, region=None):
     return float(keep.mean())
 
 
-def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None):
+def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None, settings=None):
     """
     Write the fit results (before the gauge shift) and the gauge offsets to a json file: per MS and,
-    with groupfits, per group.
+    with groupfits, per group. settings (a json-serialisable dict, optional) records how the step ran
+    (model image, channels, model area, solve options), for the report.
     """
     def num(x):
         return None if x is None or not np.isfinite(x) else float(x)
 
     out = {'gauge_psi0_deg': float(np.degrees(gauge[0])), 'gauge_rm': float(gauge[1]),
            'psi0_solint_s': psi0_solint, 'ms': {}, 'groups': {}}
+    if settings:
+        out['settings'] = settings
     for ms, fit in zip(mslist, fits_):
         rm_mean, rm_mean_err = mean_rm(fit)
         entry = {
@@ -702,6 +791,16 @@ def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None):
             'err_scale_psi0': float(fit['err_scale_psi0']),
             'err_scale': [float(x) for x in fit['err_scale']],
             'downweighted': float(fit['downweighted'])}
+        if fit.get('leakage') is not None:
+            entry['leakage'] = [num(x) for x in fit['leakage']]
+        if fit.get('track'):
+            entry.update(rmrate=float(fit['rmrate']),
+                         interval_weight=[float(x) for x in fit['interval_weight']],
+                         contamination=[num(x) for x in fit['contamination']],
+                         contaminated=[bool(x) for x in fit['contaminated']],
+                         rm_own=[num(x) for x in fit['rm_own']],
+                         innovation=[num(x) for x in fit['innovation']],
+                         fallback=bool(np.any(fit['fallback'])))
         if 'psi0_t' in fit:
             entry['psi0_t_deg'] = [num(np.degrees(x)) for x in fit['psi0_t']]
             entry['psi0_err_t_deg'] = [num(np.degrees(x)) for x in fit['psi0_err_t']]
@@ -723,10 +822,43 @@ def summarise(mslist, fits_, gauge, outfile, groupfits=None, psi0_solint=None):
 TIME_LABEL = 'time since the start of the observation (h)'
 
 
-def _plot_hours(times, t0=None):
-    """Hours since t0 (MJD seconds), or since the first time when t0 is None."""
-    times = np.asarray(times, dtype=float)
-    return (times - (times[0] if t0 is None else t0)) / 3600.
+def _plot_times(sums, t0=None):
+    """
+    Centre, and start and end, of every solution interval of a sums file in hours since t0 (MJD seconds;
+    default: the start of the first interval). The edges come from time_edges, else from the spacing.
+    """
+    times = np.asarray(sums['time'], dtype=float)
+    if 'time_edges' in sums.files:
+        edges = np.asarray(sums['time_edges'], dtype=float)
+    else:
+        half = 0.5 * (np.median(np.diff(times)) if len(times) > 1 else 3600.)
+        edges = np.stack([times - half, times + half], axis=1)
+    if t0 is None:
+        t0 = edges.min()
+    return (times - t0) / 3600., (edges - t0) / 3600.
+
+
+def _fit_title(fig, lines, top=0.06, maxsize=11., minsize=6.):
+    """
+    Title lines at the top of the figure, each in the largest font size (up to maxsize) that fits the
+    figure width, so that long MS names are not cut off. top is the margin above them in inches.
+
+    Returns
+    -------
+    float
+        Height (inches) taken by the title, for tight_layout(rect=...).
+    """
+    renderer = fig.canvas.get_renderer()
+    width = 0.97 * fig.get_figwidth() * fig.dpi
+    y = 1. - top / fig.get_figheight()
+    for k, line in enumerate(lines):
+        size = maxsize if k == 0 else maxsize - 2.
+        text = fig.text(0.5, y, line, ha='center', va='top', fontsize=size)
+        while text.get_window_extent(renderer).width > width and size > minsize:
+            size -= 0.5
+            text.set_fontsize(size)
+        y -= 1.35 * size / 72. / fig.get_figheight()
+    return (1. - y) * fig.get_figheight() + 0.05
 
 
 def plot_name(ms):
@@ -738,35 +870,50 @@ def plot_name(ms):
 
 def plot_solutions(sumsfile, fit, gauge, outfile, title='', t0=None):
     """
-    RM(t) and psi0(t) (after the gauge shift) with their errors, and beta at the band edges, of one MS.
-    Time is in hours since t0 (MJD seconds; default: the first time of the MS).
+    RM(t) and psi0(t) corrections (after the gauge shift) with their errors, and the rotation at the band
+    edges, of one MS. Time is in hours since t0 (MJD seconds; default: the start of the first interval);
+    the horizontal bars give the solution intervals.
     """
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = _plot_hours(d['time'], t0)
+    t, tedges = _plot_times(d, t0)
+    xerr = np.abs(np.stack([t - tedges[:, 0], tedges[:, 1] - t]))
     rm = fit['rm'] - gauge[1]
     psi0_t = np.asarray(fit.get('psi0_t', np.full(len(t), fit['psi0'])), dtype=float) - gauge[0]
     psi0_err_t = np.asarray(fit.get('psi0_err_t', np.full(len(t), fit['psi0_err'])), dtype=float)
     psi0_t = np.where(np.isfinite(rm), psi0_t, np.nan)
+    wint = np.asarray(fit.get('interval_weight', np.ones(len(t))), dtype=float)
+    bridged = wint == 0
     fig, ax = plt.subplots(3, 1, figsize=(7, 8), sharex=True)
-    ax[0].errorbar(t, rm, yerr=fit['rm_err'], fmt='o', ms=3)
-    ax[0].set_ylabel('RM (rad m$^{-2}$)')
+    rm_err = np.asarray(fit['rm_err'], dtype=float)
+    line = ax[0].errorbar(t[~bridged], rm[~bridged], xerr=xerr[:, ~bridged], yerr=rm_err[~bridged], fmt='o', ms=3)
+    if np.any(bridged):
+        colour = line[0].get_color()
+        ax[0].errorbar(t[bridged], rm[bridged], xerr=xerr[:, bridged], yerr=rm_err[bridged], fmt='o', ms=4,
+                       mfc='none', color=colour, label='left out, bridged by the RM track')
+        own = np.asarray(fit.get('rm_own', np.full(len(t), np.nan)), dtype=float) - gauge[1]
+        ax[0].plot(t[bridged], own[bridged], 'x', ms=5, color='tab:red', label='interval alone')
+        ax[0].legend(fontsize=8)
+    ax[0].set_ylabel(r'$\Delta$RM (rad m$^{-2}$)')
     ngroup = fit.get('n_ms_group', 1)
-    ax[0].set_title(title + ('  (group of %d MSs)' % ngroup if ngroup > 1 else ''))
-    ax[1].errorbar(t, np.degrees(psi0_t), yerr=np.degrees(psi0_err_t), fmt='o', ms=3)
-    ax[1].set_ylabel(r'$\psi_0$ (deg)')
+    ax[1].errorbar(t, np.degrees(psi0_t), xerr=xerr, yerr=np.degrees(psi0_err_t), fmt='o', ms=3)
+    ax[1].set_ylabel(r'$\Delta\psi_0$ (deg)')
     lam2 = (C_LIGHT / np.array([d['chan_freqs'].min(), d['chan_freqs'].max()])) ** 2
     for l2 in lam2:
-        ax[2].plot(t, np.degrees(psi0_t + rm * l2), 'o', ms=3,
-                   label='%.0f MHz' % (C_LIGHT / np.sqrt(l2) / 1e6))
-    ax[2].set_ylabel('rotation (deg)')
+        ax[2].errorbar(t, np.degrees(psi0_t + rm * l2), xerr=xerr, fmt='o', ms=3,
+                       label='%.0f MHz' % (C_LIGHT / np.sqrt(l2) / 1e6))
+    ax[2].set_ylabel('correction (deg)')
     ax[2].set_xlabel(TIME_LABEL)
+    ax[2].margins(y=0.3)  # room for the legend
     ax[2].legend()
+    pad = 0.02 * max(tedges.max() - tedges.min(), 1e-3)
+    ax[2].set_xlim(tedges.min() - pad, tedges.max() + pad)
     for a in ax:
         a.tick_params(direction='in', top=True, right=True)
-    fig.tight_layout()
+    head = _fit_title(fig, [title] + (['group of %d MSs' % ngroup] if ngroup > 1 else []))
+    fig.tight_layout(rect=(0, 0, 1, 1. - head / fig.get_figheight()))
     fig.savefig(outfile, dpi=100)
     plt.close(fig)
 
@@ -786,7 +933,7 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32, t0=None):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = _plot_hours(d['time'], t0)
+    t, _ = _plot_times(d, t0)
     res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
     glam2 = (C_LIGHT / gfreq) ** 2
     nt = len(t)
@@ -826,11 +973,9 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32, t0=None):
         ax.set_ylabel('rotation (deg)', fontsize=8)
     psi0_text = (r'$\psi_0$ = %.2f$^\circ$' % np.degrees(fit['psi0']) if fit.get('n_psi0', 1) == 1
                  else r'$\psi_0$ per interval')
-    fig.suptitle(title, fontsize=10, y=1. - 0.08 / fig.get_figheight(), va='top')
-    fig.text(0.5, 1. - 0.32 / fig.get_figheight(),
-             'rotation relative to the model per frequency group; open symbols: down-weighted\n'
-             r'red: fit $\psi_0$ + RM $\lambda^2$ (' + psi0_text + ')', ha='center', va='top', fontsize=8.5)
-    fig.tight_layout(rect=(0, 0, 1, 1. - 0.75 / fig.get_figheight()))
+    head = _fit_title(fig, [title, 'rotation relative to the model per frequency group; open symbols: down-weighted',
+                            r'red: fit $\psi_0$ + RM $\lambda^2$ (' + psi0_text + ')'], maxsize=10.5)
+    fig.tight_layout(rect=(0, 0, 1, 1. - head / fig.get_figheight()))
     fig.savefig(outfile, dpi=90)
     plt.close(fig)
 
@@ -838,46 +983,251 @@ def plot_lambda2(sumsfile, fit, outfile, title='', maxpanels=32, t0=None):
 def plot_weights(sumsfile, fit, outfile, title='', t0=None):
     """
     Robust weights per solution interval and frequency group (top) and the angle residual per
-    frequency group, averaged over time with the robust weights (bottom).
+    frequency group, averaged over time with the robust weights (bottom). Both panels share the
+    frequency axis; time is in hours since t0 (MJD seconds; default: the start of the first interval).
     """
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     d = np.load(sumsfile)
-    t = _plot_hours(d['time'], t0)
+    _, tedges = _plot_times(d, t0)
     res, w, gfreq = fit['group_residual'], fit['group_weight'], fit['group_freq']
-    fig, ax = plt.subplots(2, 1, figsize=(8, 6.5), gridspec_kw=dict(height_ratios=(1.3, 1)))
-    dt = np.median(np.diff(t)) if len(t) > 1 else 1.
-    df = np.median(np.diff(gfreq)) if len(gfreq) > 1 else 1.
-    extent = (gfreq[0] / 1e6 - 0.5 * df / 1e6, gfreq[-1] / 1e6 + 0.5 * df / 1e6, t[0] - 0.5 * dt, t[-1] + 0.5 * dt)
+    fmhz = np.asarray(gfreq, dtype=float) / 1e6
+    df = np.median(np.diff(fmhz)) if len(fmhz) > 1 else 1.
+    fedges = np.concatenate([[fmhz[0] - 0.5 * df], 0.5 * (fmhz[1:] + fmhz[:-1]), [fmhz[-1] + 0.5 * df]])
     has_data = (fit['group_info'] > 0) & np.isfinite(fit['rm'])[:, None]
-    show = np.where(has_data, w, np.nan)
-    im = ax[0].imshow(show, aspect='auto', origin='lower', extent=extent, vmin=0, vmax=1, cmap='viridis',
-                      interpolation='nearest')
-    ax[0].set_facecolor('0.85')  # no data
-    fig.colorbar(im, ax=ax[0], label='robust weight')
-    ax[0].set_ylabel(TIME_LABEL)
-    ax[0].set_title(title + '  down-weighted: %.0f%% of the weight' % (100. * fit['downweighted']))
+    show = np.ma.masked_invalid(np.where(has_data, w, np.nan))
+
+    fig = plt.figure(figsize=(8, 6.5))
+    grid = fig.add_gridspec(2, 2, height_ratios=(1.3, 1), width_ratios=(1, 0.03), hspace=0.08, wspace=0.03)
+    top = fig.add_subplot(grid[0, 0])
+    bottom = fig.add_subplot(grid[1, 0], sharex=top)
+    cax = fig.add_subplot(grid[0, 1])
+    top.set_facecolor('0.85')  # no data
+    # one row of cells per interval, from its start to its end (gaps between intervals stay grey)
+    for k in range(show.shape[0]):
+        im = top.pcolormesh(fedges, tedges[k], show[k:k + 1], vmin=0, vmax=1, cmap='viridis', shading='flat')
+    top.set_ylim(tedges.min(), tedges.max())
+    fig.colorbar(im, cax=cax, label='robust weight')
+    top.set_ylabel('time since start (h)')  # the full TIME_LABEL is longer than this panel
+    top.tick_params(labelbottom=False)
+
     ok = np.isfinite(res) & has_data
     for weighted, style, label in ((False, 'o', 'all intervals'), (True, 's', 'robust weights')):
         ww = np.where(ok, w if weighted else 1., 0.)
         z = np.sum(ww * np.exp(2j * np.where(ok, res, 0.)), axis=0)
         mean = np.where(np.abs(z) > 0, np.degrees(0.5 * np.angle(z)), np.nan)
-        ax[1].plot(gfreq / 1e6, mean, style, ms=4, mfc='none' if not weighted else None, label=label)
-    ax[1].axhline(0, color='0.5', lw=0.8)
-    ax[1].set_xlabel('frequency (MHz)')
-    ax[1].set_ylabel('mean residual (deg)')
-    ax[1].legend(fontsize=8)
-    ax[1].set_xlim(extent[0], extent[1])
-    for a in ax:
+        bottom.plot(fmhz, mean, style, ms=4, mfc='none' if not weighted else None, label=label)
+    bottom.axhline(0, color='0.5', lw=0.8)
+    nchan = len(d['freqs'])
+    bottom.set_xlabel('frequency (MHz): %d groups of the robust fit, about %d of the %d channels each'
+                      % (len(fmhz), int(round(nchan / max(len(fmhz), 1))), nchan))
+    bottom.set_ylabel('mean residual (deg)')
+    bottom.legend(fontsize=8)
+    bottom.set_xlim(fedges[0], fedges[-1])
+    for a in (top, bottom):
         _scistyle(a)
-    fig.tight_layout()
-    fig.savefig(outfile, dpi=90)
+    cax.tick_params(direction='in')
+    head = _fit_title(fig, [title, 'down-weighted: %.0f%% of the weight' % (100. * fit['downweighted'])])
+    fig.subplots_adjust(left=0.1, right=0.9, bottom=0.09, top=1. - head / fig.get_figheight())
+    fig.savefig(outfile, dpi=90, bbox_inches='tight', pad_inches=0.1)
+    plt.close(fig)
+
+
+def _time_ranges(t0, t1, mask):
+    """Time ranges (hours) of the runs of True in mask, as text: '0.50-1.50 h, 7.75-8.00 h'."""
+    out, k = [], 0
+    while k < len(mask):
+        if mask[k]:
+            e = k
+            while e + 1 < len(mask) and mask[e + 1]:
+                e += 1
+            out.append('%.2f-%.2f h' % (t0[k], t1[e]))
+            k = e + 1
+        else:
+            k += 1
+    return ', '.join(out)
+
+
+def track_messages(name, sumsfile, fit):
+    """
+    Log lines of the time-resolved fit of one MS (time ranges in hours since the start of the MS): the
+    intervals dominated by a peak of their RM spectrum away from the track, the intervals left out of
+    the fit and bridged by the RM track, a track that fell back to one RM, and the range of the
+    leakage of Stokes I into Q + iU at Faraday depth 0.
+    """
+    lines = []
+    d = np.load(sumsfile)
+    _, tedges = _plot_times(d)
+    rm = np.asarray(fit['rm'], dtype=float)
+    leak = fit.get('leakage')
+    if leak is not None:
+        leak = np.asarray(leak, dtype=float)
+        ok = np.isfinite(leak) & np.isfinite(rm)
+        if np.any(ok):
+            lines.append('polalign: %s leakage of Stokes I into Q+iU at Faraday depth 0: median %.2f%%, highest '
+                         '%.2f%% (%.2f-%.2f h)' % (name, 100. * np.median(leak[ok]), 100. * np.max(leak[ok]),
+                                                   tedges[ok][np.argmax(leak[ok]), 0], tedges[ok][np.argmax(leak[ok]), 1]))
+    if not fit.get('track'):
+        return lines
+    if np.any(fit['fallback']):
+        lines.append('polalign: WARNING %s: the RM track of the intervals does not follow the polarised signal '
+                     'that is coherent over the observation, or all intervals are dominated by something else '
+                     '(for example instrumental leakage): one RM for the whole observation' % name)
+        return lines
+    out = np.isfinite(rm) & (np.asarray(fit['interval_weight'], dtype=float) == 0)
+    bad = np.isfinite(rm) & np.asarray(fit.get('contaminated', np.zeros(len(rm), bool)), dtype=bool)
+    if np.any(bad):
+        lines.append('polalign: %s: %d of %d intervals dominated by a peak of their RM spectrum away from the track '
+                     '(for example instrumental leakage), not used to choose the track, %d of them used in the fit '
+                     'because they agree with the others: %s'
+                     % (name, int(np.sum(bad)), int(np.sum(np.isfinite(rm))), int(np.sum(bad & ~out)),
+                        _time_ranges(tedges[:, 0], tedges[:, 1], bad)))
+    if np.any(out):
+        lines.append('polalign: %s: %d of %d intervals left out of the fit and bridged by the RM track (they '
+                     'disagree with the other intervals): %s'
+                     % (name, int(np.sum(out)), int(np.sum(np.isfinite(rm))),
+                        _time_ranges(tedges[:, 0], tedges[:, 1], out)))
+    return lines
+
+
+def plot_quality(sumsfile, fit, outfile, title='', t0=None):
+    """
+    Diagnostics of the time-resolved fit of one MS against time: the leakage of Stokes I into Q + iU
+    at Faraday depth 0 (when the sums have it), the contamination index (the strongest peak of the RM
+    spectrum away from the track relative to the track; intervals at 1 or above are left out), and the
+    interval weights of the fit. Time is in hours since t0 (MJD seconds; default: the start of the first
+    interval).
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    d = np.load(sumsfile)
+    t, tedges = _plot_times(d, t0)
+    xerr = np.abs(np.stack([t - tedges[:, 0], tedges[:, 1] - t]))
+    has = np.isfinite(np.asarray(fit['rm'], dtype=float))
+    leak = fit.get('leakage')
+    panels = (['leak'] if leak is not None else []) + ['contamination', 'weight']
+    fig, axes = plt.subplots(len(panels), 1, figsize=(7, 2.2 * len(panels) + 1.2), sharex=True, squeeze=False)
+    axes = axes[:, 0]
+    wint = np.asarray(fit['interval_weight'], dtype=float)
+    bridged = has & (wint == 0)
+    bad = has & np.asarray(fit.get('contaminated', np.zeros(len(t), bool)), dtype=bool)
+    for ax, panel in zip(axes, panels):
+        if panel == 'leak':
+            y = 100. * np.asarray(leak, dtype=float)
+            ax.errorbar(t[has], y[has], xerr=xerr[:, has], fmt='o', ms=3)
+            ax.set_ylabel('leakage at\nFaraday depth 0 (%)')
+            ax.set_ylim(bottom=0)
+        elif panel == 'contamination':
+            y = np.asarray(fit['contamination'], dtype=float)
+            ax.errorbar(t[has & ~bad], y[has & ~bad], xerr=xerr[:, has & ~bad], fmt='o', ms=3)
+            if np.any(bad):
+                ax.errorbar(t[bad], y[bad], xerr=xerr[:, bad], fmt='o', ms=4, mfc='none', color='tab:red',
+                            label='significantly above 1: not used to choose the track')
+                ax.legend(fontsize=8)
+            ax.axhline(1., color='tab:red', lw=0.8, ls='--')
+            ax.set_ylabel('strongest other peak /\npeak at the track')
+            ax.set_ylim(bottom=0)
+        else:
+            ax.errorbar(t[has & ~bridged], wint[has & ~bridged], xerr=xerr[:, has & ~bridged], fmt='o', ms=3)
+            if np.any(bridged):
+                ax.errorbar(t[bridged], wint[bridged], xerr=xerr[:, bridged], fmt='o', ms=4, mfc='none',
+                            color='tab:red', label='left out, bridged by the RM track')
+                ax.legend(fontsize=8)
+            ax.set_ylabel('interval weight')
+            ax.set_ylim(-0.05, 1.05)
+        _scistyle(ax)
+    axes[-1].set_xlabel(TIME_LABEL)
+    pad = 0.02 * max(tedges.max() - tedges.min(), 1e-3)
+    axes[-1].set_xlim(tedges.min() - pad, tedges.max() + pad)
+    head = _fit_title(fig, [title, 'time-resolved fit: RM random walk %g rad/m$^2$ per hour' % fit['rmrate']])
+    fig.tight_layout(rect=(0, 0, 1, 1. - head / fig.get_figheight()))
+    fig.savefig(outfile, dpi=100)
+    plt.close(fig)
+
+
+def short_ms_labels(names):
+    """
+    Short labels of MS names for a plot axis: the names without the start and end they all share,
+    cut at '_' or '.' (e.g. the observation IDs of MSs named after one field). Full names when the
+    names do not differ, or when only one name is given.
+    """
+    names = [plot_name(name) for name in names]
+    if len(names) < 2 or len(set(names)) < len(names):
+        return names
+    prefix = os.path.commonprefix(names)
+    suffix = os.path.commonprefix([name[::-1] for name in names])[::-1]
+    cut = max(prefix.rfind('_'), prefix.rfind('.')) + 1  # keep a separator-delimited word whole
+    end = min(i for i in (suffix.find('_'), suffix.find('.'), len(suffix)) if i >= 0)
+    labels = [name[cut:len(name) - (len(suffix) - end)] for name in names]
+    return labels if all(labels) and len(set(labels)) == len(labels) else names
+
+
+def plot_solutions_per_ms(mslist, sumsfiles, fits, gauge, outfile, msgroup=None):
+    """
+    The corrections of all MSs in one plot, with the MSs along the x axis: for runs where every MS has
+    a single solution interval, so that a time axis per MS would show one point. Panels: the RM
+    correction, the angle offset psi0 (after the gauge shift) and the rotation at the band edges.
+    MSs of one group (observation) are next to each other, groups are separated by dashed lines.
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    n = len(mslist)
+    groups = list(msgroup) if msgroup is not None else list(range(n))
+    order = sorted(range(n), key=lambda i: (groups[i], i))
+    labels = short_ms_labels([mslist[i] for i in order])
+    x = np.arange(n)
+    rm, rm_err, psi0, psi0_err, rot_lo, rot_hi, f_lo, f_hi = ([] for _ in range(8))
+    for i in order:
+        fit = fits[i]
+        r = float(np.asarray(fit['rm'], dtype=float)[0]) - gauge[1]
+        p = float(np.asarray(fit.get('psi0_t', [fit['psi0']]), dtype=float)[0]) - gauge[0]
+        freqs = np.load(sumsfiles[i])['chan_freqs']
+        lam2 = (C_LIGHT / np.array([freqs.min(), freqs.max()])) ** 2
+        rm.append(r)
+        rm_err.append(float(np.asarray(fit['rm_err'], dtype=float)[0]))
+        psi0.append(np.degrees(p) if np.isfinite(r) else np.nan)
+        psi0_err.append(np.degrees(float(np.asarray(fit.get('psi0_err_t', [fit['psi0_err']]), dtype=float)[0])))
+        rot_lo.append(np.degrees(p + r * lam2[0]))
+        rot_hi.append(np.degrees(p + r * lam2[1]))
+        f_lo.append(freqs.min() / 1e6)
+        f_hi.append(freqs.max() / 1e6)
+    fig, ax = plt.subplots(3, 1, figsize=(max(6., 1.6 + 0.55 * n), 8), sharex=True)
+    ax[0].errorbar(x, rm, yerr=rm_err, fmt='o', ms=4, capsize=3)
+    ax[0].set_ylabel(r'$\Delta$RM (rad m$^{-2}$)')
+    ax[1].errorbar(x, psi0, yerr=psi0_err, fmt='o', ms=4, capsize=3)
+    ax[1].set_ylabel(r'$\Delta\psi_0$ (deg)')
+    same_band = np.ptp(f_lo) < 0.5 and np.ptp(f_hi) < 0.5
+    ax[2].plot(x, rot_lo, 'o', ms=4, label='%.0f MHz' % f_lo[0] if same_band else 'lowest frequency')
+    ax[2].plot(x, rot_hi, 's', ms=4, label='%.0f MHz' % f_hi[0] if same_band else 'highest frequency')
+    ax[2].set_ylabel('correction (deg)')
+    ax[2].margins(y=0.3)  # room for the legend
+    ax[2].legend(fontsize=9)
+    sorted_groups = [groups[i] for i in order]
+    for k in range(1, n):
+        if sorted_groups[k] != sorted_groups[k - 1]:
+            for a in ax:
+                a.axvline(k - 0.5, color='0.6', ls='--', lw=0.8)
+    for a in ax:
+        a.axhline(0, color='0.8', lw=0.8, zorder=0)
+        a.tick_params(direction='in', top=True, right=True)
+    ax[2].set_xticks(x)
+    rotate = n > 6 or max(len(label) for label in labels) > 12
+    ax[2].set_xticklabels(labels, rotation=30 if rotate else 0, ha='right' if rotate else 'center', fontsize=9)
+    ax[2].set_xlim(-0.5, n - 0.5)
+    ax[2].set_xlabel('measurement set')
+    head = _fit_title(fig, ['polalign corrections per measurement set',
+                            'one solution interval per measurement set; dashed lines separate the observations'
+                            if len(set(groups)) > 1 else 'one solution interval per measurement set'])
+    fig.tight_layout(rect=(0, 0, 1, 1. - head / fig.get_figheight()))
+    fig.savefig(outfile, dpi=100)
     plt.close(fig)
 
 
 def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=None, plotdir=None, msgroup=None,
-                    psi0_solint=None):
+                    psi0_solint=None, overviewfile=None, settings=None, rmrate=None):
     """
     Fit the MSs from the sums of their PolAlign runs per group, fix the common gauge and write the
     h5parms.
@@ -901,6 +1251,14 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
         Group of every MS (observation_groups); None: every MS its own group.
     psi0_solint : float or None, optional
         psi0 interval in seconds; None gives one psi0 per group.
+    overviewfile : str or None, optional
+        Plot file for the corrections of all MSs together (plot_solutions_per_ms), made in place of the
+        per-MS time plots when every MS has a single solution interval. None: always the per-MS plots.
+    settings : dict or None, optional
+        How the step ran, stored in the summary file (see summarise).
+    rmrate : float or None, optional
+        Random-walk prior of the time-resolved fit (rad/m^2 per hour, polalign_fit.fit_joint); None or
+        0: every interval on its own.
 
     Returns
     -------
@@ -910,29 +1268,95 @@ def gauge_and_write(mslist, h5parms, reference='mean', rmmax=10., summaryfile=No
     ref = 'mean' if reference == 'mean' else reference_index(mslist, reference)
     sums = [h5 + '.sums.npz' for h5 in h5parms]
     fits_, gauge, groupfits = align_and_write(sums, h5parms, reference=ref, rmmax=rmmax, direction='[MODEL_DATA]',
-                                              msgroup=msgroup, psi0_solint=psi0_solint)
-    out = summarise(mslist, fits_, gauge, summaryfile, groupfits=groupfits, psi0_solint=psi0_solint) \
-        if summaryfile is not None else None
+                                              msgroup=msgroup, psi0_solint=psi0_solint, rmrate=rmrate)
+    for ms, sumsfile, fit in zip(mslist, sums, fits_):
+        for line in track_messages(plot_name(ms), sumsfile, fit):
+            print(line, flush=True)
+    out = summarise(mslist, fits_, gauge, summaryfile, groupfits=groupfits, psi0_solint=psi0_solint,
+                    settings=settings) if summaryfile is not None else None
     if plotdir is not None:
         # time axis from the start of the observation: the first time of the MSs of each group
         groups = list(msgroup) if msgroup is not None else list(range(len(mslist)))
         tstart = {}
         for g, sumsfile in zip(groups, sums):
-            first = float(np.min(np.load(sumsfile)['time']))
+            data = np.load(sumsfile)
+            first = float(np.min(data['time_edges'] if 'time_edges' in data.files else data['time']))
             tstart[g] = min(tstart.get(g, first), first)
+        # one interval per MS: a time axis per MS would show one point, all MSs in one plot instead
+        per_ms = overviewfile is not None and all(len(np.atleast_1d(fit['rm'])) == 1 for fit in fits_)
+        if per_ms:
+            plot_solutions_per_ms(mslist, sums, fits_, gauge, overviewfile, msgroup=groups)
+        elif overviewfile is not None:
+            Path(overviewfile).unlink(missing_ok=True)
         for ms, sumsfile, fit, g in zip(mslist, sums, fits_, groups):
             plotfile = plotdir(ms)
             name = plot_name(ms)
-            plot_solutions(sumsfile, fit, gauge, plotfile, title=name, t0=tstart[g])
+            if per_ms:
+                Path(plotfile).unlink(missing_ok=True)
+            else:
+                plot_solutions(sumsfile, fit, gauge, plotfile, title=name, t0=tstart[g])
             base = plotfile[:-len('_nolosoto.png')] if plotfile.endswith('_nolosoto.png') else plotfile[:-4]
             plot_lambda2(sumsfile, fit, base + '_lambda2_nolosoto.png', title=name, t0=tstart[g])
             plot_weights(sumsfile, fit, base + '_weights_nolosoto.png', title=name, t0=tstart[g])
+            quality = base + '_quality_nolosoto.png'
+            if fit.get('track') and not per_ms:
+                plot_quality(sumsfile, fit, quality, title=name, t0=tstart[g])
+            else:
+                Path(quality).unlink(missing_ok=True)
     return out
 
 
-def reference_index(mslist, reference):
-    """Index of the reference MS (full path or base name) in mslist."""
+def input_ms_name(ms, inputs):
+    """
+    Base name of the input MS that a working MS was made from.
+
+    The working copies keep the input base name and add to it: '.<suffix>' (.regularised, .copy, .avg,
+    .phaseup, ...) or '_chunk_NNN.ms' (time splits). Of the input names that fit, the longest is taken,
+    so that an input whose name starts with the name of another input is not mistaken for it.
+
+    Parameters
+    ----------
+    ms : str
+        Working MS.
+    inputs : list of str
+        Input MSs (paths or base names).
+
+    Returns
+    -------
+    str or None
+        Base name of the input MS, None when no input name fits.
+    """
+    name = os.path.basename(os.path.normpath(ms))
+    fits = [b for b in (os.path.basename(os.path.normpath(x)) for x in inputs)
+            if name == b or name.startswith(b + '.') or name.startswith(b + '_')]
+    return max(fits, key=len) if fits else None
+
+
+def reference_index(mslist, reference, inputs=None):
+    """
+    Index of the reference MS in mslist.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Working MSs.
+    reference : str
+        The reference MS (full path or base name), as an input MS or as a working MS.
+    inputs : list of str, optional
+        Input MSs of the run, to find the working MSs made from the reference. Default: the
+        reference only.
+
+    Returns
+    -------
+    int
+        Index of the first MS of mslist that is the reference or was made from it.
+    """
+    ref = os.path.basename(os.path.normpath(reference))
     for i, ms in enumerate(mslist):
-        if os.path.normpath(ms) == os.path.normpath(reference) or os.path.basename(os.path.normpath(ms)) == os.path.basename(os.path.normpath(reference)):
+        if os.path.normpath(ms) == os.path.normpath(reference) or os.path.basename(os.path.normpath(ms)) == ref:
+            return i
+    inputs = list(inputs) + [reference] if inputs is not None else [reference]
+    for i, ms in enumerate(mslist):
+        if input_ms_name(ms, inputs) == ref:
             return i
     raise ValueError('--polalign-reference ' + reference + ' is not one of the MSs')

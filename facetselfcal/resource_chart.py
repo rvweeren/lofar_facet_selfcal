@@ -124,6 +124,7 @@ def dp3_workflow_step_kinds(command):
         re.IGNORECASE,
     ):
         step_kinds.append("solve")
+    step_kinds.extend(_python_step_kinds(command_text))
     if re.search(
         r"(?:^|\s)[A-Za-z0-9_]+\.type=applycal(?:\s|$)",
         command_text,
@@ -131,6 +132,38 @@ def dp3_workflow_step_kinds(command):
     ):
         step_kinds.append("apply")
     return list(dict.fromkeys(step_kinds))
+
+
+# PythonDPPP steps that solve for calibration solutions: polalign.py, xfsolve.py and, with
+# mode=solve, blcal.py (which applies its solutions with mode=apply)
+_PYTHON_SOLVE_CLASSES = ("polalign", "xfsolve")
+_PYTHON_SOLVE_OR_APPLY_CLASSES = ("blcal",)
+
+
+def _python_step_kinds(command_text):
+    """Return the workflow step kinds of the PythonDPPP steps in a DP3 command."""
+    kinds = []
+    for name in re.findall(
+        r"(?:^|\s)([A-Za-z0-9_]+)\.type=pythondppp(?:\s|$)", command_text, re.IGNORECASE
+    ):
+        match = re.search(
+            r"(?:^|\s)" + re.escape(name) + r"\.python\.class=([^\s]+)",
+            command_text,
+            re.IGNORECASE,
+        )
+        step_class = match.group(1).casefold() if match else ""
+        if step_class in _PYTHON_SOLVE_CLASSES:
+            kinds.append("solve")
+        elif step_class in _PYTHON_SOLVE_OR_APPLY_CLASSES:
+            mode = re.search(
+                r"(?:^|\s)" + re.escape(name) + r"\.mode=([^\s]+)",
+                command_text,
+                re.IGNORECASE,
+            )
+            kinds.append(
+                "apply" if mode and mode.group(1).casefold() == "apply" else "solve"
+            )
+    return kinds
 
 
 def wsclean_workflow_step_kind(command):

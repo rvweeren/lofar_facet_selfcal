@@ -344,6 +344,7 @@ from submods.solints import (auto_determinesolints, format_nchan,
                              format_solint, per_solve_value, set_default_uvmin, setinitial_solint,
                              tweak_solints, tweak_solints_single)
 from submods.polalign_run import (MODEL_COLUMN as POLALIGN_MODEL_COLUMN, channel_grid as polalign_channel_grid,
+                                  subgrid as polalign_subgrid, predict_model_links as polalign_predict_model_links,
                                   auto_blocker as polalign_auto_blocker, auto_solint as polalign_auto_solint,
                                   h5_polalign, set_h5_polalign, polalign_applied, mark_polalign_applied,
                                   last_cycles_start as polalign_last_cycles_start,
@@ -2204,16 +2205,23 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     for g in sorted(set(msgroup)):
         members = [os.path.basename(ms) for ms, mg in zip(mslist_pa, msgroup) if mg == g]
         terminal_print('polalign: group %d: %s' % (g, ', '.join(members)))
+    # the working MSs carry suffixes (.copy, .avg, .phaseup, ...): find the one made from the reference input MS
+    if args['polalign_reference'] == 'mean':
+        ref, reference = 0, 'mean'
+    else:
+        ref = polalign_reference_index(mslist_pa, args['polalign_reference'], inputs=args['ms'])
+        reference = mslist_pa[ref]
     first = selfcalcycle <= min(soltypecycles_list[soltypenumber][job[0]] for job in jobs)
     if first:  # the MSs of one observation: one frame, so they can be imaged together
-        ref = 0 if args['polalign_reference'] == 'mean' else polalign_reference_index(mslist_pa, args['polalign_reference'])
         imlist = [ms for ms, mg in zip(mslist_pa, msgroup) if mg == msgroup[ref]]
     else:
         imlist = mslist_pa
     datacolumn = 'CORRECTED_DATA' if all(mscolexist(ms, 'CORRECTED_DATA') for ms in imlist) else 'DATA'
-    # model channels, each with channels of every MS (WSClean refuses empty output channels)
+    # model channels shared by all MSs (none without data of any MS); the imaging and each predict use
+    # the part of it that their MSs cover (WSClean refuses an output channel without data)
     divfreqs, nout = polalign_channel_grid(ms_channel_frequencies(mslist_pa), channelsout=args['polalign_channelsout'],
                                            phimax=args['polalign_phimax'])
+    img_divfreqs, img_channels = polalign_subgrid(divfreqs, ms_channel_frequencies(imlist))
     # outside the band of the imaged MSs the predict extrapolates the model: left out of the solve
     freqrange = polalign_model_freqrange(ms_channel_frequencies(imlist))
     modelname = 'polalign/polalign_model_selfcalcycle' + cycle
@@ -2234,15 +2242,16 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
         imsize_pa = polalign_model_imsize(radius, args['pixelscale'], args['imsize'])
     # parallel deconvolution is sized for the Stokes I image: only when it splits the Q/U image
     paralleldeconvolution = args['paralleldeconvolution'] if 2 * args['paralleldeconvolution'] <= imsize_pa else 0
+    rm_deconvolution = polalign_rm_deconvolution_available()
     terminal_print('polalign: Q/U model from ' + ', '.join(imlist) + ' (' + datacolumn + '), '
-                   + str(nout) + ' channels, ' + str(imsize_pa) + ' x ' + str(imsize_pa) + ' pixels'
-                   + (', multiscale' if multiscale else ''))
-    run(polalign_model_imaging_command(imlist, modelname, divfreqs, nout, imsize_pa, args['pixelscale'],
+                   + str(len(img_channels)) + ' of the ' + str(nout) + ' channels, ' + str(imsize_pa) + ' x '
+                   + str(imsize_pa) + ' pixels' + (', multiscale' if multiscale else ''))
+    run(polalign_model_imaging_command(imlist, modelname, img_divfreqs, len(img_channels), imsize_pa, args['pixelscale'],
                                        args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
                                        uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
                                        multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
                                        multiscale_maxscales=maxscales,
-                                       rm_deconvolution=polalign_rm_deconvolution_available(),
+                                       rm_deconvolution=rm_deconvolution,
                                        parallel_deconvolution=paralleldeconvolution,
                                        parallel_gridding=args['parallelgridding']), log=True)
 
@@ -2262,9 +2271,17 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     sisco = args['modelstoragemanager'] is not None and 'sisco' in str(args['modelstoragemanager'])
     storagemanager = 'sisco' if sisco else None
     parmdbs = []
+    predict_channels = {}
     for msnumber, ms, parmdb, solint, nchan, earlier in jobs:
-        run(polalign_predict_command(ms, modelname, divfreqs, nout, ncpu=args['ncpu_max_WSClean'],
+        # the model channels of this MS's band, renumbered from 0 (links), with its own -channels-out
+        linkname = modelname + '_predict'
+        pred_divfreqs, pred_nout = polalign_predict_model_links(modelname, (divfreqs, img_channels),
+                                                               ms_channel_frequencies([ms])[0], linkname)
+        predict_channels[os.path.basename(ms)] = int(pred_nout)
+        run(polalign_predict_command(ms, linkname, pred_divfreqs, pred_nout, ncpu=args['ncpu_max_WSClean'],
                                      storagemanager=storagemanager), log=True)
+        for f in glob.glob(linkname + '-*-model.fits'):
+            os.remove(f)
         if len(earlier) > 0:  # the solutions solved before in this cycle, as DDECal sees MODEL_DATA
             applycal(ms, earlier, msincol=POLALIGN_MODEL_COLUMN, msoutcol=POLALIGN_MODEL_COLUMN, dysco=False,
                      invert=False, modelstoragemanager=storagemanager)
@@ -2272,7 +2289,9 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
             Path(f).unlink(missing_ok=True)
         run(polalign_solve_command(ms, parmdb, int(format_solint(solint, ms)), format_nchan(nchan, ms),
                                    args['polalign_rmmax'], numthreads=args['ncpu_max_DP3solve'],
-                                   freqrange=freqrange), log=True)
+                                   freqrange=freqrange, uvlambdamin=solve_uvmin(ms, soltypenumber),
+                                   uvlambdamax=solve_uvmax(soltypenumber), rmrate=args['polalign_rmrate']),
+            log=True)
         remove_column_ms(ms, POLALIGN_MODEL_COLUMN)
         parmdbs.append(parmdb)
 
@@ -2281,11 +2300,55 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
         return ('solution_plots_' + os.path.basename(ms) + '/polalign' + str(soltypenumber)
                 + '_selfcalcycle' + cycle + '_nolosoto.png')
 
-    summary = polalign_gauge_and_write(mslist_pa, parmdbs, reference=args['polalign_reference'],
-                                       rmmax=args['polalign_rmmax'],
+    # how the step ran, for the report (stored in the summary of the cycle)
+    allfreqs = np.concatenate([np.asarray(f, dtype=float) for f in ms_channel_frequencies(mslist_pa)])
+    widths = np.diff(np.concatenate([[allfreqs.min()], np.asarray(divfreqs, dtype=float), [allfreqs.max()]]))
+
+    def optional_float(value):
+        """A number, a list of numbers or None, as json values (a uv-cut can be given per MS)."""
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple, np.ndarray)):
+            return [optional_float(v) for v in value]
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return str(value)
+
+    settings = {
+        'reference': 'mean' if reference == 'mean' else os.path.basename(reference),
+        'groups_option': str(args['polalign_groups']), 'n_groups': len(set(msgroup)),
+        'first_cycle': bool(first), 'imaged_ms': [os.path.basename(ms) for ms in imlist],
+        'datacolumn': datacolumn,
+        'imsize': int(imsize_pa), 'imsize_option': args['polalign_imsize'] is not None,
+        'pixelscale_arcsec': float(args['pixelscale']),
+        'channels_out': int(nout), 'channelsout_option': args['polalign_channelsout'],
+        'imaged_channels': len(img_channels), 'predict_channels': predict_channels,
+        'phimax': float(args['polalign_phimax']),
+        'channel_width_mhz': [float(widths.min()) / 1e6, float(widths.max()) / 1e6],
+        'band_mhz': [float(allfreqs.min()) / 1e6, float(allfreqs.max()) / 1e6],
+        'fit_band_mhz': [float(freqrange[0]) / 1e6, float(freqrange[1]) / 1e6],
+        'multiscale': bool(multiscale), 'multiscale_maxscales': int(maxscales) if multiscale else None,
+        'rm_deconvolution': bool(rm_deconvolution),
+        'niter': int(args['niter']), 'robust': optional_float(args['robust']),
+        'uvmin_lambda': optional_float(args['uvminim']), 'uvmax_lambda': optional_float(args['uvmaxim']),
+        'radius_deg': optional_float(radius), 'radius_text': radius_text, 'hpbw_deg': float(hpbw),
+        'region': args['polalign_region'], 'kept_fraction': float(kept),
+        'rmmax': float(args['polalign_rmmax']), 'rmrate': float(args['polalign_rmrate']),
+        'psi0_solint': None if args['polalign_psi0_solint'] is None else str(args['polalign_psi0_solint']),
+        'solint': {os.path.basename(job[1]): str(job[3]) for job in jobs},
+        'nchan': {os.path.basename(job[1]): str(job[4]) for job in jobs},
+        'solve_uvmin_lambda': {os.path.basename(job[1]): optional_float(solve_uvmin(job[1], soltypenumber))
+                               for job in jobs},
+        'solve_uvmax_lambda': optional_float(solve_uvmax(soltypenumber)),
+    }
+    summary = polalign_gauge_and_write(mslist_pa, parmdbs, reference=reference,
+                                       rmmax=args['polalign_rmmax'], rmrate=args['polalign_rmrate'],
                                        summaryfile='polalign/polalign_selfcalcycle' + cycle + '.json',
                                        plotdir=plotfile, msgroup=msgroup,
-                                       psi0_solint=polalign_parse_duration(args['polalign_psi0_solint']))
+                                       psi0_solint=polalign_parse_duration(args['polalign_psi0_solint']),
+                                       overviewfile='polalign/polalign' + str(soltypenumber) + '_selfcalcycle'
+                                       + cycle + '_per_ms_nolosoto.png', settings=settings)
     terminal_print('polalign: gauge psi0 %.2f deg, RM %.3f rad/m^2 (subtracted from all MSs)'
                    % (summary['gauge_psi0_deg'], summary['gauge_rm']))
     for ms in mslist_pa:
@@ -6731,7 +6794,7 @@ def main():
     shutil.copy(submodpath + '/blcal.py', '.')
     shutil.copy(submodpath + '/closurechi2.py', '.')
 
-    facetselfcal_version = '24.1.0'
+    facetselfcal_version = '24.3.0'
     print_title(facetselfcal_version)
     _write_html_overview(
         Path.cwd(), status="running", announce_browser=True

@@ -68,6 +68,7 @@ converge when the next cycle no longer changes them beyond their errors.
 | `--polalign-radius` | None | The same radius in degrees. Cannot be combined with `--polalign-radius-hpbw`. |
 | `--polalign-region` | None | DS9 region file; only the Q/U model inside it is kept. |
 | `--polalign-rmmax` | 10 | Search range (rad/m²) of the RM difference between data and model. See [Fit](#fit). |
+| `--polalign-rmrate` | 0.3 | Standard deviation (rad/m² per hour) of the change of the RM between consecutive solution intervals; 0 fits every interval on its own. See [RM track](#rm-track). |
 | `--polalign-phimax` | 100 | Largest \|Faraday depth\| (rad/m²) of the polarised sources the Q/U model represents; sets the number of model channels. See [Model channels](#model-channels). |
 | `--polalign-channelsout` | None | Number of output channels of the Q/U model, instead of the number set by `--polalign-phimax`. See [Number of model channels per band](#number-of-model-channels-per-band). |
 | `--polalign-imsize` | None | Size in pixels of the Q/U model image; None sets it from the model radius. See [Model image size](#model-image-size). |
@@ -79,6 +80,7 @@ Entries of the per-soltype lists for `polalign`:
 | --- | --- |
 | `--solint-list` | Time interval of the RM solutions. See [Solution interval](#solution-interval). |
 | `--nchan-list` | Number of channels combined per cell of the fit. The frequency dependence is always `psi0 + RM lambda^2`. |
+| `--uvmin`, `--uvmax` | uv cut of the solve, as for the other solves (a single value or a per-solve list entry; the telescope default when not set). |
 | `--soltypecycles-list` | First cycle of the `polalign` solve. |
 | `--smoothnessconstraint-list` | Not used. |
 
@@ -291,14 +293,17 @@ Each cycle in which `polalign` is solved processes all MSs together:
 
 The fit maximises the least-squares objective of all visibilities of a group over `psi0` (one per
 group, or one per `psi0` interval) and `RM(t)` (one per solution interval), starting from a grid
-search in RM over ±`--polalign-rmmax`.
+search in RM over ±`--polalign-rmmax`. With more than one solution interval per group the intervals
+are fitted together as one RM track (see [RM track](#rm-track)).
 
 **Search range.** `--polalign-rmmax` sets the range of the starting grid (step `0.1 π / Δλ²`, with
 Δλ² the λ² span of the band); the fit itself is not bounded by it. The default of 10 rad/m² covers
 the differences of the ionospheric RM between observations, which are usually a few rad/m². The RM
 response of the band is about `2√3 / Δλ²` wide: hundreds of rad/m² at GHz frequencies, where the
-range hardly matters, and about 1 rad/m² for LOFAR HBA, where a larger range only adds chances that a
-low-S/N interval starts on a wrong peak. The solve cells (MS channels times the `--nchan-list` entry)
+range hardly matters, and about 1 rad/m² for LOFAR HBA. A wide range contains other peaks of the RM
+spectrum, for example the image of the instrumental leakage near the RM that undoes the ionospheric
+rotation; the RM track keeps the intervals of an observation from jumping to them, so the range
+does not have to be narrowed to exclude them. The solve cells (MS channels times the `--nchan-list` entry)
 must be narrow in λ²: an RM of `π / δλ²` (δλ² the cell width) cannot be told apart from RM 0 across
 regularly spaced cells, and within a cell an RM rotates the angle by `2 RM δλ²`. At low frequencies
 with averaged channels (LOFAR LBA) these limits come within the search range; the run then warns at
@@ -318,6 +323,58 @@ intervals of each `psi0` for `psi0`. The factor (the error scale) is 1 when `psi
 down to the noise; well above 1 means structure in frequency that the model does not describe, which
 then enters the uncertainties.
 
+### RM track
+
+With more than one solution interval per group, `RM(t)` is fitted as one track per group: the
+intervals of all MSs of the group in time order, with gaps between them where the MSs or the data
+have gaps. The fit maximises the likelihood of the visibilities times a random-walk prior on the RM:
+between consecutive intervals the RM changes with standard deviation `--polalign-rmrate` times the
+time between their centres (in hours). This has three effects:
+
+- **Lobes.** With `psi0` shared by the intervals, the RM spectrum of one interval has side lobes every
+  `π / ⟨λ²⟩` (about 0.65 rad/m² for LOFAR HBA, ⟨λ²⟩ the mean λ²) that can be nearly as high as the
+  main lobe. At low S/N a single interval can prefer a side lobe; with the prior a jump of one lobe
+  costs more than such an interval gains, unless its neighbours agree with it.
+- **Noise.** Intervals with little signal borrow from their neighbours; well-determined intervals are
+  hardly changed. The uncertainties are those of the posterior (data and prior).
+- **Other peaks.** A peak of the RM spectrum far from the track (more than 2 resolutions `π / Δλ²`
+  away) is not followed. For every interval the strongest such peak is compared with the spectrum at
+  the track (the *contamination index*, both with `psi0` free). An interval whose index lies
+  significantly (3σ) above 1 is dominated by something other than the model, for example
+  instrumental leakage at low elevation. It is not used to choose the track. After the fit it gets
+  back its full weight if its own RM (the RM that fits it best near the track, with `psi0` fixed)
+  agrees with the track predicted from the other intervals.
+
+The track is started on the grid by the maximum of the joint posterior over all intervals (Viterbi),
+with `psi0` from the sum of all intervals: a contamination whose phase changes in time averages out
+in that sum, while the polarised sources of the model add up. The fit then refines `psi0` and all RMs
+together.
+
+**Interval weights.** Every interval is compared with the prediction of the track from all other
+intervals (forward and backward), in units of its uncertainty. Intervals far from it are
+down-weighted with Tukey's biweight (the same cut-off as the frequency groups, on the robust scatter
+of these differences, at least 1) and the fit is repeated. An interval with zero weight is bridged by
+the prior from its neighbours, also at the start or the end of an observation. This removes, for
+example, an interval with RFI in the whole band.
+
+**Fallback.** When no interval of a track is free of contamination, or the sum of all intervals
+peaks at an RM more than 2 resolutions outside the range of the track, the intervals do not follow
+the polarised signal that is coherent over the observation. The track then gets one RM for the
+whole observation and the log shows a warning.
+
+**`--polalign-rmrate`.** The default of 0.3 rad/m² per hour is well above the usual drift of the
+ionospheric RM between solution intervals of 15 to 60 minutes, so real changes are followed. Larger
+values approach independent intervals; with 0 every interval is fitted on its own (and the
+contamination index and interval weights are not computed). Where the side lobes are far apart in
+RM (higher frequencies, a wide λ² span) the prior only smooths the RM. With one interval per group
+it is not used.
+
+**Leakage.** The solve also measures, per interval, the Stokes I leakage into Q + iU at Faraday
+depth 0 of the corrected data: `|Σ w (P I*)| / Σ w |I|²` with `P = Q + iU`, summed over the cells of
+the interval. It is a diagnostic only. It is not subtracted, and is not used in the fit; leakage
+that varies with time (with elevation, or in a period of poor calibration) often comes with a high
+contamination index.
+
 ## Model channels
 
 The output channels of the Q/U model are equally spaced in λ² over the frequency range of all MSs,
@@ -325,22 +382,31 @@ so MSs with different channel layouts get the same model channels. Their number 
 
     n = ceil(2 * phimax * (lambda^2_max - lambda^2_min))
 
-with `phimax` from `--polalign-phimax`, at most the largest number of channels of one MS (the MS
-channels set the Faraday depths the data themselves represent). In a channel of this width a source
+with `phimax` from `--polalign-phimax`. Each division between model channels is moved to the
+nearest boundary between MS channels (of any of the MSs), and divisions that then coincide are
+dropped. Where these λ² steps are narrower than the MS channels (at low frequencies, or with a large
+`phimax`) every MS channel is a model channel of its own, so the MS channels set the Faraday depths
+the model represents. In a channel of the full width a source
 at Faraday depth `phimax` depolarises by 4%. The width of the model channels does not bias the
 fitted rotation; it lowers the S/N of the solve for sources at larger Faraday depths. The number of
 channels is proportional to the λ² span, so it grows quickly towards low frequencies; at low
 frequencies it is usually set by the number of MS channels.
 
-WSClean needs data of every imaged MS in every output channel, so a channel without data of one MS
-(at the band edges of an MS with a smaller band, or in a gap between bands) is merged with a
-neighbour.
+WSClean refuses an output channel without data, in imaging and in a predict. A model channel needs
+data of one MS only:
+- The imaging uses the model channels that hold channels of the imaged MSs, with the divisions
+  between them. In the first `polalign` cycle these are the channels of one observation.
+- The predict into each MS uses the model channels that hold its own channels, renumbered from 0,
+  with `-channels-out` and the division frequencies of that MS. An MS with a smaller band (for
+  example 100 of the 125 channels of another observation) is predicted with fewer output channels,
+  each with the model of its own frequencies. A model channel that was not imaged (outside the band
+  of the imaged MSs) takes the nearest imaged channel; the solve leaves those frequencies out.
 
 ### Number of model channels per band
 
 The number of channels follows from the frequency range of the MSs alone. For common bands with the
-default `--polalign-phimax 100` (n for `--polalign-phimax 20` in brackets), before the cap at the MS
-channel count and before merging channels without data:
+default `--polalign-phimax 100` (n for `--polalign-phimax 20` in brackets), before the divisions are
+moved to the MS channel boundaries (which can lower n to the number of MS channels):
 
 | Telescope and band | Frequency range (MHz) | λ² span (m²) | n, `phimax` 100 (20) |
 |---|---|---|---|
@@ -453,6 +519,7 @@ polarisation calibrator), that observation is the natural reference.
 | `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_nolosoto.png` | RM(t), `psi0`(t) and the rotation at the band edges. |
 | `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_lambda2_nolosoto.png` | Measured rotation against λ² per interval and frequency group, with the fit; down-weighted groups open. |
 | `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_weights_nolosoto.png` | Robust weights per interval and frequency group, and the mean angle residual per group. |
+| `solution_plots_<ms>/polalign<N>_selfcalcycleNNN_quality_nolosoto.png` | With an RM track: the leakage at Faraday depth 0, the contamination index and the interval weight per interval. |
 
 The json file contains:
 
@@ -466,20 +533,40 @@ The json file contains:
   - the error scales (`err_scale_psi0`, and `err_scale` per interval);
   - the fraction of the weight removed by the robust fit (`downweighted`);
   - the χ² of the fit relative to a free angle per cell;
+  - the leakage at Faraday depth 0 per interval (`leakage`, a fraction);
+  - with an RM track: `rmrate`, and per interval the weight (`interval_weight`), the contamination
+    index (`contamination`) and whether it is significantly above 1 (`contaminated`), the RM of the
+    interval on its own (`rm_own`), its difference from the track predicted by the other intervals
+    in units of its uncertainty (`innovation`), and whether the track fell back to one RM
+    (`fallback`);
 - per group (`groups`): its MSs, `psi0` per `psi0` interval and their mean, and the time-averaged
   RM.
 
-The log shows the groups, `psi0` and the mean RM.
+The log shows the groups, `psi0` and the mean RM; per MS the median and highest leakage, the time
+ranges of contaminated intervals and of intervals left out of the fit, and a warning when a track
+fell back to one RM. In the RM(t) plot, intervals left out of the fit are open symbols, with a red
+cross at their own RM.
+
+To check the alignment independently, compare RM synthesis of the corrected data of the observations
+on the frequency range they all cover. For a source that is not Faraday-thin (several components or
+a gradient within the region), the Faraday depth and angle of the peak depend on the λ² coverage,
+so observations with different bands show different values even when they are aligned. The solve
+compares data and model channel by channel and is not affected.
 
 The HTML report shows these numbers per cycle and the plots of the latest cycle in the section
-*Polarisation-angle alignment* of the calibration page.
+*Polarisation-angle alignment* of the calibration page. Its settings table has an *RM track* row
+with `--polalign-rmrate`, the number of intervals left out of the fit, and the MSs whose track fell
+back to one RM.
 
 ## Limitations
 
 - The rotation is the same for all antennas and directions. Differential Faraday rotation between
   stations and direction-dependent instrumental polarisation are not modelled.
 - Stokes I leakage into Q and U that is left after calibration is not in the model. Where polarised
-  sources are also bright in Stokes I, it adds a small bias.
+  sources are also bright in Stokes I, it adds a small bias. The solve reports it (see
+  [RM track](#rm-track)) but does not correct it.
+- The RM track assumes that the RM changes smoothly between intervals. A change much faster than
+  `--polalign-rmrate` per hour is smoothed; raise `--polalign-rmrate` or use 0 for such data.
 - The solve needs enough polarised flux within the model radius (see
   [Solution interval](#solution-interval)).
 - `psi0` is constant per group, or per `psi0` interval: faster changes of the angle offset are

@@ -1069,6 +1069,8 @@ def check_polalign(args, mslist):
         fail('--polalign-channelsout must be at least 1')
     if args['polalign_phimax'] <= 0:
         fail('--polalign-phimax must be positive')
+    if args.get('polalign_rmrate', 0.) < 0:
+        fail('--polalign-rmrate must be 0 or more')
     if args.get('polalign_imsize') is not None and args['polalign_imsize'] < 1:
         fail('--polalign-imsize must be at least 1')
     check_polalign_cells(args, mslist)
@@ -1084,6 +1086,12 @@ def check_polalign(args, mslist):
             size, ntimes = format_solint(solint, ms, return_ntimes=True)
             nintervals.append(int(math.ceil(ntimes / max(int(size), 1))))
         if changes_nothing(nintervals, [_time_range(ms) for ms in mslist], observation_groups(mslist, groups)):
+            if len(mslist) == 1:
+                fail('soltype polalign would not change the data: only one MS was given (' + mslist[0]
+                     + ') with a single solution interval, and the absolute frame sets its angle offset and RM '
+                     'to zero. Give the MSs of the other observations as well (check that the command line '
+                     'lists all of them), or use a --solint-list entry for polalign shorter than the '
+                     'observation.')
             fail('soltype polalign would not change the data: the MSs form one group (one observation, see '
                  '--polalign-groups) with a single solution interval, and the absolute frame sets the angle '
                  'offset and RM of that group to zero. Use a --solint-list entry for polalign shorter than '
