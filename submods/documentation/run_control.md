@@ -136,6 +136,14 @@ as it is, change it, or use your own. The file also notes:
 A run that was copied to another place (for example to the local disk of a new cluster job) can be
 restarted there in the same way.
 
+**A new run in the same directory.** At its start, a run removes what an earlier run in the
+directory left for the cycles it does again (`--start` and later). This covers images, masks, plots,
+solutions and the summaries the report reads, and the handled `misc/stop` and
+`misc/update_settings` records of those cycles. A run from cycle 0 removes `misc/restart_command.txt`
+as well, and also the records that describe a whole run: the WR-NNLS-CLEAN state, the extract
+records and the solution-settings analysis. A restart from a later cycle writes
+`misc/restart_command.txt` for its start cycle at once. The Measurement Sets of the earlier run stay.
+
 ## Files
 
 | File | Written by | Purpose |

@@ -259,6 +259,11 @@ class NiterCheckTests(unittest.TestCase):
             auto_niter.niter_check(1, [], args, images=['img_001'])
         state = json.loads(Path(auto_niter.STATE_FILE).read_text())
         self.assertEqual(sorted(state['cycles']), ['0', '1'])
+        # the start of a run drops the cycles it replaces at once (the report reads the file)
+        self.assertEqual(auto_niter.drop_cycles(1), 1)
+        self.assertEqual(sorted(auto_niter.read_state()['cycles']), ['0'])
+        self.assertEqual(auto_niter.drop_cycles(0), 1)
+        self.assertEqual(auto_niter.read_state()['cycles'], {})
 
     def test_missing_log(self):
         args = {'imager': 'WSCLEAN', 'imagename': 'img_', 'niter': 1000, 'stack': False}

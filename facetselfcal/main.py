@@ -143,7 +143,7 @@ from submods.run_control import (UPDATE_SETTINGS, apply_stop_request, config_val
                                   settings_config_path, settings_config_text, stop_request_files,
                                   write_restart_command, write_restart_next)
 from submods.auto_niter import (niter_check, wsclean_logfile, update_niter, restart_niter,
-                                restart_settings_check, niter_max)
+                                restart_settings_check, niter_max, drop_cycles as drop_auto_niter_cycles)
 from submods.wsclean_memory import decide_in_memory, in_memory_verified
 from submods.runtime_utils import (_log_machine_info, _run_predict_command,
                                    allocated_cpu_count,
@@ -776,6 +776,27 @@ def _plot_final_image(cycle, args, stackstr, mask, facetregionfile):
     _refresh_html_overview()  # show the new image
 
 
+def _reset_run_control_records(args):
+    """
+    Replace the run-control records of an earlier run in this directory, which the report shows:
+    misc/restart_command.txt (removed on a run from cycle 0, written for the start cycle on a
+    restart) and the handled misc/stop and misc/update_settings requests of the cycles this run
+    replaces (<name>.cycleNNN.<suffix>, NNN >= --start).
+    """
+    command_file = Path('misc') / 'restart_command.txt'
+    try:
+        if args['start'] == 0:
+            command_file.unlink(missing_ok=True)
+        else:
+            write_restart_command(Path.cwd(), sys.argv, args['start'], args['stop'], configpath=args['configpath'])
+    except OSError as exc:
+        logger.warning('Could not update misc/restart_command.txt: %s', exc)
+    for path in list(Path('misc').glob('stop.cycle*.*')) + list(Path('misc').glob('update_settings.cycle*.*')):
+        match = re.search(r'\.cycle(\d+)\.', path.name)
+        if match and int(match.group(1)) >= args['start']:
+            path.unlink(missing_ok=True)
+
+
 def _remove_previous_cycle_products(start_cycle, stop_cycle, imagename,
                                     preserved_inputs=(), remove_best_outputs=False):
     """Remove stale generated products from cycles a run will replace."""
@@ -809,8 +830,31 @@ def _remove_previous_cycle_products(start_cycle, stop_cycle, imagename,
     for preserved_input in preserved_inputs:
         remember_input(preserved_input)
 
+    # records of a whole run (the extract step, the solution-settings analysis), replaced by a run from cycle 0
+    whole_run_records = {"imsize_after_extract.txt", "extracted_ms.txt", "solution_settings.json"}
+
     def cycle_for_product(path, product_kind):
-        if product_kind in ("h5", "solution_plot"):
+        if product_kind == "misc":  # only these files of misc/: the others are state the run keeps
+            if path.parent != Path("misc"):
+                return None
+            match = re.fullmatch(r"wsclean_h5list(\d+)\.npy", path.name)
+            if match:
+                return int(match.group(1))
+            return 0 if path.name in whole_run_records else None
+        if product_kind == "wrnnls":
+            # from cycle 0 everything is replaced (state, region, sources, cycle summary); from a later
+            # cycle only the images and models of the cycles that are redone (the state continues)
+            if start_cycle == 0:
+                return 0
+            name = re.sub(r"^(?:dirty|positive|outer|prev)_", "", path.name)
+            for prefix in image_prefixes:
+                match = re.match(r"^{}(\d+)(?=[-_.]|$)".format(re.escape(prefix)), name, re.IGNORECASE)
+                if prefix and match:
+                    return int(match.group(1))
+            return None
+        if path.parent.name == "solution_settings":  # plots/solution_settings: the analysis of a whole run
+            return 0
+        if product_kind in ("h5", "solution_plot", "cycle_tagged"):
             match = re.search(r"selfcalcycle(\d+)", path.name, re.IGNORECASE)
             if match:
                 return int(match.group(1))
@@ -825,6 +869,9 @@ def _remove_previous_cycle_products(start_cycle, stop_cycle, imagename,
             return None
         if product_kind in ("directions", "facet_regions"):
             match = re.fullmatch(r"(?:directions|facets)_(\d+)\.(?:txt|reg)", path.name, re.IGNORECASE)
+            return int(match.group(1)) if match else None
+        if path.parent.name == "cycle_differences":  # diff_<cycle>_<reference cycle>[-panel].png
+            match = re.match(r"^diff_(\d+)_\d+", path.name)
             return int(match.group(1)) if match else None
         for prefix in image_prefixes:
             if not prefix:
@@ -846,6 +893,12 @@ def _remove_previous_cycle_products(start_cycle, stop_cycle, imagename,
         (Path("errormaps_dd"), "image"),
         (Path("directions"), "directions"),
         (Path("facet_regions"), "facet_regions"),
+        (Path("polalign"), "cycle_tagged"),
+        (Path("treemf"), "cycle_tagged"),
+        (Path("closure_chi2"), "cycle_tagged"),
+        (Path("misc") / "wsclean_logs", "image"),
+        (Path("misc"), "misc"),
+        (Path("wrnnls"), "wrnnls"),
     ]
     product_directories.extend(
         (path, "solution_plot")
@@ -6794,7 +6847,7 @@ def main():
     shutil.copy(submodpath + '/blcal.py', '.')
     shutil.copy(submodpath + '/closurechi2.py', '.')
 
-    facetselfcal_version = '24.3.0'
+    facetselfcal_version = '24.4.0'
     print_title(facetselfcal_version)
     _write_html_overview(
         Path.cwd(), status="running", announce_browser=True
@@ -7006,7 +7059,8 @@ def main():
     # niter, stop, ...); record the settings that will actually be used.
     _write_full_config(args)
     # the effective --stop, for a restart without --stop
-    save_restart_state(Path.cwd(), stop=args['stop'])
+    save_restart_state(Path.cwd(), stop=args['stop'], last_cycle=args['start'] - 1 if args['start'] > 0 else None)
+    _reset_run_control_records(args)
 
     removed_products = _remove_previous_cycle_products(
         args['start'],
@@ -7028,6 +7082,9 @@ def main():
         ),
         remove_best_outputs=args['early_stopping'],
     )
+    # the CLEAN-depth record of the cycles this run replaces (the report shows it)
+    if args['stop'] is not None and args['stop'] > args['start']:
+        drop_auto_niter_cycles(args['start'])
     if removed_products:
         terminal_print(
             'Removed', len(removed_products), 'stale products from cycles',
@@ -7037,6 +7094,8 @@ def main():
             'Removed %d stale generated products from cycles %d and later',
             len(removed_products), args['start']
         )
+        # the overview written at the start still shows them
+        _write_html_overview(Path.cwd(), status="running", quiet=True)
 
     # SET MODEL STORAGE MANAGER
     args['modelstoragemanager'] = set_modelstoragemanager(unique_telescopes(mslist), args)
@@ -8137,8 +8196,8 @@ def _write_html_overview(
             )
         elif quiet:
             return
-        elif cycle is None:
-            terminal_print("Offline HTML overview written to", report_index)
+        elif cycle is None:  # the end of the run
+            terminal_print("\033[1;36mOffline HTML overview written to {}\033[0m".format(report_index))
         else:
             terminal_print(
                 f"Offline HTML overview updated after self-cal cycle {cycle} at",
