@@ -151,7 +151,7 @@ from submods.runtime_utils import (_log_machine_info, _run_predict_command,
                                    _track_resource_step,
                                    set_resource_phase,
                                    _with_run_directory_lock,
-                                   get_resource_monitor, print_title, run,
+                                   get_resource_monitor, print_title, resource_phase, run,
                                    set_logger, set_resource_monitor,
                                    terminal_print)
 
@@ -2215,10 +2215,6 @@ def prepare_DDE(imagebasename, selfcalcycle, mslist,
     return modeldatacolumns, dde_skymodel, solints, smoothness, soltypelist_includedir
 
 
-# this version corrupts the MODEL_DATA column
-# solves and applycal mark themselves; the work around them (model and smoothing steps,
-# merging, flagging and plotting the solutions) shows as solution processing
-@_track_resource_phase("solutions")
 def polalign_hpbw(mslist):
     """Primary-beam HPBW (degrees) for the polalign model radius: the smallest of the MSs, each at its
     central frequency."""
@@ -2299,14 +2295,15 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
     terminal_print('polalign: Q/U model from ' + ', '.join(imlist) + ' (' + datacolumn + '), '
                    + str(len(img_channels)) + ' of the ' + str(nout) + ' channels, ' + str(imsize_pa) + ' x '
                    + str(imsize_pa) + ' pixels' + (', multiscale' if multiscale else ''))
-    run(polalign_model_imaging_command(imlist, modelname, img_divfreqs, len(img_channels), imsize_pa, args['pixelscale'],
-                                       args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
-                                       uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
-                                       multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
-                                       multiscale_maxscales=maxscales,
-                                       rm_deconvolution=rm_deconvolution,
-                                       parallel_deconvolution=paralleldeconvolution,
-                                       parallel_gridding=args['parallelgridding']), log=True)
+    with resource_phase("imaging"):
+        run(polalign_model_imaging_command(imlist, modelname, img_divfreqs, len(img_channels), imsize_pa, args['pixelscale'],
+                                           args['robust'], args['niter'], datacolumn, uvmin=args['uvminim'],
+                                           uvmax=args['uvmaxim'], ncpu=args['ncpu_max_WSClean'],
+                                           multiscale=multiscale, multiscale_bias=args['multiscalescalebias'],
+                                           multiscale_maxscales=maxscales,
+                                           rm_deconvolution=rm_deconvolution,
+                                           parallel_deconvolution=paralleldeconvolution,
+                                           parallel_gridding=args['parallelgridding']), log=True)
 
     with table(mslist_pa[0] + '/FIELD', ack=False) as t:
         phasedir = np.degrees(t.getcol('PHASE_DIR')[0, 0])
@@ -2331,8 +2328,9 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
         pred_divfreqs, pred_nout = polalign_predict_model_links(modelname, (divfreqs, img_channels),
                                                                ms_channel_frequencies([ms])[0], linkname)
         predict_channels[os.path.basename(ms)] = int(pred_nout)
-        run(polalign_predict_command(ms, linkname, pred_divfreqs, pred_nout, ncpu=args['ncpu_max_WSClean'],
-                                     storagemanager=storagemanager), log=True)
+        with resource_phase("predict"):
+            run(polalign_predict_command(ms, linkname, pred_divfreqs, pred_nout, ncpu=args['ncpu_max_WSClean'],
+                                         storagemanager=storagemanager), log=True)
         for f in glob.glob(linkname + '-*-model.fits'):
             os.remove(f)
         if len(earlier) > 0:  # the solutions solved before in this cycle, as DDECal sees MODEL_DATA
@@ -2340,11 +2338,12 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
                      invert=False, modelstoragemanager=storagemanager)
         for f in [parmdb, parmdb + '.sums.npz', parmdb + '.fit.json']:
             Path(f).unlink(missing_ok=True)
-        run(polalign_solve_command(ms, parmdb, int(format_solint(solint, ms)), format_nchan(nchan, ms),
-                                   args['polalign_rmmax'], numthreads=args['ncpu_max_DP3solve'],
-                                   freqrange=freqrange, uvlambdamin=solve_uvmin(ms, soltypenumber),
-                                   uvlambdamax=solve_uvmax(soltypenumber), rmrate=args['polalign_rmrate']),
-            log=True)
+        with resource_phase("solve"):
+            run(polalign_solve_command(ms, parmdb, int(format_solint(solint, ms)), format_nchan(nchan, ms),
+                                       args['polalign_rmmax'], numthreads=args['ncpu_max_DP3solve'],
+                                       freqrange=freqrange, uvlambdamin=solve_uvmin(ms, soltypenumber),
+                                       uvlambdamax=solve_uvmax(soltypenumber), rmrate=args['polalign_rmrate']),
+                log=True)
         remove_column_ms(ms, POLALIGN_MODEL_COLUMN)
         parmdbs.append(parmdb)
 
@@ -2413,6 +2412,10 @@ def polalign_solve(jobs, selfcalcycle, soltypenumber, soltypecycles_list):
                           r['rm_mean'], r['rm_mean_err']))
 
 
+# this version corrupts the MODEL_DATA column
+# solves and applycal mark themselves; the work around them (model and smoothing steps,
+# merging, flagging and plotting the solutions) shows as solution processing
+@_track_resource_phase("solutions")
 def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          soltypecycles_list, smoothnessconstraint_list,
                          smoothnessreffrequency_list, smoothnessspectralexponent_list,

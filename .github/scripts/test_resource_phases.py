@@ -1,6 +1,8 @@
 """Tests for the resource-monitor phases, step labels and phase coverage of the HTML report."""
 
+import ast
 import csv
+import json
 import os
 import sys
 import tempfile
@@ -11,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from facetselfcal.monitor import ResourceMonitor  # noqa: E402
+from facetselfcal import report  # noqa: E402
 from facetselfcal.report_support import read_phase_events  # noqa: E402
 from facetselfcal.resource_chart import (  # noqa: E402
     GAP_WIDTH_PX,
@@ -184,6 +187,183 @@ class TimeAxisGapTests(unittest.TestCase):
         self.assertIn(restart, [s["epoch"] for s in reduced])
         svg = generate_resource_svg(reduced, None, find_resource_gaps(samples))
         self.assertEqual(svg.count("<polyline"), 4)
+
+
+class PhaseMarkingTests(unittest.TestCase):
+    """The phase marks in main.py, read from the source (importing it needs casacore)."""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (Path(__file__).resolve().parents[2] / "facetselfcal" / "main.py").read_text()
+        cls.functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+
+    def test_decorated_functions(self):
+        marked = {}
+        for name, node in self.functions.items():
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call) and \
+                        getattr(decorator.func, "id", None) == "_track_resource_phase":
+                    marked[name] = decorator.args[0].value
+        self.assertEqual(marked.get("calibrateandapplycal"), "solutions")
+        self.assertEqual([name for name in marked if name.startswith("polalign")], [])
+
+    def test_polalign_commands(self):
+        phases = {}
+        for block in ast.walk(self.functions["polalign_solve"]):
+            if not isinstance(block, ast.With):
+                continue
+            call = block.items[0].context_expr
+            if getattr(getattr(call, "func", None), "id", None) != "resource_phase":
+                continue
+            for node in ast.walk(block):
+                if isinstance(node, ast.Call) and str(getattr(node.func, "id", "")).endswith("_command"):
+                    phases[node.func.id] = call.args[0].value
+        self.assertEqual(phases, {"polalign_model_imaging_command": "imaging",
+                                  "polalign_predict_command": "predict",
+                                  "polalign_solve_command": "solve"})
+
+
+class ChartDrawingTests(unittest.TestCase):
+    def setUp(self):
+        self.samples = [{"epoch": 600.0 * index, "cycle": index // 5, "tree_cpu_pct": 10.0,
+                         "tree_rss_gib": 1.0} for index in range(1000)]
+
+    def test_short_phases_in_a_long_run(self):
+        intervals = [{"phase": "imaging", "cycle": 0, "start_epoch": 0.0, "end_epoch": 90000.0},
+                     {"phase": "predict", "cycle": 0, "start_epoch": 90000.0, "end_epoch": 90120.0},
+                     {"phase": "report", "cycle": 0, "start_epoch": 90120.0, "end_epoch": 90125.0}]
+        svg = generate_resource_svg(self.samples, intervals)
+        # two minutes are far below a pixel but keep a bar; a phase without a bar has no row
+        self.assertIn(">Predict<", svg)
+        self.assertIn("Cycle 0 - Predict (2.0m)", svg)
+        self.assertNotIn(">Report<", svg)
+
+    def test_cycle_labels_do_not_overlap(self):
+        svg = generate_resource_svg(self.samples, None)
+        self.assertGreater(svg.count(">Cycle "), 5)
+        self.assertLess(svg.count(">Cycle "), 20)
+
+    def test_svg_height(self):
+        self.assertNotIn('height="auto"', generate_resource_svg(self.samples, None))
+
+
+class WorkflowLogTests(unittest.TestCase):
+    """Workflow steps of the report, from the execution markers in the log."""
+
+    def scan(self, events):
+        lines, minute = [], 0
+
+        def add(message):
+            lines.append("INFO:01/02/2026 {:02d}:{:02d}:00 ---- {}".format(minute // 60, minute % 60, message))
+
+        for number, event in enumerate(events):
+            if isinstance(event, int):
+                add("Starting self-calibration cycle {}".format(event))
+                continue
+            if len(event) == 2:  # a command of a version without markers for it
+                add(event[0])
+                minute += event[1]
+                continue
+            command, minutes, returncode = event
+            marker = {"id": "step{}".format(number), "command": command}
+            add("FACETSELFCAL_DP3_STEP_START " + json.dumps(marker))
+            minute += minutes
+            if returncode is not None:
+                add("FACETSELFCAL_DP3_STEP_END " + json.dumps({"id": marker["id"], "returncode": returncode}))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "logs").mkdir()
+            (Path(directory) / "logs" / "selfcal.log").write_text("\n".join(lines) + "\n")
+            return report._scan_logs(Path(directory))
+
+    @staticmethod
+    def steps(details):
+        return [(step["kind"], step.get("solver"), step.get("runs"), step["duration"], step["outcome"])
+                for step in details if step["kind"] in ("imaging", "predict")]
+
+    def test_wsclean_runs(self):
+        scanned = self.scan([
+            ("wsclean -name cal a.ms", 3, 0), 0,
+            ("wsclean -name img_000 a.ms", 30, 0),
+            ("wsclean -predict -name i0 a.ms", 5, 0),
+            ("wsclean -predict -name i1 a.ms", 7, 1),
+            ("wsclean -predict -name polalign/model a.ms", 2, 0),
+            1, ("wsclean -name img_001 a.ms", 10, None),
+        ])
+        duration = report._format_duration
+        # WSClean before the first cycle belongs to the setup
+        self.assertEqual(self.steps(scanned["setup_step_details"]),
+                         [("imaging", None, 1, duration(180), "completed")])
+        first, second = scanned["cycle_timeline"]
+        self.assertEqual(self.steps(first["step_details"]), [
+            ("imaging", None, 1, duration(1800), "completed"),
+            ("predict", None, 2, duration(720), "failed"),
+            ("predict", "polalign", 1, duration(120), "completed"),
+        ])
+        self.assertEqual(second["step_details"][0]["outcome"], "in-progress")
+        panel = report._workflow_steps_html(first["step_details"])
+        self.assertIn("(2 runs)", panel)
+        self.assertIn("4 steps", report._workflow_steps_summary(first["step_details"]))
+
+    def test_solve_without_marker_ends_at_the_next_wsclean_run(self):
+        solve = ("DP3 msin={}.ms msout= steps=[pa] pa.type=PythonDPPP pa.python.module=polalign "
+                 "pa.python.class=PolAlign pa.h5parm=x.h5")
+        predict = "wsclean -predict -name polalign/model {}.ms"
+        scanned = self.scan([0, (predict.format("a"), 5, 0), (solve.format("a"), 9), (predict.format("b"), 4, 0),
+                             (solve.format("b"), 6), 1])
+        solves = [step for step in scanned["cycle_timeline"][0]["step_details"] if step["kind"] == "solve"]
+        self.assertEqual([step["duration"] for step in solves],
+                         [report._format_duration(540), report._format_duration(360)])
+
+    def test_working_copy_is_the_same_ms(self):
+        steps = [{"ms_key": "/data/a.ms"}, {"ms_key": "/run/a.ms"}, {"ms_key": "/data/b.ms"}, {"ms_key": None}]
+        report._merge_working_copy_keys(steps, Path("/run"))
+        self.assertEqual([step["ms_key"] for step in steps], ["/run/a.ms", "/run/a.ms", "/data/b.ms", None])
+
+
+class PerMsSettingTests(unittest.TestCase):
+    def test_collapse(self):
+        self.assertEqual(report._collapse_per_ms([[4, 4], [4, 4]]), 4)
+        self.assertEqual(report._collapse_per_ms("32sec"), "32sec")
+        value = report._collapse_per_ms([[2, 1], [23, 4]])
+        self.assertEqual(value, "1–23")
+        self.assertEqual(value.detail, "per measurement set: 2, 1, 23, 4")
+        self.assertEqual(report._first_solve_cycle([3, 2]), 2)
+
+    def test_cycle_config(self):
+        config = {"soltype_list": ["scalarphase", "complexgain"], "soltypecycles_list": [[0, 0], [3, 3]],
+                  "solint_list": [[1, 2], [60, 60]], "smoothnessconstraint_list": [[5.0, 5.0], [10.0, 10.0]]}
+        self.assertEqual(len(report._get_cycle_config(config, 0)["soltype"]), 1)
+        self.assertEqual(report._get_cycle_config(config, 3)["solint"], ["1–2", 60])
+        cards = report._solve_chain_html(config, True, 5)
+        self.assertIn("solint 1–2", cards)
+        self.assertIn('title="solint per measurement set: 1, 2"', cards)
+        self.assertIn("from cycle 3", cards)
+
+
+class DataBandTests(unittest.TestCase):
+    @staticmethod
+    def record(start, end, channels):
+        return {"Start frequency (MHz)": start, "End frequency (MHz)": end, "Number of channels": channels}
+
+    def test_band_groups(self):
+        groups = report._band_groups([
+            self.record(900, 1670, 215), self.record(880, 1650, 223), self.record(2000, 2800, 100)])
+        self.assertEqual([len(group["records"]) for group in groups], [2, 1])
+
+    def test_bands_of_a_telescope(self):
+        uhf, lband = self.record(580, 1010, 100), self.record(890, 1670, 100)
+        self.assertEqual(report._telescope_band_text("MeerKAT", [lband]), "L-band")
+        both = report._telescope_band_text("MeerKAT", [lband, uhf])
+        self.assertTrue(both.startswith("UHF") and both.endswith("L-band"), both)
+
+
+class ReportTextTests(unittest.TestCase):
+    def test_texts(self):
+        self.assertEqual(report._ateam_source_text({"source": "VirA", "distance": "16.8 deg"}), "VirA (16.8 deg)")
+        self.assertEqual(report._page_title({"imagename": "fits_images/target_"}, Path("/run")), "target")
+        self.assertEqual(report._page_title({}, Path("/run")), "run")
+        self.assertEqual(report._strip_ms_processing_suffixes("a.ms.regularised.copy"), "a.ms")
 
 
 class PhaseLogTests(unittest.TestCase):

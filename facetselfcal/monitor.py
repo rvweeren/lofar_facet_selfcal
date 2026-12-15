@@ -607,8 +607,8 @@ class ResourceMonitor:
                 )
             )
             phase_text = " - {}".format(html.escape(" \u00b7 ".join(activity_parts))) if activity_parts else ""
-            chart_content += '<p class="resource-live-meta">Cycle {}{} - Updated {}</p>'.format(
-                html.escape(str(sample["cycle"])),
+            chart_content += '<p class="resource-live-meta">{}{} - Updated {}</p>'.format(
+                html.escape("Cycle {}".format(sample["cycle"]) if cycle_started else "Setup"),
                 phase_text,
                 html.escape(sample["timestamp"]),
             )

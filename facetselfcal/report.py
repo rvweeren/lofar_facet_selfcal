@@ -331,6 +331,7 @@ html.run-live .live-pill { display: inline-flex; }
 .data-table tbody th code { overflow-wrap: anywhere; }
 .data-table td { overflow-wrap: break-word; word-break: normal; }
 .data-table td code { overflow-wrap: anywhere; }
+.data-table thead th.numeric { text-align: right; }
 .data-table td.numeric { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 .data-table td.nowrap { white-space: nowrap; }
 .data-table td span.nowrap { white-space: nowrap; }
@@ -616,7 +617,7 @@ def _report_css():
     )
     return _CSS.replace(marker, phase_colors, 1) + """
 .workflow-step-outcome { display: block; font-size: 10px; font-weight: 500; }
-.direction-table .direction-varies { background: var(--blue-pale); }
+.data-table.direction-table tr .direction-varies, .data-table.direction-table tbody tr:nth-child(even) td.direction-varies { background: var(--blue-pale); }
 .section-note { margin: 8px 0 12px; color: var(--muted); font-size: 13px; max-width: 960px; }
 .dircut-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
 .dircut-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
@@ -737,13 +738,13 @@ def _report_css():
 .pa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
 .pa-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 32px; padding: 2px 16px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
 .pa-panel .tmf-heading { margin: 10px 0 2px; }
-.pa-panel .tmf-settings { grid-template-columns: 1fr; }
-.pa-panel .tmf-settings > div { grid-template-columns: 140px 1fr; }
+.pa-panel .tmf-settings { grid-template-columns: minmax(0, 1fr); }
+.pa-panel .tmf-settings > div { grid-template-columns: min(35%, 140px) minmax(0, 1fr); }
 .pa-panel .tmf-settings > div:last-child { border-bottom: none; }
 .pa-sub { display: block; margin-top: 1px; color: var(--muted); font-size: 12px; }
 .pa-meter { display: inline-block; width: 84px; height: 6px; margin-right: 8px; vertical-align: middle; overflow: hidden; background: var(--line-light); border-radius: 3px; }
 .pa-meter > span { display: block; height: 100%; background: var(--teal); border-radius: 3px; }
-.pa-ms code { margin-right: 6px; white-space: nowrap; }
+.pa-ms { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px; }
 .tmf-card > summary code { font-size: 13px; }
 .tmf-card > summary .tmf-solve { margin: 0 8px 0 6px; color: var(--ink); }
 .tmf-card > summary .chip { margin-left: 4px; font-weight: 500; }
@@ -3184,6 +3185,12 @@ def _section(title, content, note=None, section_id=None, live=False):
     )
 
 
+def _page_title(config, run_root):
+    """Image name of the run without the directory and separator facetselfcal adds to it."""
+    name = os.path.basename(str(config.get("imagename") or "")).rstrip("_")
+    return name or run_root.name
+
+
 def _filter_input(target, label="Filter"):
     control_id = "report-filter-" + re.sub(r"[^a-zA-Z0-9_-]", "-", target).strip("-")
     return (
@@ -3886,6 +3893,22 @@ def _normalized_dp3_command(command):
     )
 
 
+def _wsclean_step_record(kind, command, timestamp):
+    record = {
+        "kind": kind,
+        "name": "WSClean {}".format(kind),
+        "timestamp": timestamp,
+        "ms_path": None,
+        "ms_key": None,
+        "ms_name": None,
+        "command": command,
+    }
+    purpose = _wsclean_step_purpose(command)
+    if purpose:
+        record["solver"] = purpose
+    return record
+
+
 def _dp3_workflow_step_record(kind, command, timestamp, run_root):
     ms_path = _ms_path_from_command(command)
     ms_key = _ms_group_key(ms_path, run_root)
@@ -3923,12 +3946,41 @@ def _python_solver_name(command):
     return None
 
 
+def _wsclean_step_purpose(command):
+    """What a WSClean command is for, when it is not the image of the cycle or its predict."""
+    return "polalign" if re.search(r"(?:^|[\s/])polalign/", str(command)) else None
+
+
+def _step_runs(step):
+    """Number of commands behind a workflow step (several for repeated WSClean runs)."""
+    return step.get("runs") or 1
+
+
+def _merge_working_copy_keys(steps, run_root):
+    """Give the steps on an input MS elsewhere the group of its working copy in the run directory."""
+    local, outside = {}, defaultdict(set)
+    for step in steps:
+        key = step.get("ms_key")
+        if not key:
+            continue
+        if Path(key).parent == Path(os.path.normcase(str(run_root))):
+            local[Path(key).name] = key
+        else:
+            outside[Path(key).name].add(key)
+    for step in steps:
+        key = step.get("ms_key")
+        name = Path(key).name if key else None
+        # two inputs with the same name in different directories stay apart
+        if name in local and key != local[name] and len(outside[name]) == 1:
+            step["ms_key"] = local[name]
+
+
 def _workflow_steps_summary(step_details):
     if not step_details:
         return "-"
 
     shared_count = sum(
-        step["kind"] in ("imaging", "predict") for step in step_details
+        _step_runs(step) for step in step_details if step["kind"] in ("imaging", "predict")
     )
     ms_count = len(
         {
@@ -3937,7 +3989,7 @@ def _workflow_steps_summary(step_details):
             if step["kind"] not in ("imaging", "predict")
         }
     )
-    step_count = len(step_details)
+    step_count = sum(_step_runs(step) for step in step_details)
     summary = "{} step{}".format(
         step_count, "" if step_count == 1 else "s"
     )
@@ -4005,7 +4057,7 @@ def _workflow_steps_html(step_details, id_prefix="segment", heading="Workflow st
         aggregate = aggregates.setdefault(
             key, {"step": step, "label": label, "count": 0}
         )
-        aggregate["count"] += 1
+        aggregate["count"] += _step_runs(step)
 
     aggregate_badges = []
     for aggregate in aggregates.values():
@@ -4032,6 +4084,10 @@ def _workflow_steps_html(step_details, id_prefix="segment", heading="Workflow st
             title = "Click to view full command"
             if step.get("shared_command_duration"):
                 title += "; duration is shared by all steps in this DP3 command"
+            runs = _step_runs(step)
+            if runs > 1:
+                label = "{} ({} runs)".format(label, runs)
+                title += "; the command of the first run, the duration is the sum of all runs"
             outcome = step.get("outcome", "unknown")
             outcome_text = ""
             if outcome == "failed":
@@ -4077,10 +4133,11 @@ def _workflow_steps_html(step_details, id_prefix="segment", heading="Workflow st
     ]
     if shared_steps or ms_groups:
         detail_counts = []
+        shared_runs = sum(_step_runs(step) for step in shared_steps)
         if shared_steps:
             detail_counts.append(
                 "{} shared step{}".format(
-                    len(shared_steps), "" if len(shared_steps) == 1 else "s"
+                    shared_runs, "" if shared_runs == 1 else "s"
                 )
             )
         if ms_groups:
@@ -4223,7 +4280,7 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
 
         wsclean_kind = wsclean_workflow_step_kind(command)
         if wsclean_kind is not None:
-            record_wsclean_execution_start(execution_id, command, wsclean_kind)
+            record_wsclean_execution_start(execution_id, command, wsclean_kind, timestamp)
             return
 
         step_kinds = dp3_workflow_step_kinds(command)
@@ -4271,18 +4328,17 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
 
         dp3_execution_steps[execution_id] = execution_steps
 
-    def record_wsclean_execution_start(execution_id, command, kind):
-        # The WSClean step itself comes from the logged command line just
-        # before the marker (compared up to whitespace: main.py logs the
-        # imaging command with one space less than it runs). Outside stack mode a cycle shows one step per
-        # kind, which then carries the outcome of all its WSClean runs; only
-        # the run that created it sets its end time.
-        if current_cycle is None:
-            return
+    def record_wsclean_execution_start(execution_id, command, kind, timestamp):
+        # The WSClean step normally comes from the logged command line just before the marker
+        # (compared up to whitespace: main.py logs the imaging command with one space less than it
+        # runs). Outside stack mode a cycle shows one step per kind and purpose, which counts all
+        # its WSClean runs and carries their outcome and summed duration.
+        destination = cycles[current_cycle]["steps"] if current_cycle is not None else setup_steps
+        purpose = _wsclean_step_purpose(command)
         candidates = [
             candidate
-            for candidate in cycles[current_cycle]["steps"]
-            if candidate["kind"] == kind
+            for candidate in destination
+            if candidate["kind"] == kind and candidate.get("solver") == purpose
         ]
         step = next(
             (
@@ -4293,12 +4349,16 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
             ),
             None,
         )
-        if step is not None:
-            step["execution_id"] = execution_id
-        elif candidates and not stack_mode:
+        if step is None and candidates and not stack_mode:
             step = candidates[0]
-        else:
-            return
+        if step is None:
+            step = _wsclean_step_record(kind, command, timestamp)
+            destination.append(step)
+        if step.get("execution_id") is None:
+            step["execution_id"] = execution_id
+        step["runs"] = step.get("runs", 0) + 1
+        step.setdefault("run_starts", []).append(timestamp)
+        step.setdefault("open_runs", {})[execution_id] = timestamp
         if step.get("outcome") != "failed":
             step["outcome"] = "in-progress"
         dp3_execution_steps[execution_id] = [step]
@@ -4308,7 +4368,12 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
         if not isinstance(execution_id, str) or timestamp is None:
             return
         for step in dp3_execution_steps.get(execution_id, ()):
-            if step.get("execution_id") == execution_id:
+            run_start = step.get("open_runs", {}).pop(execution_id, None)
+            if run_start is not None:
+                step["run_seconds"] = step.get("run_seconds", 0.0) + max(
+                    0.0, (timestamp - run_start).total_seconds()
+                )
+            elif step.get("execution_id") == execution_id:
                 step["end_time"] = timestamp
             if step.get("outcome") == "failed":
                 continue
@@ -4619,18 +4684,11 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                                 stack_mode
                                 or not any(
                                     existing["kind"] == kind
+                                    and existing.get("solver") == _wsclean_step_purpose(command)
                                     for existing in cdata["steps"]
                                 )
                             ):
-                                step = {
-                                    "kind": kind,
-                                    "name": "WSClean {}".format(kind),
-                                    "timestamp": ts_obj,
-                                    "ms_path": None,
-                                    "ms_key": None,
-                                    "ms_name": None,
-                                    "command": command,
-                                }
+                                step = _wsclean_step_record(kind, command, ts_obj)
                                 if stack_identity is not None:
                                     step["stack_id"] = stack_identity[1]
                                     step["stack_label"] = _stack_group_label(
@@ -4648,6 +4706,13 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                                     "ms_name": Path(ms_key).name if ms_key else None,
                                     "command": message,
                                 }
+                            elif (
+                                kind is None
+                                and _python_solver_name(message)
+                                and "solve" in dp3_workflow_step_kinds(message)
+                            ):
+                                # logs of versions without an execution marker for these solvers
+                                step = _dp3_workflow_step_record("solve", message, ts_obj, run_root)
                             elif kind is None and (
                                 "DP3 applycal:" in message
                                 or re.search(r"(?:^|\.)type=applycal\b", message, re.IGNORECASE)
@@ -4674,6 +4739,8 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
 
     def build_step_details(steps, end_time):
         step_details = []
+        # a later run of a repeated WSClean step also ends the step before it
+        run_starts = sorted(start for step in steps for start in step.get("run_starts", ()))
         for s_idx, step in enumerate(steps):
             step_ts = step["timestamp"]
             next_ts = step.get("end_time")
@@ -4687,6 +4754,9 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                     ),
                     None,
                 )
+                next_run = next((start for start in run_starts if start > step_ts), None)
+                if next_run is not None and (next_ts is None or next_run < next_ts):
+                    next_ts = next_run
             if next_ts is None and end_time is not None and end_time > step_ts:
                 next_ts = end_time
             s_dur = (
@@ -4694,8 +4764,18 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                 if next_ts is not None and next_ts >= step_ts
                 else None
             )
+            if step.get("runs"):
+                # WSClean runs with markers: the sum of the runs, an unfinished one up to the end
+                s_dur = step.get("run_seconds", 0.0) + sum(
+                    max(0.0, (end_time - start).total_seconds())
+                    for start in step.get("open_runs", {}).values() if end_time is not None
+                )
             step_details.append({**step, "duration": _format_duration(s_dur)})
         return step_details
+
+    _merge_working_copy_keys(
+        setup_steps + [step for cycle in cycles.values() for step in cycle["steps"]], run_root
+    )
 
     cycle_keys = sorted(cycles.keys())
     for i, ck in enumerate(cycle_keys):
@@ -5192,7 +5272,7 @@ def _log_messages_before(run_root, epochs, slack=5.0):
         return messages
     for line in lines:
         match = _LOG_LINE_PATTERN.match(line)
-        if not match:
+        if not match or match.group(2).startswith("FACETSELFCAL_"):  # markers for the report
             continue
         try:
             epoch = datetime.strptime(match.group(1), "%m/%d/%Y %H:%M:%S").timestamp()
@@ -5459,10 +5539,10 @@ def _render_resource_section(resources, include_chart=True, live_chart_frame=Non
             cycle_table = (
                 '<div class="table-scroll"><table class="data-table"><thead><tr>'
                 '<th scope="col">Cycle</th>'
-                '<th scope="col">Peak RAM</th>'
-                '<th scope="col">Peak CPU</th>'
-                '<th scope="col">Avg CPU</th>'
-                '<th scope="col">Samples</th>'
+                '<th scope="col" class="numeric">Peak RAM</th>'
+                '<th scope="col" class="numeric">Peak CPU</th>'
+                '<th scope="col" class="numeric">Avg CPU</th>'
+                '<th scope="col" class="numeric">Samples</th>'
                 f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             )
 
@@ -5562,20 +5642,61 @@ def _resource_chart_live_iframe(src, title):
     )
 
 
+class _PerMsSetting(str):
+    """Display text of a solve setting with different values per MS; ``detail`` lists them all."""
+
+    detail = ""
+
+
+def _collapse_per_ms(value):
+    """One value for a solve setting that is logged as a list with a value per MS.
+
+    Automatic solution intervals turn every solve setting into such a list. Equal values give
+    that value, different numbers their range, other values the list of distinct values.
+    """
+    if not isinstance(value, (list, tuple)):
+        return value
+    values = _flatten_config_list(value)
+    distinct = list(dict.fromkeys(values))
+    if len(distinct) < 2:
+        return distinct[0] if distinct else None
+    if all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in distinct):
+        text = "{}–{}".format(_summary_number(min(distinct)), _summary_number(max(distinct)))
+    else:
+        text = ", ".join(str(item) for item in distinct[:3])
+        if len(distinct) > 3:
+            text += ", +{} more".format(len(distinct) - 3)
+    result = _PerMsSetting(text)
+    result.detail = "per measurement set: " + ", ".join(str(item) for item in values)
+    return result
+
+
+def _solve_settings(value):
+    """The entries (one per solve, each possibly a list per MS) of a solve setting."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [] if value is None or value == "" else [value]
+
+
+def _first_solve_cycle(bound):
+    """First cycle of a solve from its soltypecycles entry (the lowest of a per-MS list), or None."""
+    starts = [_summary_float(value) for value in _flatten_config_list(bound)]
+    starts = [value for value in starts if value is not None]
+    return min(starts) if starts else None
+
+
 def _get_cycle_config(config, cycle_idx):
-    soltypes = _as_list(config.get("soltype_list"))
+    soltypes = _solve_settings(config.get("soltype_list"))
     soltypecycles = config.get("soltypecycles_list")
-    solints = _as_list(config.get("solint_list"))
-    smoothness = _as_list(config.get("smoothnessconstraint_list"))
+    solints = _solve_settings(config.get("solint_list"))
+    smoothness = _solve_settings(config.get("smoothnessconstraint_list"))
 
     param_indices = []
     if isinstance(soltypecycles, (list, tuple)) and soltypecycles:
         for i, bound in enumerate(soltypecycles):
-            try:
-                if int(bound) <= cycle_idx:
-                    param_indices.append(i)
-            except (ValueError, TypeError):
-                pass
+            start = _first_solve_cycle(bound)
+            if start is not None and start <= cycle_idx:
+                param_indices.append(i)
 
     if not param_indices:
         param_indices = [0]
@@ -5583,7 +5704,9 @@ def _get_cycle_config(config, cycle_idx):
     def values_for_active_types(values):
         if not values:
             return ["-"]
-        return [values[i] if i < len(values) else values[0] for i in param_indices]
+        return [
+            _collapse_per_ms(values[i] if i < len(values) else values[0]) for i in param_indices
+        ]
 
     return {
         "soltype": values_for_active_types(soltypes),
@@ -5593,9 +5716,12 @@ def _get_cycle_config(config, cycle_idx):
 
 
 def _cycle_config_values_html(values, formatter=None):
-    texts = [formatter(value) if formatter else value for value in values]
+    texts = [(value, formatter(value) if formatter else value) for value in values]
     return "<br>".join(
-        '<code title="{0}">{0}</code>'.format(_escape(text)) for text in texts
+        '<code title="{}">{}</code>'.format(
+            _escape(getattr(value, "detail", "") or text), _escape(text)
+        )
+        for value, text in texts
     )
 
 
@@ -5732,12 +5858,12 @@ def _canonical_ms_path(path, run_root):
 
 
 def _strip_ms_copy_avg_suffix(path):
-    return re.sub(r"(?:\.(?:copy|avg))+$", "", str(path), flags=re.IGNORECASE)
+    return re.sub(r"(?:\.(?:copy|avg|regularised))+$", "", str(path), flags=re.IGNORECASE)
 
 
 def _strip_ms_processing_suffixes(path):
     return re.sub(
-        r"(?:\.(?:copy|avg|cut|phaseup))+$", "", str(path), flags=re.IGNORECASE
+        r"(?:\.(?:copy|avg|cut|phaseup|regularised))+$", "", str(path), flags=re.IGNORECASE
     )
 
 
@@ -5757,7 +5883,7 @@ def _ms_plot_name_candidates(ms_paths):
             if name not in names:
                 names.append(name)
             stripped_name = re.sub(
-                r"\.(?:copy|avg|cut|phaseup)$", "", name, flags=re.IGNORECASE
+                r"\.(?:copy|avg|cut|phaseup|regularised)$", "", name, flags=re.IGNORECASE
             )
             if stripped_name == name:
                 break
@@ -6617,6 +6743,48 @@ def _telescope_band(name, start_mhz, end_mhz):
     return ""
 
 
+def _telescope_band_text(name, records):
+    """Band name(s) of the MSs of one telescope: one name when together they fit in one band
+    (also when they are split in frequency), otherwise the bands of the MSs in frequency order."""
+    spans = sorted(
+        (start, end) for start, end in (
+            (_start_freq_mhz(meta), _summary_float(meta.get("End frequency (MHz)"))) for meta in records
+        ) if start is not None and end is not None
+    )
+    if not spans:
+        return _telescope_band(name, None, None)
+    low, high = spans[0][0], max(end for _, end in spans)
+    bands = list(dict.fromkeys(filter(None, (_telescope_band(name, *span) for span in spans))))
+    if len(bands) < 2:
+        return bands[0] if bands else ""
+    for band_low, band_high, band in _TELESCOPE_BANDS.get(_telescope_photo_key(name, low), ()):
+        if low >= 0.98 * band_low and high <= 1.02 * band_high:
+            return band
+    return " / ".join(bands)
+
+
+def _band_groups(records):
+    """Group MS metadata records by band: MSs whose bands overlap by more than half of the
+    narrower one observe the same band."""
+    groups = []
+    for meta in records:
+        start = _start_freq_mhz(meta)
+        end = _summary_float(meta.get("End frequency (MHz)"))
+        for group in groups:
+            low, high = group["band"]
+            if None in (start, end, low, high):
+                same = (start, end) == (low, high)
+            else:
+                overlap = min(end, high) - max(start, low)
+                same = (start, end) == (low, high) or overlap > 0.5 * min(end - start, high - low)
+            if same:
+                group["records"].append(meta)
+                break
+        else:
+            groups.append({"band": (start, end), "records": [meta]})
+    return groups
+
+
 def _telescope_names(config, ms_records):
     """Distinct telescope names of the run: config first, then the logged MS metadata."""
     names = []
@@ -6666,10 +6834,7 @@ def _summary_data_band(config, ms_records, telescope_names):
     for name in telescope_names:
         records = [meta for meta in ms_records
                    if str(meta.get("Telescope") or "").casefold() == name.casefold()]
-        starts = [v for v in (_start_freq_mhz(meta) for meta in records) if v is not None]
-        ends = [v for v in (_summary_float(meta.get("End frequency (MHz)")) for meta in records)
-                if v is not None]
-        band = _telescope_band(name, min(starts) if starts else None, max(ends) if ends else None)
+        band = _telescope_band_text(name, records)
         telescope_parts.append(" ".join(part for part in (name, band) if part))
     if telescope_parts:
         facts.append("<strong>{}</strong>".format(_escape(" + ".join(telescope_parts))))
@@ -6698,9 +6863,7 @@ def _summary_data_band(config, ms_records, telescope_names):
             duration = "{} MS × {}{}".format(len(ms_records), duration, each)
             # MSs that cover the same band are separate stretches of time: their sum is the
             # time on source (MSs split in frequency are not summed)
-            bands = {(round(_start_freq_mhz(meta) or 0), round(
-                _summary_float(meta.get("End frequency (MHz)")) or 0)) for meta in ms_records}
-            if len(bands) == 1 and len(durations) == len(ms_records):
+            if len(_band_groups(ms_records)) == 1 and len(durations) == len(ms_records):
                 total = sum(durations) / scale  # hours
                 duration += " = {:.1f} h".format(total) if total >= 1 else " = {:.0f} min".format(total * 60)
         facts.append(_escape(duration))
@@ -6713,17 +6876,17 @@ def _summary_data_band(config, ms_records, telescope_names):
         facts.append('<span title="integration time">{}</span>'.format(
             _escape(_range_text(integrations, "s"))))
     # channels over the band: MSs covering the same band count once, MSs split in frequency add up
-    channels_by_band = {}
-    for meta in ms_records:
-        nchan = _summary_float(meta.get("Number of channels"))
-        if nchan:
-            band = (round(_start_freq_mhz(meta) or 0, 1),
-                    round(_summary_float(meta.get("End frequency (MHz)")) or 0, 1))
-            channels_by_band[band] = int(nchan)
+    channel_ranges = []
+    for group in _band_groups(ms_records):
+        counts = [int(nchan) for nchan in (
+            _summary_float(meta.get("Number of channels")) for meta in group["records"]) if nchan]
+        if counts:
+            channel_ranges.append((min(counts), max(counts)))
     channel_text = ""
-    if channels_by_band:
+    if channel_ranges:
+        low, high = (sum(counts) for counts in zip(*channel_ranges))
         channel_text = "{} channel{}".format(
-            sum(channels_by_band.values()), "" if sum(channels_by_band.values()) == 1 else "s")
+            high if low == high else "{}–{}".format(low, high), "" if high == 1 else "s")
     if widths:
         channel_text = " × ".join(part for part in (channel_text, _range_text(widths, "kHz")) if part)
     if channel_text:
@@ -6958,14 +7121,17 @@ def _solve_chain_html(config, resolved, last_cycle):
         values = list(values) if isinstance(values, (list, tuple)) else [values]
         if not values:
             return None
-        value = values[index] if index < len(values) else values[0]
-        while isinstance(value, (list, tuple)):  # per-MS lists: the first MS
-            value = value[0] if value else None
-        return value
+        return _collapse_per_ms(values[index] if index < len(values) else values[0])
+
+    def per_ms_title(*settings):
+        details = ["{} {}".format(label, value.detail) for label, value in settings
+                   if isinstance(value, _PerMsSetting)]
+        return ' title="{}"'.format(_escape("; ".join(details))) if details else ""
 
     steps, unused = [], []
     for index, soltype in enumerate(soltypes):
-        start = _summary_float(value_at("soltypecycles_list", index))
+        cycles = _solve_settings(config.get("soltypecycles_list"))
+        start = _first_solve_cycle(cycles[index] if index < len(cycles) else (cycles or [None])[0])
         if start is not None and last_cycle is not None and start > last_cycle:
             unused.append(soltype)
             continue
@@ -6976,7 +7142,9 @@ def _solve_chain_html(config, resolved, last_cycle):
         nchan = value_at("nchan_list", index)
         if _config_is_set(nchan):
             details.append("nchan {}".format(_summary_number(nchan)))
-        smoothness = _summary_float(value_at("smoothnessconstraint_list", index))
+        smoothness = value_at("smoothnessconstraint_list", index)
+        if not isinstance(smoothness, _PerMsSetting):
+            smoothness = _summary_float(smoothness)
         smooth_text = ("smoothness {} MHz".format(_summary_number(smoothness))
                        if smoothness else "no smoothness constraint")
         # per-solve options that change what the solve does
@@ -6995,10 +7163,11 @@ def _solve_chain_html(config, resolved, last_cycle):
         steps.append(
             '<li class="solve-step"><span class="solve-index">{}</span>'
             '<code class="solve-type">{}</code>'
-            '<span class="solve-detail">{}</span><span class="solve-detail">{}</span>'
+            '<span class="solve-detail"{}>{}</span><span class="solve-detail"{}>{}</span>'
             '{}<span class="solve-start">from cycle {}</span></li>'.format(
-                len(steps) + 1, _escape(soltype), _escape(" · ".join(details)),
-                _escape(smooth_text),
+                len(steps) + 1, _escape(soltype),
+                per_ms_title(("solint", solint), ("nchan", nchan)), _escape(" · ".join(details)),
+                per_ms_title(("smoothness", smoothness)), _escape(smooth_text),
                 '<span class="solve-options">{}</span>'.format(options_html) if options else "",
                 _escape(_summary_number(start) if start is not None else "0"),
             )
@@ -7331,7 +7500,7 @@ def _calibration_stage_text(run_root, mode):
 
 
 def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     stack_mode = _stack_enabled(config)
     progression_config = dict(config)
     progression_config.update(logs.get("effective_cycle_config", {}))
@@ -8455,8 +8624,8 @@ def _wrnnls_content(site_dir, run_root, wr):
         if rows:
             blocks.append(
                 '<details><summary>{} ({})</summary><div class="table-scroll"><table class="data-table"><thead><tr>'
-                '<th scope="col">Part</th><th scope="col">RA</th><th scope="col">Dec</th>'
-                '<th scope="col">Peak (Jy/beam)</th></tr></thead><tbody>{}</tbody></table></div></details>'.format(
+                '<th scope="col" class="numeric">Part</th><th scope="col">RA</th><th scope="col">Dec</th>'
+                '<th scope="col" class="numeric">Peak (Jy/beam)</th></tr></thead><tbody>{}</tbody></table></div></details>'.format(
                     "Pieces of the region" if ds9region else "Sources with their own part of the region",
                     len(sources), rows))
 
@@ -8515,10 +8684,10 @@ def _wrnnls_content(site_dir, run_root, wr):
                 _escape(share), _escape(dr)))
     blocks.append(
         '<div class="table-scroll"><table class="data-table"><thead><tr>'
-        '<th scope="col">Cycle</th><th scope="col">Region pixels (this cycle / outer)</th>'
-        '<th scope="col">Region area in beams (this cycle / outer)</th><th scope="col">Parts</th>'
-        '<th scope="col">Positive model flux (MFS)</th><th scope="col">Share of the model flux</th>'
-        '<th scope="col">Dynamic range (image / CLEAN of data minus positive model)</th>'
+        '<th scope="col">Cycle</th><th scope="col" class="numeric">Region pixels (this cycle / outer)</th>'
+        '<th scope="col" class="numeric">Region area in beams (this cycle / outer)</th><th scope="col" class="numeric">Parts</th>'
+        '<th scope="col" class="numeric">Positive model flux (MFS)</th><th scope="col" class="numeric">Share of the model flux</th>'
+        '<th scope="col" class="numeric">Dynamic range (image / CLEAN of data minus positive model)</th>'
         '</tr></thead><tbody>{}</tbody></table></div>'.format("".join(rows)))
 
     chart = _wrnnls_spectrum_chart(cycles[-1])
@@ -8536,7 +8705,7 @@ def _wrnnls_content(site_dir, run_root, wr):
 
 
 def _imaging_page(site_dir, run_root, config, artifacts, logs):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     stack_mode = _stack_enabled(config)
     stack_groups = logs.get("stack_groups", {})
     plots = artifacts.get("all_overview_plots", artifacts["overview_plots"])
@@ -10201,7 +10370,7 @@ def _treemf_section(run_root, site_dir, ms_inputs):
         overview_table = (
             '<div class="table-scroll"><table class="data-table tmf-table"><thead><tr>'
             '<th scope="col">Measurement set</th><th scope="col">Solve</th><th scope="col">Model</th>'
-            '<th scope="col">Solves</th><th scope="col">Latest solve</th><th scope="col">Solved</th>'
+            '<th scope="col" class="numeric">Solves</th><th scope="col">Latest solve</th><th scope="col" class="numeric">Solved</th>'
             '<th scope="col">Details</th></tr></thead><tbody>{}</tbody></table></div>'.format("".join(overview)))
     intro = (
         '<p class="page-intro">The treeMF solves in the parameters that treeMF fits per station, relative to the '
@@ -10246,7 +10415,7 @@ def _treemf_section(run_root, site_dir, ms_inputs):
 
 
 def _calibration_page(site_dir, run_root, config, artifacts):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
     ms_inputs = _as_list(config.get("ms"))
     calibration_sets = artifacts["calibration_sets"]
@@ -10376,8 +10545,10 @@ def _calibration_page(site_dir, run_root, config, artifacts):
                     continue
                 count, direction_cycles = counts[direction]
                 cells.append(
-                    '<td><a href="calibration/{}.html#sort=cycle&amp;filter=dir-{:02d}">{} plots in {} cycles</a></td>'.format(
-                        _escape(all_slug), direction, count, len(direction_cycles)
+                    '<td><a href="calibration/{}.html#sort=cycle&amp;filter=dir-{:02d}">{} in {}</a></td>'.format(
+                        _escape(all_slug), direction,
+                        "{} plot{}".format(count, "" if count == 1 else "s"),
+                        "{} cycle{}".format(len(direction_cycles), "" if len(direction_cycles) == 1 else "s"),
                     )
                 )
             direction_rows.append(
@@ -10908,7 +11079,7 @@ def _bandpass_detail_page(
 
 
 def _bandpass_page(site_dir, run_root, config, artifacts):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
     rows = []
     ms_inputs = _as_list(config.get("ms"))
@@ -11308,8 +11479,8 @@ def _solint_antenna_table(rec, quantity):
         )
     return (
         '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Antenna</th>'
-        '<th scope="col">Distance from centre</th><th scope="col">Noise per solution</th><th scope="col">Noise from</th>'
-        '<th scope="col">Variability within used interval</th><th scope="col">&beta;</th>'
+        '<th scope="col" class="numeric">Distance from centre</th><th scope="col" class="numeric">Noise per solution</th><th scope="col">Noise from</th>'
+        '<th scope="col" class="numeric">Variability within used interval</th><th scope="col" class="numeric">&beta;</th>'
         '<th scope="col">Suggested interval</th><th scope="col">Flags</th></tr></thead><tbody>{}</tbody></table></div>'
     ).format("".join(rows))
 
@@ -11408,8 +11579,8 @@ def _solint_freq_antenna_table(rec, quantity):
         )
     return (
         '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Antenna</th>'
-        '<th scope="col">Noise per channel (unsmoothed)</th><th scope="col">Structure smoothed away (used kernel)</th>'
-        '<th scope="col">&beta;</th><th scope="col">Suggested kernel</th><th scope="col">Re-smoothing check allows up to</th>'
+        '<th scope="col" class="numeric">Noise per channel (unsmoothed)</th><th scope="col" class="numeric">Structure smoothed away (used kernel)</th>'
+        '<th scope="col" class="numeric">&beta;</th><th scope="col">Suggested kernel</th><th scope="col" class="numeric">Re-smoothing check allows up to</th>'
         '<th scope="col">Flags</th></tr></thead><tbody>{}</tbody></table></div>'
     ).format("".join(rows))
 
@@ -11417,7 +11588,7 @@ def _solint_freq_antenna_table(rec, quantity):
 def _solutions_page(site_dir, run_root, config):
     """Solution intervals: data-driven diagnostics of the solution intervals per solve (read-only)."""
     data = getattr(config, "solution_settings", None) or {}
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
     solves = [rec for rec in data.get("solves", []) if isinstance(rec, dict)]
     solves.sort(key=lambda rec: (rec.get("cycle", 0), rec.get("slot", 0)))
@@ -11465,11 +11636,11 @@ def _solutions_page(site_dir, run_root, config):
         "Summary per cycle and solve",
         _filter_input(".solint-row", "Filter (cycle, solve, phase/amplitude)")
         + '<div class="table-scroll"><table class="data-table"><thead><tr>'
-        '<th scope="col">Cycle</th><th scope="col">Solve</th><th scope="col">Quantity</th>'
-        '<th scope="col">Used interval</th><th scope="col">Settings</th>'
-        '<th scope="col">Noise per solution</th><th scope="col">Variability within used interval</th>'
-        '<th scope="col">&beta;</th><th scope="col">Suggested interval</th>'
-        '<th scope="col">Total error used &rarr; suggested</th><th scope="col">Limits</th>'
+        '<th scope="col" class="numeric">Cycle</th><th scope="col">Solve</th><th scope="col">Quantity</th>'
+        '<th scope="col" class="numeric">Used interval</th><th scope="col">Settings</th>'
+        '<th scope="col" class="numeric">Noise per solution</th><th scope="col" class="numeric">Variability within used interval</th>'
+        '<th scope="col" class="numeric">&beta;</th><th scope="col">Suggested interval</th>'
+        '<th scope="col" class="numeric">Total error used &rarr; suggested</th><th scope="col">Limits</th>'
         '<th scope="col">Solution QA (dry run)</th></tr></thead><tbody>{}</tbody></table></div>'.format("".join(rows)),
         "Phase in mrad, amplitude as % (from the log amplitude). Values are medians over the antennas. "
         "'< x' is an upper limit on the noise: the solutions change by more than the noise already between "
@@ -11503,11 +11674,11 @@ def _solutions_page(site_dir, run_root, config):
             "Frequency direction (smoothness kernel)",
             _filter_input(".solint-freq-row", "Filter (cycle, solve, phase/amplitude)")
             + '<div class="table-scroll"><table class="data-table"><thead><tr>'
-            '<th scope="col">Cycle</th><th scope="col">Solve</th><th scope="col">Quantity</th>'
-            '<th scope="col">Used kernel</th><th scope="col">Noise per solution</th>'
-            '<th scope="col">Structure smoothed away</th><th scope="col">&beta;</th>'
-            '<th scope="col">Suggested kernel</th><th scope="col">Re-smoothing check allows up to</th>'
-            '<th scope="col">Total error used &rarr; suggested</th><th scope="col">Limits</th>'
+            '<th scope="col" class="numeric">Cycle</th><th scope="col">Solve</th><th scope="col">Quantity</th>'
+            '<th scope="col" class="numeric">Used kernel</th><th scope="col" class="numeric">Noise per solution</th>'
+            '<th scope="col" class="numeric">Structure smoothed away</th><th scope="col" class="numeric">&beta;</th>'
+            '<th scope="col">Suggested kernel</th><th scope="col" class="numeric">Re-smoothing check allows up to</th>'
+            '<th scope="col" class="numeric">Total error used &rarr; suggested</th><th scope="col">Limits</th>'
             '</tr></thead><tbody>{}</tbody></table></div>'.format("".join(freq_rows))
             + ('<div class="solint-gallery">{}</div>'.format(hist_freq_figs) if hist_freq_figs else ""),
             "The same analysis along frequency: how much the solutions differ between channels, fitted with "
@@ -11531,7 +11702,7 @@ def _solutions_page(site_dir, run_root, config):
         pair_parts.append(
             '<h3>Cycle {} <code>{}</code> (running mean {} removed)</h3><div class="solint-gallery">{}'
             '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Baseline length</th>'
-            '<th scope="col">Pairs</th><th scope="col">Median excess phase scatter</th></tr></thead><tbody>{}'
+            '<th scope="col" class="numeric">Pairs</th><th scope="col" class="numeric">Median excess phase scatter</th></tr></thead><tbody>{}'
             '</tbody></table></div></div>'.format(
                 _escape(rec.get("cycle")), _escape(_solint_solve_label(rec)),
                 _escape(_solint_seconds(sp.get("window_s"))),
@@ -12227,7 +12398,7 @@ def _meerkatcal_flagging_html(flagging):
     return (
         '<details class="pol-details"><summary>Flagged data per stage and measurement set ({})</summary>'
         '<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Stage</th>'
-        '<th scope="col">Measurement set</th><th scope="col">Flagged</th></tr></thead>'
+        '<th scope="col">Measurement set</th><th scope="col" class="numeric">Flagged</th></tr></thead>'
         '<tbody>{}</tbody></table></div></details>'
     ).format(len(rows), "".join(rows))
 
@@ -12306,9 +12477,9 @@ def _leakage_section(report, run_root, data):
         )
     table = (
         '<div class="table-scroll pol-table-scroll"><table class="data-table pol-table"><thead><tr>'
-        '<th scope="col">Antenna</th><th scope="col">Median |d_X| (%)</th>'
-        '<th scope="col">Median |d_Y| (%)</th><th scope="col">Max |d| (%)</th>'
-        '<th scope="col">Flagged channels (%)</th><th scope="col">QA</th>'
+        '<th scope="col">Antenna</th><th scope="col" class="numeric">Median |d_X| (%)</th>'
+        '<th scope="col" class="numeric">Median |d_Y| (%)</th><th scope="col" class="numeric">Max |d| (%)</th>'
+        '<th scope="col" class="numeric">Flagged channels (%)</th><th scope="col">QA</th>'
         '</tr></thead><tbody>{}</tbody></table></div>'
     ).format("".join(rows))
     calibrators = _names_text(leakage.get("calibrators"), "unknown")
@@ -12412,7 +12583,7 @@ def _xf_section(report, run_root, data):
         parts.append(
             '<h3 class="pol-subheading">Per-scan consistency</h3>'
             '<div class="table-scroll"><table class="data-table"><thead><tr>'
-            '<th scope="col">Per-scan solution</th><th scope="col">Median |Δθ| (deg)</th>'
+            '<th scope="col">Per-scan solution</th><th scope="col" class="numeric">Median |Δθ| (deg)</th>'
             '<th scope="col">Status</th><th scope="col">Not constrained by the model (MHz)</th>'
             '</tr></thead><tbody>{}</tbody></table></div>'
             '<p class="bandpass-note">{}</p>'.format(
@@ -12580,11 +12751,11 @@ def _polcheck_section(report, run_root, site_dir, data):
         )
         table = (
             '<div class="table-scroll"><table class="data-table pol-table"><thead><tr>'
-            '<th scope="col">Frequency (MHz)</th><th scope="col">I (Jy)</th>'
-            '<th scope="col">p measured (%)</th><th scope="col">p model (%)</th>'
-            '<th scope="col">EVPA measured (deg)</th><th scope="col">EVPA model (deg)</th>'
-            '<th scope="col">ΔEVPA corrected (deg)</th><th scope="col">ΔEVPA uncorrected (deg)</th>'
-            '<th scope="col">V/I (%)</th>'
+            '<th scope="col" class="numeric">Frequency (MHz)</th><th scope="col" class="numeric">I (Jy)</th>'
+            '<th scope="col" class="numeric">p measured (%)</th><th scope="col" class="numeric">p model (%)</th>'
+            '<th scope="col" class="numeric">EVPA measured (deg)</th><th scope="col" class="numeric">EVPA model (deg)</th>'
+            '<th scope="col" class="numeric">ΔEVPA corrected (deg)</th><th scope="col" class="numeric">ΔEVPA uncorrected (deg)</th>'
+            '<th scope="col" class="numeric">V/I (%)</th>'
             '</tr></thead><tbody>{}</tbody></table></div>'
         ).format(table_rows) if rows else '<p class="empty">No chunk with a significant Stokes I detection.</p>'
         thumbnails = [
@@ -12639,7 +12810,7 @@ def _polcheck_section(report, run_root, site_dir, data):
 
 
 def _polarisation_page(site_dir, run_root, config, artifacts):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
     report = _meerkatcal_report(config) or {}
     data = {}
@@ -12679,8 +12850,15 @@ def _polarisation_page(site_dir, run_root, config, artifacts):
     )
 
 
+def _ateam_source_text(source):
+    if isinstance(source, dict) and source.get("source"):
+        distance = source.get("distance")
+        return "{} ({})".format(source["source"], distance) if distance else str(source["source"])
+    return str(source)
+
+
 def _datasets_page(site_dir, run_root, config, artifacts, logs=None):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     inputs = _as_list(config.get("ms"))
     report_logs = logs or {}
     flagging_stats = report_logs.get("flagging_stats", {})
@@ -13081,7 +13259,7 @@ def _datasets_page(site_dir, run_root, config, artifacts, logs=None):
                 if not ateam_data:
                     ateam_note = '<p class="caption-detail" style="margin-top:6px;">A-team check: No interfering A-team sources within separation threshold.</p>'
                 else:
-                    sources_str = ", ".join(str(s) for s in ateam_data)
+                    sources_str = ", ".join(_ateam_source_text(source) for source in ateam_data)
                     ateam_note = '<p class="caption-detail" style="margin-top:6px; color:var(--amber);">A-team check: Potentially interfering sources: {}</p>'.format(_escape(sources_str))
             except (OSError, ValueError, TypeError) as exc:
                 report_warning("Could not read A-team data {}: {}".format(matched_plots["ateam_json"], exc))
@@ -13659,7 +13837,7 @@ def _effective_pixel_scale(config, logs):
 def _extraction_page(
     site_dir, run_root, config, artifacts, run_started_at, logs
 ):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     option_keys = (
         ("--remove-outside-center", "remove_outside_center"),
         ("--remove-outside-center-region", "remove_outside_center_box"),
@@ -13922,10 +14100,11 @@ def _directions_table_html(directions, previous_positions, catalog):
     headers.extend(_DIRECTION_FIELD_LABELS[key] for key in present_fields)
     if has_flux:
         headers.extend(["Apparent flux", "Total flux"])
+    varying_labels = {_DIRECTION_FIELD_LABELS[key] for key in varying}
     header_html = "".join(
         '<th scope="col"{}>{}</th>'.format(
-            ' class="direction-varies" title="Differs between directions"'
-            if label in {_DIRECTION_FIELD_LABELS[key] for key in varying} else "",
+            ' class="direction-varies" title="Differs between directions"' if label in varying_labels
+            else ' class="numeric"' if label in ("Apparent flux", "Total flux") else "",
             _escape(label),
         )
         for label in headers
@@ -14438,7 +14617,7 @@ def _direction_cutouts_html(site_dir, manifest_path, directions, first_seen):
 
 
 def _directions_page(site_dir, run_root, config, artifacts):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
     sections = []
 
@@ -14656,7 +14835,7 @@ def _directions_page(site_dir, run_root, config, artifacts):
 
 
 def _run_details_page(site_dir, run_root, config, artifacts, logs, command_record, status, error):
-    title = str(config.get("imagename") or run_root.name)
+    title = _page_title(config, run_root)
     file_links = []
     relatives = ["full_config.txt", "logs/selfcal.log", "logs/resource_usage.csv", "logs/resource_phases.csv"]
     if command_record and command_record["source"] == "file":

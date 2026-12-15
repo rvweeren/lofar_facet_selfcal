@@ -49,7 +49,12 @@ _SEQUENTIAL_PHASES = (
     "prepare", "imaging", "predict", "solve", "applycal", "solutions", "analysis", "report",
 )
 _PHASE_ROW_SPACING = 20
+# A narrower bar is drawn at this width when its phase lasted MIN_WIDENED_PHASE_SECONDS or more:
+# in a run of days a pixel is many minutes. Shorter ones (moments between two steps) are left out.
 _MIN_PHASE_BAR_WIDTH = 2.0
+MIN_WIDENED_PHASE_SECONDS = 60.0
+# cycle labels closer together than this (pixels) overlap: the later one is left out
+CYCLE_LABEL_SPACING_PX = 48.0
 # A stretch without resource samples (a stopped run and its restart) longer than both of these
 # is drawn as a break of GAP_WIDTH_PX pixels in the time axis
 GAP_MIN_SECONDS = 600.0
@@ -556,6 +561,22 @@ def downsample_resource_samples(samples, point_limit=300):
     return [samples[index] for index in sorted(indices)]
 
 
+def _phase_bar_pieces(axis, start_epoch, end_epoch):
+    """The (x, width) of a phase bar between the gaps of the time axis; empty when it is too short."""
+    pieces = []
+    for segment_start, segment_end in axis.segments():
+        start, end = max(segment_start, start_epoch), min(segment_end, end_epoch)
+        bar_x, bar_right = axis.x(start), axis.x(end)
+        width = bar_right - bar_x
+        if end <= start or (
+            width < _MIN_PHASE_BAR_WIDTH and end_epoch - start_epoch < MIN_WIDENED_PHASE_SECONDS
+        ):
+            continue
+        width = max(width, _MIN_PHASE_BAR_WIDTH)
+        pieces.append((min(bar_x, axis.x0 + axis.width - width), width))
+    return pieces
+
+
 def generate_resource_svg(samples, phase_intervals=None, gaps=None):
     """Render an inline SVG graph of process CPU and RAM usage over time.
 
@@ -569,21 +590,9 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
         gaps = find_resource_gaps(samples)
     width = 960
     phase_intervals = _normalized_phase_intervals(phase_intervals)
-    present_phases = {
-        phase for phase, _start_epoch, _end_epoch, _interval in phase_intervals
-    }
-    visible_phases = [
-        phase for phase in RESOURCE_PHASE_STYLES if phase in present_phases
-    ]
-    show_activity = bool(visible_phases)
-    phase_row_count = len(visible_phases)
-    height = 294 + phase_row_count * _PHASE_ROW_SPACING if show_activity else 280
-    pad_l = 100 if show_activity else 65
+    pad_l = 100 if phase_intervals else 65
     pad_r = 110
-    pad_t = 30
-    pad_b = 64 + phase_row_count * _PHASE_ROW_SPACING if show_activity else 40
     plot_w = width - pad_l - pad_r
-    plot_h = height - pad_t - pad_b
 
     plot_epochs = [float(sample["epoch"]) for sample in samples]
     for _phase, start_epoch, end_epoch, _interval in phase_intervals:
@@ -594,6 +603,25 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
     if t_max <= t_min:
         t_max = t_min + 1.0
 
+    axis = _BrokenTimeAxis(t_min, t_max, gaps, pad_l, plot_w)
+    mx = axis.x
+    # rows only for phases with a bar to draw
+    phase_bars = [
+        (phase, start_epoch, end_epoch, interval, _phase_bar_pieces(axis, start_epoch, end_epoch))
+        for phase, start_epoch, end_epoch, interval in phase_intervals
+    ]
+    phase_bars = [bar for bar in phase_bars if bar[-1]]
+    present_phases = {bar[0] for bar in phase_bars}
+    visible_phases = [
+        phase for phase in RESOURCE_PHASE_STYLES if phase in present_phases
+    ]
+    show_activity = bool(visible_phases)
+    phase_row_count = len(visible_phases)
+    height = 294 + phase_row_count * _PHASE_ROW_SPACING if show_activity else 280
+    pad_t = 30
+    pad_b = 64 + phase_row_count * _PHASE_ROW_SPACING if show_activity else 40
+    plot_h = height - pad_t - pad_b
+
     max_cpu = max(s["tree_cpu_pct"] for s in samples)
     max_ram = max(s["tree_rss_gib"] for s in samples)
 
@@ -602,9 +630,6 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
 
     ram_y_max = max(1.0, max_ram * 1.15)
     ram_y_max = math.ceil(ram_y_max * 2.0) / 2.0 if ram_y_max <= 10.0 else math.ceil(ram_y_max / 5.0) * 5.0
-
-    axis = _BrokenTimeAxis(t_min, t_max, gaps, pad_l, plot_w)
-    mx = axis.x
 
     def my_cpu(val):
         return pad_t + plot_h - (max(0.0, val) / cpu_y_max) * plot_h
@@ -617,7 +642,7 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
         aria_label += " and workflow phases"
     aria_label += " over time"
     svg_parts = [
-        f'<svg viewBox="0 0 {width} {height}" width="100%" height="auto" preserveAspectRatio="xMidYMid meet" role="img" aria-label="{aria_label}">'
+        f'<svg viewBox="0 0 {width} {height}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="{aria_label}">'
     ]
 
     for i in range(5):
@@ -702,21 +727,9 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
                 f'<text x="8" y="{row_y + 10}" fill="{color}" font-size="11" font-weight="600" font-family="system-ui, sans-serif">{label}</text>'
             )
 
-        for phase, start_epoch, end_epoch, interval in phase_intervals:
-            if end_epoch < t_min or start_epoch > t_max:
-                continue
-
+        for phase, start_epoch, end_epoch, interval, pieces in phase_bars:
             label, color = RESOURCE_PHASE_STYLES[phase]
             row_y = phase_row_y[phase]
-            # the parts of the bar between the gaps of the time axis
-            pieces = []
-            for segment_start, segment_end in axis.segments():
-                bar_x = mx(max(segment_start, start_epoch))
-                bar_right = mx(min(segment_end, end_epoch))
-                if bar_right - bar_x >= _MIN_PHASE_BAR_WIDTH:
-                    pieces.append((bar_x, min(plot_w - (bar_x - pad_l), bar_right - bar_x)))
-            if not pieces:
-                continue
             duration = max(0.0, end_epoch - start_epoch)
             if duration < 60:
                 duration_label = f"{duration:.0f}s"
@@ -735,6 +748,7 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
                 )
 
     prev_cycle = None
+    last_label_x = None
     for sample in samples:
         cycle = sample["cycle"]
         if prev_cycle is not None and cycle != prev_cycle:
@@ -743,9 +757,11 @@ def generate_resource_svg(samples, phase_intervals=None, gaps=None):
             svg_parts.append(
                 f'<line x1="{x_line:.1f}" y1="{pad_t}" x2="{x_line:.1f}" y2="{separator_bottom}" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4,4" />'
             )
-            svg_parts.append(
-                f'<text x="{x_line + 4:.1f}" y="{pad_t + 12}" fill="var(--ink-secondary)" font-size="10" font-weight="600" font-family="system-ui, sans-serif">Cycle {_escape(str(cycle))}</text>'
-            )
+            if last_label_x is None or x_line - last_label_x >= CYCLE_LABEL_SPACING_PX:
+                last_label_x = x_line
+                svg_parts.append(
+                    f'<text x="{x_line + 4:.1f}" y="{pad_t + 12}" fill="var(--ink-secondary)" font-size="10" font-weight="600" font-family="system-ui, sans-serif">Cycle {_escape(str(cycle))}</text>'
+                )
         prev_cycle = cycle
 
     # the curves stop at each gap of the time axis
@@ -774,7 +790,9 @@ _RESOURCE_CHART_BROWSER_JS = r"""
     var LIVE_STALE_SECONDS = 300;
     var RAM_COLOR = PHASE_STYLES.imaging.color;
     var PHASE_ROW_SPACING = 20;
-    var MIN_PHASE_BAR_WIDTH = 2;
+    var MIN_PHASE_BAR_WIDTH = __MIN_PHASE_BAR_WIDTH__;
+    var MIN_WIDENED_PHASE_SECONDS = __MIN_WIDENED_PHASE_SECONDS__;
+    var CYCLE_LABEL_SPACING_PX = __CYCLE_LABEL_SPACING_PX__;
     var GAP_MIN_SECONDS = __GAP_MIN_SECONDS__;
     var GAP_MIN_FRACTION = __GAP_MIN_FRACTION__;
     var GAP_WIDTH_PX = __GAP_WIDTH_PX__;
@@ -924,6 +942,26 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         );
     }
 
+    // the [x, width] of a phase bar between the gaps of the time axis, as _phase_bar_pieces
+    function phaseBarPieces(axis, interval, plotRight) {
+        var pieces = [];
+        axis.segments().forEach(function (segment) {
+            var start = Math.max(segment[0], interval.start_epoch);
+            var end = Math.min(segment[1], interval.end_epoch);
+            var barX = axis.x(start);
+            var barWidth = axis.x(end) - barX;
+            if (end <= start || (
+                barWidth < MIN_PHASE_BAR_WIDTH &&
+                interval.end_epoch - interval.start_epoch < MIN_WIDENED_PHASE_SECONDS
+            )) {
+                return;
+            }
+            barWidth = Math.max(barWidth, MIN_PHASE_BAR_WIDTH);
+            pieces.push([Math.min(barX, plotRight - barWidth), barWidth]);
+        });
+        return pieces;
+    }
+
     function renderSvg(target, inputSamples, inputIntervals, inputGaps) {
         var samples = (Array.isArray(inputSamples) ? inputSamples : []).filter(
             function (sample) {
@@ -942,23 +980,10 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         }
 
         var intervals = normalizeIntervals(inputIntervals);
-        var visiblePhases = Object.keys(PHASE_STYLES).filter(function (phase) {
-            return intervals.some(function (interval) {
-                return interval.phase === phase;
-            });
-        });
-        var showActivity = visiblePhases.length > 0;
-        var phaseRowCount = visiblePhases.length;
         var width = 960;
-        var height = showActivity ? 294 + phaseRowCount * PHASE_ROW_SPACING : 280;
-        var padLeft = showActivity ? 100 : 65;
+        var padLeft = intervals.length ? 100 : 65;
         var padRight = 110;
-        var padTop = 30;
-        var padBottom = showActivity
-            ? 64 + phaseRowCount * PHASE_ROW_SPACING
-            : 40;
         var plotWidth = width - padLeft - padRight;
-        var plotHeight = height - padTop - padBottom;
         var timeMin = Infinity;
         var timeMax = -Infinity;
         var maxCpu = -Infinity;
@@ -984,16 +1009,35 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         });
         if (timeMax <= timeMin) timeMax = timeMin + 1;
 
+        var axis = brokenTimeAxis(
+            timeMin, timeMax, Array.isArray(inputGaps) ? inputGaps : findGaps(samples), padLeft, plotWidth
+        );
+        var mapX = axis.x;
+        // rows only for phases with a bar to draw
+        intervals.forEach(function (interval) {
+            interval.pieces = phaseBarPieces(axis, interval, padLeft + plotWidth);
+        });
+        intervals = intervals.filter(function (interval) { return interval.pieces.length; });
+        var visiblePhases = Object.keys(PHASE_STYLES).filter(function (phase) {
+            return intervals.some(function (interval) {
+                return interval.phase === phase;
+            });
+        });
+        var showActivity = visiblePhases.length > 0;
+        var phaseRowCount = visiblePhases.length;
+        var height = showActivity ? 294 + phaseRowCount * PHASE_ROW_SPACING : 280;
+        var padTop = 30;
+        var padBottom = showActivity
+            ? 64 + phaseRowCount * PHASE_ROW_SPACING
+            : 40;
+        var plotHeight = height - padTop - padBottom;
+
         var cpuMax = Math.max(100, maxCpu * 1.15);
         cpuMax = Math.ceil(cpuMax / 50) * 50;
         var ramMax = Math.max(1, maxRam * 1.15);
         ramMax = ramMax <= 10
             ? Math.ceil(ramMax * 2) / 2
             : Math.ceil(ramMax / 5) * 5;
-        var axis = brokenTimeAxis(
-            timeMin, timeMax, Array.isArray(inputGaps) ? inputGaps : findGaps(samples), padLeft, plotWidth
-        );
-        var mapX = axis.x;
         var mapCpuY = function (value) {
             return padTop + plotHeight - (Math.max(0, value) / cpuMax) * plotHeight;
         };
@@ -1003,7 +1047,6 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         var svg = document.createElementNS(SVG_NS, "svg");
         svg.setAttribute("viewBox", "0 0 " + width + " " + height);
         svg.setAttribute("width", "100%");
-        svg.setAttribute("height", "auto");
         svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
         svg.setAttribute("role", "img");
         svg.setAttribute(
@@ -1176,23 +1219,6 @@ _RESOURCE_CHART_BROWSER_JS = r"""
             );
         });
         intervals.forEach(function (interval) {
-            if (
-                !Object.prototype.hasOwnProperty.call(phaseRowY, interval.phase) ||
-                interval.end_epoch < timeMin ||
-                interval.start_epoch > timeMax
-            ) {
-                return;
-            }
-            // the parts of the bar between the gaps of the time axis
-            var pieces = [];
-            axis.segments().forEach(function (segment) {
-                var barX = mapX(Math.max(segment[0], interval.start_epoch));
-                var barRight = mapX(Math.min(segment[1], interval.end_epoch));
-                if (barRight - barX >= MIN_PHASE_BAR_WIDTH) {
-                    pieces.push([barX, Math.min(plotWidth - (barX - padLeft), barRight - barX)]);
-                }
-            });
-            if (!pieces.length) return;
             var duration = Math.max(0, interval.end_epoch - interval.start_epoch);
             var durationLabel = duration < 60
                 ? duration.toFixed(0) + "s"
@@ -1211,7 +1237,7 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                 " (" +
                 durationLabel +
                 ")";
-            pieces.forEach(function (piece) {
+            interval.pieces.forEach(function (piece) {
                 var bar = addElement(
                     svg,
                     "rect",
@@ -1229,6 +1255,7 @@ _RESOURCE_CHART_BROWSER_JS = r"""
         });
 
         var hasPreviousCycle = false;
+        var lastLabelX = -Infinity;
         var previousCycle;
         samples.forEach(function (sample) {
             var cycle = sample.cycle;
@@ -1246,19 +1273,22 @@ _RESOURCE_CHART_BROWSER_JS = r"""
                     "stroke-width": 1.5,
                     "stroke-dasharray": "4,4"
                 });
-                addElement(
-                    svg,
-                    "text",
-                    {
-                        x: separatorX + 4,
-                        y: padTop + 12,
-                        fill: "var(--ink-secondary)",
-                        "font-size": 10,
-                        "font-weight": 600,
-                        "font-family": "system-ui, sans-serif"
-                    },
-                    "Cycle " + cycle
-                );
+                if (separatorX - lastLabelX >= CYCLE_LABEL_SPACING_PX) {
+                    lastLabelX = separatorX;
+                    addElement(
+                        svg,
+                        "text",
+                        {
+                            x: separatorX + 4,
+                            y: padTop + 12,
+                            fill: "var(--ink-secondary)",
+                            "font-size": 10,
+                            "font-weight": 600,
+                            "font-family": "system-ui, sans-serif"
+                        },
+                        "Cycle " + cycle
+                    );
+                }
             }
             previousCycle = cycle;
             hasPreviousCycle = true;
@@ -1523,6 +1553,9 @@ def resource_chart_browser_js():
         "__GAP_WIDTH_PX__": repr(float(GAP_WIDTH_PX)),
         "__GAP_STYLE__": json.dumps(GAP_STYLE, separators=(",", ":")),
         "__GAP_HATCH_SPACING_PX__": repr(float(GAP_HATCH_SPACING_PX)),
+        "__MIN_PHASE_BAR_WIDTH__": repr(float(_MIN_PHASE_BAR_WIDTH)),
+        "__MIN_WIDENED_PHASE_SECONDS__": repr(float(MIN_WIDENED_PHASE_SECONDS)),
+        "__CYCLE_LABEL_SPACING_PX__": repr(float(CYCLE_LABEL_SPACING_PX)),
     }
     for placeholder, value in replacements.items():
         browser_js = browser_js.replace(placeholder, value)
