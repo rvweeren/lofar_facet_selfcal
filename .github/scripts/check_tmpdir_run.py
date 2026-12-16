@@ -56,8 +56,12 @@ def check(run_dir, tmpdir, input_ms, digest_file):
         errors.append('working MSs in the run directory: ' + ', '.join(map(str, in_run_dir)))
 
     in_tmpdir = find_ms(tmpdir)
-    if str(tmpdir / input_ms.name) not in map(str, in_tmpdir):
+    # the working copy: <ms>.copy made by the backup step, or a full copy <ms> when it was needed
+    copies = [name for name in (input_ms.name, input_ms.name + '.copy') if str(tmpdir / name) in map(str, in_tmpdir)]
+    if not copies:
         errors.append('no copy of ' + input_ms.name + ' in --tmpdir, found: ' + ', '.join(map(str, in_tmpdir)))
+    if len(copies) == 2:
+        errors.append('both a full copy and the backup copy of ' + input_ms.name + ' in --tmpdir')
 
     commands = executed_wsclean_commands(run_dir / 'logs' / 'selfcal.log')
     if not commands:

@@ -7,11 +7,12 @@ import os
 import re
 import shutil
 import sys
+import time
 
 import numpy as np
 from casacore.tables import table, taql  # type: ignore
 
-from submods.runtime_utils import run, terminal_print, work_path
+from submods.runtime_utils import get_tmpdir, in_tmpdir, run, terminal_print, work_path
 from submods.split_irregular_timeaxis import regularise_ms, split_ms, time_baseline_grid
 from submods.telescopes import telescope_of, unique_telescopes
 
@@ -830,6 +831,18 @@ def fix_variable_reference_pointing(mslist):
         )
 
 
+def changes_ms_in_place(ms):
+    """True if a fix run on the input MSs before the backup copy can change ``ms``."""
+    if telescope_of(ms) != 'LOFAR':  # fix_GMRT_weights, fix_interval_mismatch
+        return True
+    with table(ms + '::FIELD', ack=False) as t:  # fix_variable_reference_pointing
+        if 'VarRefCol' in t.getcolkeywords('PHASE_DIR').get('MEASINFO', {}):
+            return True
+    with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:  # fix_decreasing_frequencies
+        chan_freqs = [t.getcell('CHAN_FREQ', row) for row in range(t.nrows())]
+    return any(len(f) > 1 and f[-1] < f[0] for f in chan_freqs)
+
+
 def is_two_pol_ms(ms):
     """
     Determines if a Measurement Set (MS) contains only two polarisation correlations
@@ -1183,6 +1196,8 @@ def remove_flagged_data_startend(mslist):
 
         if (goodstartid != 0) or (goodendid != len(alltimes)):
             msout = ms + '.cut'
+            if get_tmpdir() is not None and not in_tmpdir(ms):
+                msout = work_path(os.path.basename(msout))
             if os.path.isdir(msout):
                 shutil.rmtree(msout, ignore_errors=True)
                 time.sleep(2)  # wait a bit to make sure the directory is removed
