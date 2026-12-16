@@ -112,7 +112,6 @@ def _save_best(mergedh5: list,
     source_id = _parse_source_id(mergedh5[0]) + "_"
     dst_h5 = f'h5_solutions/best_{source_id}solutions.h5'
     best_image = f'fits_images/best_{images[cycle].split("/")[-1]}'
-    best_skymodel = f'fits_images/best_{skymodels[cycle].split("/")[-1]}'
     if cycle == 0:
         print(f'Best cycle 0 (no solutions applied): scalar phases 0 and amplitudes 1 --> {dst_h5}')
         make_scalar_identity_h5(template_h5, dst_h5)
@@ -120,7 +119,15 @@ def _save_best(mergedh5: list,
         print(f'Best cycle {cycle}: {mergedh5[cycle - 1]} --> {dst_h5}')
         shutil.copy(mergedh5[cycle - 1], dst_h5)
     shutil.copy(images[cycle], best_image)
-    shutil.copy(skymodels[cycle], best_skymodel)
+
+    # the skymodel of the same image (WSClean does not write one for every configuration)
+    image_prefix = os.path.basename(images[cycle]).split('-MFS')[0] + '-sources'
+    skymodel = next((sm for sm in skymodels if os.path.basename(sm).startswith(image_prefix)), None)
+    if skymodel is None:
+        print(f'ERROR: early stopping found no skymodel of {images[cycle]}, so no best_ skymodel is saved. '
+              'WSClean writes a source list only with --fitspectralpol > 0 and without full-pol imaging.')
+    else:
+        shutil.copy(skymodel, f'fits_images/best_{os.path.basename(skymodel)}')
 
 
 def _best_image_cycle(rms, minmax) -> int:

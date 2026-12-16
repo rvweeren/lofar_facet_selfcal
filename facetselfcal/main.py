@@ -7601,6 +7601,12 @@ def main():
     h5s = []
     if args['early_stopping']:
         h5s += glob.glob('h5_solutions/best_*solutions.h5')
+        if not h5s:
+            reason = ('it is not yet developed for multiple input MeasurementSets' if len(mslist) > 1
+                      else 'see the early-stopping messages above')
+            message = 'ERROR: --early-stopping saved no best_ solutions and image: ' + reason
+            terminal_print(message)
+            logger.error(message)
     else:
         h5s += [f for ms in mslist for f in glob.glob('h5_solutions/merged_*selfcalcycle???_' + os.path.basename(ms) + '.h5')]
     # Write config file to merged h5parms
