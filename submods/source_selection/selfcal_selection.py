@@ -524,17 +524,19 @@ def make_figure(vals1=None, vals2=None, label1=None, label2=None, plotname=None,
 def get_images_solutions(image_dir=".", solution_dir='.'):
     """ Get already obtained images and solutions """
 
-    images = glob(f"{image_dir}/*MFS-I-image.fits")
+    def selfcal_products(pattern):
+        # skip the 1.2arcsectaper and full-pol (--makeimage-fullpol) images and the copies of the best cycle
+        return sorted(f for f in glob(f"{image_dir}/{pattern}")
+                      if 'arcsectaper' not in f and 'fullpol' not in f
+                      and not Path(f).name.startswith('best_'))
+
+    images = selfcal_products("*MFS-I-image.fits")
     if len(images) == 0:
-        images = glob(f"{image_dir}/*MFS-image.fits")
+        images = selfcal_products("*MFS-image.fits")
 
-    skymodels = glob(f"{image_dir}/*sources-pb.txt")
+    skymodels = selfcal_products("*sources-pb.txt")
     if len(skymodels) == 0:
-        skymodels = glob(f"{image_dir}/*sources.txt")
-
-    # Remove 1.2arcsectaper if in list
-    images = sorted([im for im in images if 'arcsectaper' not in im])
-    skymodels = sorted([im for im in skymodels if 'arcsectaper' not in im])
+        skymodels = selfcal_products("*sources.txt")
 
     # Ensure taking linear solutions
     solutions = sorted([h5 for h5 in glob(f'{solution_dir}/merged_selfcal*.h5') if 'linearfulljones' in h5])

@@ -131,7 +131,7 @@ from submods.h5_helpers.split_h5 import split_multidir
 from submods.h5_helpers.update_sources import (update_sourcedir_h5_dde,
                                                update_sourcedirname_h5_dde)
 from submods.h5_merger import merge_h5
-from submods.source_selection.early_stopping import early_stopping
+from submods.source_selection.early_stopping import early_stopping, save_best_after_divergence
 from submods.source_selection.phasediff_output import GetSolint
 from submods.source_selection.phasediff_output import \
     generate_csv as generate_phasediff_csv
@@ -7517,7 +7517,24 @@ def main():
         # UPDATE FITSPECTRALPOL
         args['fitspectralpol'] = update_fitspectralpol(args)
 
+        # CHANGE THE NUMBER OF CYCLES IF REQUESTED (misc/stop in the run or mirror directory)
+        requested_stop, request_messages = apply_stop_request(Path.cwd(), i, args['stop'], mirror=_HTML_MIRROR)
+        for level, message in request_messages:
+            terminal_print(('WARNING: ' if level == 'warning' else '') + message)
+            getattr(logger, level)(message)
+        if requested_stop is not None:
+            stop_fixed_by_request = True
+            if requested_stop != args['stop']:
+                # a request that ends the run before the planned last cycle: "stopped on request"
+                if requested_stop < args['stop'] and i >= requested_stop - 1:
+                    _STOP_REQUEST_CYCLE = i
+                args['stop'] = requested_stop
+                # the per-cycle (auto-)mask thresholds cover args['stop'] + 1 cycles
+                maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
+                _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
+
         # Get additional diagnostics and/or early-stopping --> in particular useful for calibrator selection and automation
+        # (after the stop request, so the best outputs are also saved when the run ends early on request)
         stop_for_early_stopping = False
         if args['early_stopping'] and len(mslist)>1:
             logger.info("WARNING: --early-stopping not yet developed for multiple input MeasurementSets.\nSkipping early-stopping evaluation.")
@@ -7534,21 +7551,6 @@ def main():
                                                      skymodels=skymodels,
                                                      mergedh5=mergedh5)
 
-        # CHANGE THE NUMBER OF CYCLES IF REQUESTED (misc/stop in the run or mirror directory)
-        requested_stop, request_messages = apply_stop_request(Path.cwd(), i, args['stop'], mirror=_HTML_MIRROR)
-        for level, message in request_messages:
-            terminal_print(('WARNING: ' if level == 'warning' else '') + message)
-            getattr(logger, level)(message)
-        if requested_stop is not None:
-            stop_fixed_by_request = True
-            if requested_stop != args['stop']:
-                # a request that ends the run before the planned last cycle: "stopped on request"
-                if requested_stop < args['stop'] and i >= requested_stop - 1:
-                    _STOP_REQUEST_CYCLE = i
-                args['stop'] = requested_stop
-                # the per-cycle (auto-)mask thresholds cover args['stop'] + 1 cycles
-                maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
-                _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
         # CHANGE SETTINGS IF REQUESTED (misc/update_settings): continue with the next cycle in a new process
         settings_restart = _settings_update(i, stopping=stop_for_early_stopping or i >= args['stop'] - 1)
 
@@ -7586,6 +7588,11 @@ def main():
             and fullpol_cycle != i and i != 0):
         make_fullpol_image(mslistim, i + 1, '', fitsmask,
                            automaskthreshold_selfcalcycle[i], multiscale, wsclean_h5list, facetregionfile)
+
+    # with early stopping, keep the solutions that made the best image when the calibration diverged
+    if args['early_stopping'] and stop_for_noise_divergence and len(mslist) == 1:
+        images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
+        save_best_after_divergence(images, skymodels, mergedh5, best_cycle)
 
     # Collect h5 files
     h5s = []
