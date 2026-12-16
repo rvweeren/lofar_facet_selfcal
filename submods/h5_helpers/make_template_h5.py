@@ -1,8 +1,14 @@
 import tables
 import os
+import shutil
 import numpy as np
 from argparse import ArgumentParser
 import ast
+
+try:
+    from .h5_compression import compress_h5parm
+except ImportError:
+    from h5_compression import compress_h5parm
 
 
 class Template:
@@ -82,6 +88,56 @@ class Template:
         os.system(f'h5repack {self.name_out} {self.name_out.replace(".tmp", "")} && rm {self.name_out}')
 
         return self
+
+
+def make_scalar_identity_h5(template_h5: str, out_h5: str) -> None:
+    """
+    Write a scalar h5parm with one direction, phases 0 and amplitudes 1, on the time, frequency and
+    antenna axes of template_h5 (as h5_helpers/make_template_h5.py).
+    """
+    tmp_h5 = out_h5 + '.tmp'
+    shutil.copy(template_h5, tmp_h5)
+    with tables.open_file(tmp_h5, 'r+') as h5:
+        for solset in [h5.root._f_get_child(name) for name in h5.root._v_groups]:
+            soltabs = {name: solset._f_get_child(name) for name in solset._v_groups}
+            if not soltabs:
+                continue
+            template = next((st for name, st in soltabs.items() if name.startswith('phase')),
+                            next(iter(soltabs.values())))
+
+            # one direction: the first source of the template
+            source = solset._f_get_child('source')
+            first_source = source.read(0, 1)
+            source_title = source.title
+            source._f_remove()
+            h5.create_table(solset, 'source', first_source, title=source_title)
+
+            # scalar axes (no polarization) of the template, with one direction
+            val = template._f_get_child('val')
+            axes = val.attrs['AXES']
+            axes = (axes.decode('utf8') if isinstance(axes, bytes) else axes).split(',')
+            axes = [axis for axis in axes if axis != 'pol']
+            axis_values = {axis: (first_source['name'] if axis == 'dir' else template._f_get_child(axis)[:])
+                           for axis in axes}
+            shape = [len(axis_values[axis]) for axis in axes]
+            val_dtype = val.dtype
+            weight_dtype = template._f_get_child('weight').dtype
+
+            for st in soltabs.values():
+                st._f_remove(recursive=True)
+            for name, soltype, value in (('phase000', 'phase', 0.), ('amplitude000', 'amplitude', 1.)):
+                st = h5.create_group(solset, name, title=soltype)
+                for axis in axes:
+                    h5.create_array(st, axis, obj=axis_values[axis])
+                for array, data in (('val', np.full(shape, value, dtype=val_dtype)),
+                                    ('weight', np.ones(shape, dtype=weight_dtype))):
+                    h5.create_array(st, array, obj=data)
+                    st._f_get_child(array).attrs['AXES'] = ','.join(axes).encode('utf8')
+
+    # copy to a new file to drop the space of the removed solutions (as h5repack), then compress
+    tables.copy_file(tmp_h5, out_h5, overwrite=True)
+    os.remove(tmp_h5)
+    compress_h5parm(out_h5)
 
 
 def parse_float_list(string):
