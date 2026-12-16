@@ -288,6 +288,11 @@ jobs:
             exit 1
           fi
 
+      - name: Run --early-stopping with facetselfcal
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_early_stopping.py
+
       - name: Run self-calibration with config file
         run: |
           run_directory="$(mktemp -d "$RUNNER_TEMP/facetselfcal.XXXXXX")"
