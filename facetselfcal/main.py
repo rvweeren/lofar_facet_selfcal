@@ -131,7 +131,7 @@ from submods.h5_helpers.split_h5 import split_multidir
 from submods.h5_helpers.update_sources import (update_sourcedir_h5_dde,
                                                update_sourcedirname_h5_dde)
 from submods.h5_merger import merge_h5
-from submods.source_selection.early_stopping import early_stopping
+from submods.source_selection.early_stopping import early_stopping, save_best_after_divergence
 from submods.source_selection.phasediff_output import GetSolint
 from submods.source_selection.phasediff_output import \
     generate_csv as generate_phasediff_csv
@@ -7306,6 +7306,8 @@ def main():
     stop_for_early_stopping = False
     stop_fixed_by_request = False  # --stop changed during the run by a misc/stop request
     fullpol_cycle = None  # last cycle with a full-pol image (--makeimage-fullpol)
+    # merged solutions of cycle 0: only their axes are used, for the identity solutions when cycle 0 is the best
+    early_stopping_template_h5 = 'h5_solutions/merged_selfcalcycle000_' + os.path.basename(mslist[0]) + '.h5'
     for i in range(args['start'], 999):  # large number, will break when i >= args['stop']-1
         logger.info('Starting self-calibration cycle %d' % i)
         if get_resource_monitor() is not None:
@@ -7833,23 +7835,6 @@ def main():
         # UPDATE FITSPECTRALPOL
         args['fitspectralpol'] = update_fitspectralpol(args)
 
-        # Get additional diagnostics and/or early-stopping --> in particular useful for calibrator selection and automation
-        stop_for_early_stopping = False
-        if args['early_stopping'] and len(mslist)>1:
-            logger.info("WARNING: --early-stopping not yet developed for multiple input MeasurementSets.\nSkipping early-stopping evaluation.")
-
-        elif args['early_stopping']:
-            images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
-            stop_for_early_stopping = early_stopping(station='international' if longbaseline else 'alldutch',
-                                                     cycle=i,
-                                                     start_cycle=args['start'],
-                                                     end_cycle=args['stop'],
-                                                     nn_model_cache=args['nn_model_cache'],
-                                                     skip_neural_network=args['nn_model_cache'] is None,
-                                                     images=images,
-                                                     skymodels=skymodels,
-                                                     mergedh5=mergedh5)
-
         # CHANGE THE NUMBER OF CYCLES IF REQUESTED (misc/stop in the run or mirror directory)
         requested_stop, request_messages = apply_stop_request(Path.cwd(), i, args['stop'], mirror=_HTML_MIRROR)
         for level, message in request_messages:
@@ -7865,6 +7850,26 @@ def main():
                 # the per-cycle (auto-)mask thresholds cover args['stop'] + 1 cycles
                 maskthreshold_selfcalcycle, automaskthreshold_selfcalcycle = mask_threshold_lists(args)
                 _write_full_config(args)  # record the new number of cycles (also copied into the merged h5parms)
+
+        # Get additional diagnostics and/or early-stopping --> in particular useful for calibrator selection and automation
+        # (after the stop request, so the best outputs are also saved when the run ends early on request)
+        stop_for_early_stopping = False
+        if args['early_stopping'] and len(mslist)>1:
+            logger.info("WARNING: --early-stopping not yet developed for multiple input MeasurementSets.\nSkipping early-stopping evaluation.")
+
+        elif args['early_stopping']:
+            images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
+            stop_for_early_stopping = early_stopping(station='international' if longbaseline else 'alldutch',
+                                                     cycle=i,
+                                                     start_cycle=args['start'],
+                                                     end_cycle=args['stop'],
+                                                     nn_model_cache=args['nn_model_cache'],
+                                                     skip_neural_network=args['nn_model_cache'] is None,
+                                                     images=images,
+                                                     skymodels=skymodels,
+                                                     mergedh5=mergedh5,
+                                                     template_h5=early_stopping_template_h5)
+
         # CHANGE SETTINGS IF REQUESTED (misc/update_settings): continue with the next cycle in a new process
         settings_restart = _settings_update(i, stopping=stop_for_early_stopping or i >= args['stop'] - 1)
 
@@ -7903,10 +7908,21 @@ def main():
         make_fullpol_image(mslistim, i + 1, '', fitsmask,
                            automaskthreshold_selfcalcycle[i], multiscale, wsclean_h5list, facetregionfile)
 
+    # with early stopping, keep the best cycle before the calibration diverged
+    if args['early_stopping'] and stop_for_noise_divergence and len(mslist) == 1:
+        images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
+        save_best_after_divergence(images, skymodels, mergedh5, i, early_stopping_template_h5)
+
     # Collect h5 files
     h5s = []
     if args['early_stopping']:
         h5s += glob.glob('h5_solutions/best_*solutions.h5')
+        if not h5s:
+            reason = ('it is not yet developed for multiple input MeasurementSets' if len(mslist) > 1
+                      else 'see the early-stopping messages above')
+            message = 'ERROR: --early-stopping saved no best_ solutions and image: ' + reason
+            terminal_print(message)
+            logger.error(message)
     else:
         h5s += [f for ms in mslist for f in glob.glob('h5_solutions/merged_*selfcalcycle???_' + os.path.basename(ms) + '.h5')]
     # Write config file to merged h5parms
