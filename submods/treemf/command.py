@@ -43,9 +43,13 @@ TREEMF_PER_SOLVE = {
     'treemf_delaytrack_block': 30.0, 'treemf_delaytrack_maxstep': 15.0,
     'treemf_delaytrack_shortblock': 15.0, 'treemf_delaytrack_margin': 30.0,
     'treemf_delaytrack_nodetime': 16.0, 'treemf_delaytrack_fallback': 2, 'treemf_delayadapt': 0,
+    'treemf_clocksplit': False, 'treemf_clock_sigma': 5.0, 'treemf_clock_ratemax': 60.0, 'treemf_clock_minseg': 30.0,
     'treemf_tec3': '0', 'treemf_tec3_block': 15.0, 'treemf_tec3_max': 40.0,
     'treemf_tec3_maxstep': 10.0, 'treemf_tec3_fof2file': None, 'treemf_tec3_ddprofile': 'bright',
     'treemf_bandpass': 'none', 'treemf_bandpass_intl': 1.0,
+    'treemf_timetrack': False, 'treemf_timetrack_iter': 3, 'treemf_timetrack_slow': 300.0,
+    'treemf_timetrack_maxwindow': 1800.0, 'treemf_timetrack_delaywin': 10.0,
+    'treemf_timetrack_delaymodel': 'auto', 'treemf_timetrack_flagtime': 0.0,
 }
 
 
@@ -257,6 +261,19 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
         new += "ddecal.treemf.delaytrack_nodetime=" + str(a["treemf_delaytrack_nodetime"]) + " "
         new += "ddecal.treemf.delaytrack_fallback=" + str(int(a["treemf_delaytrack_fallback"])) + " "
         new += "ddecal.treemf.delaytrack_tecwander=" + str(a["treemf_delaytrack_tecwander"]) + " "
+    if a["treemf_clocksplit"]:
+        if dirs is not None:
+            raise ValueError("--treemf-clocksplit is for a direction-independent solve")
+        new += "ddecal.treemf.clocksplit=True "
+    delaymodel = str(a["treemf_timetrack_delaymodel"])
+    clock = a["treemf_delaycentre"] == "clock" or (
+        a["treemf_timetrack"] and model_fits_delay(model)
+        and (delaymodel == "clock" or (delaymodel == "auto" and a["treemf_delaycentre"] == "clock")))
+    if clock:
+        new += "ddecal.treemf.clock_ratemax=" + str(a["treemf_clock_ratemax"]) + " "
+        new += "ddecal.treemf.clock_minseg=" + str(a["treemf_clock_minseg"]) + " "
+    if a["treemf_delaycentre"] == "clock":
+        new += "ddecal.treemf.clock_sigma=" + str(a["treemf_clock_sigma"]) + " "
     if a["treemf_delaycentre"] != "zero" or int(a["treemf_delayadapt"]) > 0:
         new += "ddecal.treemf.delaytrack_block=" + str(a["treemf_delaytrack_block"]) + " "
     if int(a["treemf_delayadapt"]) > 0:
@@ -273,6 +290,18 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
                         + os.path.abspath(str(a["treemf_tec3_fof2file"])) + " ")
             if dirs is not None:
                 new += "ddecal.treemf.tec3_ddprofile=" + a["treemf_tec3_ddprofile"] + " "
+    if a["treemf_timetrack"]:
+        if dirs is not None:
+            raise ValueError("--treemf-timetrack is for a direction-independent solve")
+        new += "ddecal.treemf.timetrack=True "
+        new += "ddecal.treemf.timetrack_iter=" + str(int(a["treemf_timetrack_iter"])) + " "
+        new += "ddecal.treemf.timetrack_slow=" + str(a["treemf_timetrack_slow"]) + " "
+        new += "ddecal.treemf.timetrack_maxwindow=" + str(a["treemf_timetrack_maxwindow"]) + " "
+        if float(a["treemf_timetrack_flagtime"]) > 0:
+            new += "ddecal.treemf.timetrack_flagtime=" + str(a["treemf_timetrack_flagtime"]) + " "
+        if model_fits_delay(model):
+            new += "ddecal.treemf.timetrack_delaywin=" + str(a["treemf_timetrack_delaywin"]) + " "
+            new += "ddecal.treemf.timetrack_delaymodel=" + delaymodel + " "
     fr = a["treemf_fr"]
     if fr != "none":
         new += "ddecal.treemf.fr=" + fr + " "

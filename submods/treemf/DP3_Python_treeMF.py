@@ -37,12 +37,121 @@ treeMF keys (<step>.treemf.*):
   propagate_delaysigma  delay prior width around the propagated solution (ns, default 5)
   nchunk                with propagate: contiguous chunks solved in parallel (default numthreads);
                         the first interval of each chunk is solved cold
+  timetrack             after the solve, track every station along the time axis (default
+                        False; submods/treemf/timeaxis.py). The solve treats every interval on
+                        its own, with one interval length; the tracker uses that the TEC of a
+                        station is continuous in time and that the other terms are slow. Per
+                        station it sums the data over its baselines per time slot (with the
+                        current solutions of the other stations), fits TEC, TEC rate and offset
+                        coherently in overlapping time windows, and connects the windows by the
+                        path through their best peaks that is continuous in phase; the offset
+                        can then be fitted on a slow time scale (timetrack_slow). The window
+                        length is chosen per station by cross-validation over the channels, so
+                        a weak station gets the long windows it needs and a strong one windows
+                        down to one time slot. The h5parm then has one solution per time slot;
+                        a station that the tracker does not detect keeps the solution of the
+                        solve (timetrack_undetected). For the models tec+phase+delay and
+                        tec+phase, one direction, fr none or tied. The delay is a slow version
+                        of that of the solve (timetrack_delaywin); with fr=tied the tracker fits
+                        the slow rotation measure (timetrack_rmfit)
+  timetrack_iter        tracker iterations: each uses the tracks of the one before as the
+                        solutions of the other stations (default 3)
+  timetrack_maxiter     the tracker goes on after timetrack_iter iterations while the tracks
+                        are not settled and their change from one iteration to the next still
+                        falls (by 15% or more), up to this many iterations in all (default 6;
+                        at low S/N the stations need more rounds to help each other). With
+                        stations that start jointly (timetrack_joint) up to four more
+  timetrack_tol         the tracks count as settled when the median over the tracked stations
+                        of the rms change of the phase at the band centre in an iteration is
+                        below this (rad, default 0.1)
+  timetrack_slow        time scale of the offset (s, default 300), used for a station when its
+                        cross-validation prefers it to an offset per window; 0: an offset per
+                        window for all stations
+  timetrack_maxwindow   longest window (s, default 1800)
+  timetrack_window      window length in time slots for all stations (default 0: per station
+                        by cross-validation)
+  timetrack_look        window search: a window length is taken when it scores higher than the
+                        lengths within this many steps on the ladder of lengths (1, 2, 3, 4,
+                        6, 8, 12, ... time slots; default 2: the score of a weak station is noisy
+                        from one length to the next)
+  timetrack_tecrange    search range of the TEC around a smooth version of the solve's TEC
+                        (TECU, default 2)
+  timetrack_ratemax     largest TEC rate of a window (TECU/s, default 0.003; and at most 0.5 TECU
+                        of change over a window)
+  timetrack_delaywin    the delay that the tracker keeps fixed: the median of the solve's delays
+                        over this time (min, default 10), linearly interpolated (a solution
+                        of the solve per interval has a noisy delay, which its TEC and offset
+                        compensate); 0: the delay of each solution of the solve
+  timetrack_delaymodel  the delay that the tracker keeps fixed: 'median' (the medians over
+                        timetrack_delaywin), 'clock' (per station a clock model fitted to the
+                        delays of the solve over the whole MS, see the clock_ keys, combined
+                        with the medians per station: clock + w (median - clock), w = v / (v +
+                        s^2), s the error of a median and v the variance of the medians about
+                        the clock model beyond that error (w = 0 while the medians scatter
+                        about the model by less than 1.4 times their error). At low S/N the
+                        clock model counts, and where the medians differ from it by clearly
+                        more than their error (high S/N, or a delay that is not a clock) the
+                        medians; a station whose model is too uncertain keeps
+                        the medians) or 'auto' (default: 'clock' with delaycentre=clock, else
+                        'median')
+  timetrack_nchan       channel blocks of the solve per channel block of the tracker (default
+                        'auto': as many as keep the phase of 1 TECU within 2 rad over a block
+                        at the lowest frequency, with at least 24 blocks)
+  timetrack_partnerweight  how the tracker treats a station whose solutions of the solve are
+                        not continuous in time, which means that they are fitted to noise
+                        (default True). Such a station starts from the median of its
+                        solutions over an hour instead of from the single solutions, and until
+                        the tracker detects it, it counts in the sums of the other stations
+                        only by how reliable it is (timetrack_joint; without that: first the
+                        continuity of its solutions of the solve, then the cross-validated
+                        amplitude of its track). Its gain would otherwise print the noise of
+                        the shared baselines into the spectra of the other stations, and the
+                        tracker can then follow that noise. Stations with continuous solutions
+                        are not affected. False: every station starts from the solve with full
+                        weight
+  timetrack_joint       how the stations whose solve failed (timetrack_partnerweight) are
+                        partners of the other stations (default True): with the expected gain of
+                        a soft track. The path search keeps one candidate peak per window; the
+                        sum over all paths gives every candidate a probability, and the gain
+                        that follows has a modulus below 1 where the track is uncertain, so an
+                        uncertain station adds little signal and little noise to the sums of
+                        the others. The gain that multiplies a channel comes from the track
+                        that was made without the cross-validation fold of that channel: it
+                        does not hold the noise of that channel, so the stations cannot follow
+                        each other's noise and the cross-validation stays a detection. Nothing
+                        is taken as known of these stations at the start; the tracker then
+                        goes on while it finds more stations or the tracks still settle.
+                        False: the weights of timetrack_partnerweight
+  timetrack_flagtime    detection per time range (min, default 0: off). A time range of this
+                        length in which the cross-validated sum of a detected station is below
+                        3 times its noise, and 3 below what the station gives on average, gets
+                        no solution (weight 0), and the station is no partner of the others
+                        there: its track is lost in that range
+  timetrack_undetected  what a station gets that the tracker does not detect: 'solve' (default)
+                        the solutions and weights of the solve, 'flag' weight 0
+  timetrack_rmfit       fr=tied: the tracker fits the slow rotation measure of every station
+                        (default True) in place of that of the solve. It starts from the blocks
+                        of the solve, where a block that is far from the median of the blocks
+                        of its station (more than 0.05 rad/m^2 and 4 times their scatter) starts
+                        from that median, and every iteration takes the rotation measure that
+                        is left from the product of the two polarisations, summed over the
+                        windows within fr_slowblock: TEC and offset cancel in that product, so
+                        a track that is off does not disturb it
+  timetrack_rmfitmax    largest change of the slow rotation measure in an iteration (rad/m^2,
+                        default 0.5)
+  timetrack_ncand       candidate peaks that a window keeps for the path when its expected S/N
+                        is low (default 64; at least the 16 of a strong window; fewer for the
+                        many windows of a short window length). The true peak of a weak window
+                        is often not among the highest
   maxmem                memory cap in GB for the worker processes (default None). The processes
                         run at the same time (at most numthreads) are limited to what fits in 80%
                         of the memory available on the node (MemAvailable, the job's cgroup or
                         SLURM limit, ulimit -v, maxmem). Jobs of 1 GB or more each run in their
                         own process and are started as the memory on the node allows, re-read
-                        before every start, with the peak of the finished jobs as the measure
+                        before every start, with the peak of the finished jobs as the measure.
+                        A job's memory is its own memory: the memory of the main process, which
+                        the workers share after the fork (e.g. the block sums of the delay track,
+                        which grow with the length of the observation), counts once
   readahead             'auto' (default), True or False: read the MS columns of the intervals in
                         time order with one reader process per column, a few intervals ahead of
                         the solve, and hand them to the worker processes through shared memory,
@@ -94,8 +203,10 @@ treeMF keys (<step>.treemf.*):
                         LBA when the Dutch stations use 48 of their 96 antennas)
   delaycentre           centre of each station's delay window (the bound delaymax applies around it):
                         'zero' (default), 'track' (from the data: a delay track per station over
-                        the whole MS, see below) or an h5parm with delay000 (e.g. a previous solve,
-                        or a simulation truth; nearest solution time, relative to the reference)
+                        the whole MS, see below), 'clock' (a clock model per station with a
+                        Gaussian delay prior around it, see the clock_ keys) or an h5parm with
+                        delay000 (e.g. a previous solve, or a simulation truth; nearest solution
+                        time, relative to the reference)
   delaytrack_search     track: half-width of the delay search (ns, default 500)
   delaytrack_tecstep    track: TEC grid step of the delay-TEC maps (TECU, default 0.02)
   delaytrack_tecwander  track: how far an interval's TEC may wander around its block's (TECU, the
@@ -122,6 +233,72 @@ treeMF keys (<step>.treemf.*):
                         pile-up (never back to a centre it had) and the intervals of that block are
                         solved again
                         The delay centres and the track are written to <h5parm>.delaycentre.npz.
+
+Terms of the phase (clocksplit; submods/treemf/clocksplit.py). For a bright calibrator: what the
+clock, the TEC, the third-order ionospheric term, the phase offset and the Faraday rotation each
+contribute. The TEC, offset and delay of a tec+phase+delay solve give the right phase together,
+but at low frequencies they are not these terms one by one: the ionospheric phase is a little
+steeper than 1 / nu, and delay and offset take that part up, so the delay follows the TEC and the
+TEC is too large. After the solve the phases are described by a dispersive part 1 / nu +
+C3 / nu^3 with a free TEC per solution and one C3(t) for the array, a constant offset per station
+and a clock per station that is continuous and piecewise linear in time. The solutions
+themselves do not change. All terms go to <h5parm>.split.h5: clock000 (s), tec000 (TECU), phase000
+(the offset, rad), tec3rd000 (phase -1e21 tec3rd / nu^3) and with fr rotationmeasure000 (rad/m^2,
+that of the solve), axes time,ant; and with C3(t), the errors and the rms phase per solution
+between the solve and the sum of the terms to <h5parm>.split.npz. The log gives per station the
+error of the clock that comes from C3(t) (from the C3(t) of the other half of the stations) and
+marks stations whose slow clock drift the data do not tell from an ionospheric one. It needs a
+good S/N and hours of data with a changing TEC. One direction, model tec+phase+delay, any fr and
+tec3. Leave timetrack off when the clock is wanted: its running median of the delay
+removes the changes with the TEC that C3(t) is found from. Keys:
+  clocksplit            True: write the terms (default False)
+  clocksplit_knot       time between the knots of the clocks (minutes, default 30)
+  clocksplit_c3knot     time between the knots of C3(t) (minutes, default 60)
+  clocksplit_ratesig    width of the prior on a change of the clock rate from one knot interval
+                        to the next (ns per hour, default 10)
+
+Clock model (delaycentre=clock; submods/treemf/clockmodel.py). The delay of a station against the
+reference is mostly its clock once the large offsets are taken out. The station clocks (rubidium,
+steered by GPS) drift linearly and change their rate now and then, so the delay is modelled as
+continuous and piecewise linear in time over the whole MS: knots clock_minseg apart, a rate of at
+most clock_ratemax between two knots, and a penalty for every knot at which the rate changes. The
+solve runs twice:
+1. The delay-TEC maps of the intervals (as for the track: baselines to the reference only) are
+   summed over blocks of clock_block minutes, the TEC marginalised per block, and the clock model
+   fitted to the block profiles. It is used for a station when its score beats the same fit on
+   all delaytrack_nperm sets of profiles with every block shifted along the delay axis by a
+   random amount. The delay windows of the first solve are centred on it (no prior yet). A
+   station whose decisive blocks (delaytrack_margin) lie off the model does not behave as a
+   clock; its windows follow the path through those blocks.
+2. The clock model is fitted again per station to the delays of the first solve, which use all
+   baselines of a station: a robust fit in which the solutions are a core around the model plus
+   a part spread over the delay window (solutions fitted to noise). This model also exists for
+   stations without baselines to the reference (a uv cut). All intervals are solved again with a
+   Gaussian delay prior around it; its width is clock_sigma and the error estimate of the model
+   (from the models of the even and of the odd solutions) added in quadrature. A station whose
+   width would exceed half of delaymax gets no prior and keeps its windows.
+The model assumes that the fitted delay is the clock. A term of the ionospheric phase that is
+steeper than 1 / nu and is not in the model (tec3) is taken up by the delay, which then moves
+with the TEC: at low frequencies with a large and variable TEC the clock model does not apply to
+such a delay. Not with several directions. Keys:
+  clock_ratemax         largest rate of the clock model (ns per hour, default 60: the 20 ns per
+                        20 min quoted for the station clocks; the drifts seen in practice are
+                        several times slower)
+  clock_minseg          time between the knots of the model (minutes, default 30)
+  clock_block           block length of the delay profiles of pass 1 and of the solved delays of
+                        pass 2 (minutes, default 5)
+  clock_sigma           width of the delay prior around the clock model in pass 2 (ns, default
+                        5; 0: no second pass, the windows of pass 1 only). The delay also has
+                        parts that the model does not follow (changes within clock_minseg), for
+                        which the width has to leave room
+  clock_kinkpenalty     penalty per rate change (log likelihood, default 20): a rate change is
+                        taken when it gains more than this
+                        delaytrack_search is the half-width of the delay search of pass 1 (500 ns
+                        suits data with their clock offsets in; data from which one delay per
+                        station has been taken out need about 100 ns, which leaves the noise less
+                        room for a false peak). The models are written to
+                        <h5parm>.delaycentre.npz (clock_*: pass 1 with the block profiles;
+                        clock2_*: pass 2 with the prior widths).
 
 Third-order ionospheric term (decameter data): the TEC phase -K_TEC TEC / nu gets a nu^-3 part
 tied to it, -K_TEC TEC C3 / nu^3, with one coefficient C3 for all stations (from the plasma and
@@ -398,15 +575,19 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from submods.treemf import bandpass as bpmod  # noqa: E402
+from submods.treemf import clockmodel as clk  # noqa: E402
+from submods.treemf import clocksplit as csp  # noqa: E402
 from submods.treemf import parset as ps  # noqa: E402
-from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps,  # noqa: E402
+from submods.treemf import timeaxis as ta  # noqa: E402
+from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps, peak_margin,  # noqa: E402
                                        to_intervals, viterbi)
 from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
 from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # noqa: E402
 from submods.treemf.feed import CAP_FRACTION, CAP_MAX, SlotFeed, interval_bytes  # noqa: E402
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
 from submods.treemf.h5out import (add_rotationmeasure, diagonal_pols, solution_times,  # noqa: E402
-                                  write_h5parm, write_h5parm_phase, write_h5parm_phasediff)
+                                  write_h5parm, write_h5parm_phase, write_h5parm_phasediff,
+                                  write_h5parm_terms)
 from submods.treemf.msio import (SEQUENTIAL_STMANS, MsInfo, SnrTable, close_ms,  # noqa: E402
                                  raw_reduced, read_slots)
 try:
@@ -439,6 +620,12 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, readahead="auto", d
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
+                       timetrack=False, timetrack_iter=3, timetrack_slow=300.0,
+                       timetrack_maxwindow=1800.0, timetrack_window=0, timetrack_tecrange=2.0,
+                       timetrack_ratemax=3e-3, timetrack_delaywin=10.0, timetrack_delaymodel="auto", timetrack_nchan="auto",
+                       timetrack_look=2, timetrack_partnerweight=True, timetrack_ncand=64, timetrack_maxiter=6, timetrack_tol=0.1,
+                       timetrack_joint=True, timetrack_flagtime=0.0, timetrack_undetected="solve",
+                       timetrack_rmfit=True, timetrack_rmfitmax=0.5,
                        nfft=None, bandpass="none", bandpass_intl=1.0,
                        geometry_time="interval", rmmax=5.0, rmstep=None, rmprior="none",
                        rmsig100=0.1, rmsigmin=0.005, rmsigma=0.1, rmextract_sign=1.0,
@@ -451,6 +638,9 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, readahead="auto", d
                        delaytrack_maxstep=15.0, delaytrack_shortblock=15.0, delaytrack_margin=30.0,
                        delaytrack_nodetime=16.0,
                        delaytrack_nperm=20, delaytrack_fallback=2, delayadapt=0, delayadapt_frac=0.1,
+                       clock_ratemax=60.0, clock_minseg=30.0, clock_block=5.0, clock_sigma=5.0,
+                       clock_kinkpenalty=20.0,
+                       clocksplit=False, clocksplit_knot=30.0, clocksplit_c3knot=60.0, clocksplit_ratesig=10.0,
                        tec3=0.0, tec3_max=40.0, tec3_step=2.5, tec3_block=15.0, tec3_maxstep=10.0,
                        tec3_start=10.0, tec3_fof2file=None, tec3_fof2factor=1.5,
                        tec3_fof2width=0.5, dirs=None, delayshare=True, offsetshare=False,
@@ -473,8 +663,9 @@ G = {}
 # 13 directions, intervals of 4 and 16 slots, Sisco model columns): per direction about 13.5 MB
 # per antenna, the decoder of a Sisco model column that a process reads itself (none with the
 # read-ahead, where the reader processes hold them), plus about 140 bytes per visibility (row x
-# channel) of the interval, plus the parent process. Used until a worker has reported its measured
-# peak.
+# channel) of the interval. Used until a worker has reported its measured peak. The memory of the
+# main process is not part of it: a forked worker shares those pages (until one of the two writes to
+# them), so they are in memory once, however many workers run.
 MEM_BYTES_PER_ANT = 15e6
 MEM_BYTES_PER_VIS = 160
 # fraction of the memory available on the node that the worker processes may use together
@@ -519,13 +710,13 @@ def _own_rss():
 
 def worker_memory(label):
     """
-    Expected peak memory (bytes) of one worker process of the pool `label`: 1.1 x the largest
-    peak measured in an earlier pool with that label, else the estimate from the largest
-    interval (visibilities x directions x polarisations) plus this process (shared after the
-    fork, but counted in each worker's resident memory). (bytes, 'measured' or 'estimated').
+    Expected peak of the own memory of one worker process of the pool `label` (what it does not
+    share with the main process, _job_peak): 1.1 x the largest peak measured in an earlier pool
+    with that label, else the estimate from the largest interval (visibilities x directions x
+    polarisations). (bytes, 'measured' or 'estimated').
     """
     measured = G.get("worker_peak", {}).get(label.split(" (")[0])
-    if measured:
+    if measured is not None:
         return int(1.1 * measured), "measured"
     return estimated_memory(), "estimated"
 
@@ -537,8 +728,7 @@ def estimated_memory():
     npol = 2 if tm.get("fr", "none") != "none" else 1
     ndir = max(1, c.get("ndir", 1))
     per_ant = 0.0 if G.get("feed_active") else MEM_BYTES_PER_ANT
-    est = _own_rss() + ndir * npol * (per_ant * S.get("nant", 1)
-                                      + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
+    est = ndir * npol * (per_ant * S.get("nant", 1) + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
     return int(est)
 
 
@@ -570,22 +760,51 @@ def pool_size(njobs, label):
     return n, per
 
 
-def _tracked_call(job):
-    """Worker: G['pool_fun'](job) and the peak resident memory of this process (bytes)."""
+def _job_peak(base):
+    """
+    Peak own memory (bytes) of this worker process: its peak resident memory minus `base`, its
+    resident memory at the start (the pages of the main process it maps after the fork, which are
+    in memory once however many workers map them). The peak resident memory itself counts the main
+    process again in every worker: during the delay track the main process holds the block sums,
+    which grow with the length of the observation. Not in it: the pages of the main process a
+    worker keeps after the main process wrote to them or freed them (copy on write); the memory
+    available on the node, re-read before every start, covers those.
+    """
     import resource
+    return max(0, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - base)
+
+
+# resident memory of a pool worker before its first job (the pages of the main process it maps)
+_WORKER_BASE = None
+
+
+def _tracked_call(job):
+    """Worker: G['pool_fun'](job) and the peak own memory of this process so far (bytes,
+    _job_peak)."""
+    global _WORKER_BASE
+    if _WORKER_BASE is None:
+        _WORKER_BASE = _own_rss()
     res = G["pool_fun"](job)
-    return res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    return res, _job_peak(_WORKER_BASE)
 
 
 def _run_job(fun, idx, job, q):
-    """Child process of _scheduled_map: put (idx, ok, result or traceback, peak memory) on q."""
-    import resource
+    """Child process of _scheduled_map: put (idx, ok, result or traceback, peak own memory) on q."""
     import traceback
+    base = _own_rss()
     try:
         res = fun(job)
-        q.put((idx, True, res, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024))
+        q.put((idx, True, res, _job_peak(base)))
     except BaseException:
         q.put((idx, False, traceback.format_exc(), 0))
+
+
+def _proc_own(pid, base):
+    """Own memory of the running worker pid (bytes): its resident memory above base, that of the
+    main process when it was forked (as _job_peak); 0 if it has ended. From /proc/<pid>/status,
+    which is cheap to read (the private memory in /proc/<pid>/smaps_rollup takes about 0.1 s for a
+    process of several GB, too slow for every running process before every start)."""
+    return max(0, _proc_rss(pid) - base)
 
 
 def _proc_rss(pid):
@@ -663,14 +882,18 @@ def read_interval(i, modelcolumn, **kw):
 def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=None):
     """
     parallel_map for jobs of MEM_FRESH_BYTES or more: every job in its own forked process, at
-    most nmax at a time. A job is started only when (1) the running jobs (each its expected peak
-    or its current memory, whichever is larger) and the new one fit in MEM_FRACTION of the memory
-    available at the start (node, cgroup, SLURM, ulimit, treemf.maxmem), and (2) the memory
+    most nmax at a time. The memory of a job is its own memory (_proc_own while it runs, _job_peak
+    when it has finished), not the pages of this process that it shares after the fork; the growth
+    of this process during the pool (e.g. the block sums of the delay track) counts once. A job is started only when (1) the
+    running jobs (each its expected peak or its current memory, whichever is larger), the growth of
+    this process and the new job fit in MEM_FRACTION of the memory available at the start (node,
+    cgroup, SLURM, ulimit, treemf.maxmem), and (2) the memory
     available on the node at that moment (re-read before every start) covers the expected peak of
     the new job, the growth still expected of the running ones and a reserve of 1 - MEM_FRACTION.
     The expected peak is the estimate until a job has finished, then 1.1 x the largest measured
-    peak. When the available memory still drops below half the reserve, or the running jobs use
-    more than was available at the start, the job started last is stopped and run again later,
+    peak. When the available memory still drops below half the reserve, or the running jobs and
+    the growth of this process use more than was available at the start, the job started last is
+    stopped and run again later,
     with fewer jobs at a time. A job killed by the system (out of memory) is run again once, with
     fewer jobs at a time; a second kill is an error.
     With a read-ahead (feed, a SlotFeed; needs: the solution intervals each job reads) a job is
@@ -688,7 +911,8 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
     budget = None if avail0 is None else MEM_FRACTION * avail0  # for all running jobs together
     reserve = None if avail0 is None else (1 - MEM_FRACTION) * avail0
     pending = list(range(len(jobs)))[::-1]  # pop() takes the first job
-    running, order, done, killed = {}, [], {}, {}
+    running, order, done, killed, base = {}, [], {}, {}, {}
+    own0 = _own_rss()
     nout, most, limit = 0, 0, nmax
     try:
         if feed is not None:
@@ -698,10 +922,10 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                 if feed is not None and not feed.ready(needs[pending[-1]]):
                     break
                 if running and budget is not None:
-                    rss = [_proc_rss(p.pid) for p in running.values()]
+                    rss = [_proc_own(p.pid, base[i]) for i, p in running.items()]
                     # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
                     # memory of the running jobs; the memory available now covers other programs
-                    if sum(max(expected, r) for r in rss) + expected + (
+                    if sum(max(expected, r) for r in rss) + expected + max(0, _own_rss() - own0) + (
                             0 if feed is None else feed.memory()) > budget:
                         break
                     avail, _ = _available_memory(maxmem)
@@ -710,6 +934,7 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                         break
                 idx = pending.pop()
                 p = ctx.Process(target=_run_job, args=(fun, idx, jobs[idx], q))
+                base[idx] = _own_rss()
                 p.start()
                 running[idx] = p
                 order.append(idx)
@@ -742,7 +967,7 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                                                               "--max-memory-GB)" if p.exitcode == -9 else ""))
                 if reserve is not None and len(running) > 1:
                     avail, _ = _available_memory(maxmem)
-                    used = sum(_proc_rss(p.pid) for p in running.values())
+                    used = sum(_proc_own(p.pid, base[i]) for i, p in running.items()) + max(0, _own_rss() - own0)
                     if (avail is not None and avail < 0.5 * reserve) or used > avail0:
                         idx = order.pop()
                         p = running.pop(idx)
@@ -783,7 +1008,9 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
         if feed is not None:
             feed.close()
         q.close()
-    print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process, at most {most} at a time",
+    grown = _own_rss() - own0
+    print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process (its own memory), at most "
+          f"{most} at a time" + (f"; main process +{grown / 1e9:.1f} GB" if grown >= 0.5e9 else ""),
           flush=True)
 
 
@@ -902,7 +1129,9 @@ def configure(kv):
               "delaytrack_tecwander",
               "delaytrack_block",
               "delaytrack_maxstep", "delaytrack_shortblock", "delaytrack_margin", "delaytrack_nodetime", "delayadapt_frac", "tec3_max", "tec3_step", "tec3_block",
-              "tec3_maxstep", "tec3_start", "tec3_fof2factor", "tec3_fof2width"):
+              "tec3_maxstep", "tec3_start", "tec3_fof2factor", "tec3_fof2width",
+              "clock_ratemax", "clock_minseg", "clock_block", "clock_sigma", "clock_kinkpenalty",
+              "clocksplit_knot", "clocksplit_c3knot", "clocksplit_ratesig"):
         tm[k] = float(tm[k])
     tm["delaytrack_nperm"] = int(tm["delaytrack_nperm"])
     tm["delaytrack_fallback"] = int(tm["delaytrack_fallback"])
@@ -921,6 +1150,57 @@ def configure(kv):
     if tm["nfft"] is not None and tm["nfft"] < 2:
         raise ValueError("treemf.nfft must be at least 2")
     tm["propagate"] = as_bool(tm["propagate"])
+    tm["timetrack"] = as_bool(tm["timetrack"])
+    tm["timetrack_partnerweight"] = as_bool(tm["timetrack_partnerweight"])
+    tm["timetrack_joint"] = as_bool(tm["timetrack_joint"])
+    tm["timetrack_rmfit"] = as_bool(tm["timetrack_rmfit"])
+    tm["clocksplit"] = as_bool(tm["clocksplit"])
+    if tm["clocksplit"]:
+        if tm["model"] != "tec+phase+delay":
+            raise ValueError(f"treemf.clocksplit needs the model tec+phase+delay, got {tm['model']}")
+        if len(cols) > 1:
+            raise ValueError("treemf.clocksplit is for one direction")
+        if min(tm["clocksplit_knot"], tm["clocksplit_c3knot"], tm["clocksplit_ratesig"]) <= 0:
+            raise ValueError("treemf.clocksplit_knot, clocksplit_c3knot and clocksplit_ratesig must be > 0")
+    for k in ("timetrack_flagtime", "timetrack_rmfitmax"):
+        tm[k] = float(tm[k])
+    tm["timetrack_delaymodel"] = str(tm["timetrack_delaymodel"]).strip().lower()
+    if tm["timetrack_delaymodel"] not in ("auto", "median", "clock"):
+        raise ValueError("treemf.timetrack_delaymodel must be auto, median or clock")
+    tm["timetrack_undetected"] = str(tm["timetrack_undetected"]).strip().lower()
+    if tm["timetrack_undetected"] not in ("solve", "flag"):
+        raise ValueError("treemf.timetrack_undetected must be solve or flag")
+    if tm["timetrack_flagtime"] < 0 or tm["timetrack_rmfitmax"] <= 0:
+        raise ValueError("treemf.timetrack_flagtime must be >= 0 and timetrack_rmfitmax > 0")
+    for k in ("timetrack_slow", "timetrack_maxwindow", "timetrack_tecrange", "timetrack_ratemax",
+              "timetrack_delaywin"):
+        tm[k] = float(tm[k])
+    tm["timetrack_tol"] = float(tm["timetrack_tol"])
+    for k in ("timetrack_iter", "timetrack_window", "timetrack_look", "timetrack_ncand", "timetrack_maxiter"):
+        tm[k] = int(tm[k])
+    tm["timetrack_nchan"] = "auto" if str(tm["timetrack_nchan"]).strip().lower() == "auto" else \
+        int(tm["timetrack_nchan"])
+    if tm["timetrack"]:
+        if tm["model"] not in ("tec+phase+delay", "tec+phase"):
+            raise ValueError("treemf.timetrack needs the model tec+phase+delay or tec+phase, got "
+                             f"{tm['model']}")
+        if len(cols) > 1:
+            raise ValueError("treemf.timetrack is for one direction")
+        if str(tm["fr"]).lower() not in ("none", "tied"):
+            raise ValueError("treemf.timetrack needs treemf.fr none or tied (the tracker has no "
+                             "free rotation measure per solution)")
+        if tm["timetrack_look"] < 1:
+            raise ValueError("treemf.timetrack_look must be at least 1")
+        if tm["timetrack_iter"] < 1 or tm["timetrack_window"] < 0:
+            raise ValueError("treemf.timetrack_iter must be at least 1 and treemf.timetrack_window "
+                             "at least 0")
+        if tm["timetrack_tecrange"] <= 0 or tm["timetrack_ratemax"] <= 0 or \
+                tm["timetrack_maxwindow"] <= 0 or tm["timetrack_slow"] < 0 or \
+                tm["timetrack_delaywin"] < 0:
+            raise ValueError("treemf.timetrack_tecrange, timetrack_ratemax and timetrack_maxwindow "
+                             "must be > 0, timetrack_slow and timetrack_delaywin >= 0")
+        if tm["timetrack_nchan"] != "auto" and tm["timetrack_nchan"] < 1:
+            raise ValueError("treemf.timetrack_nchan must be 'auto' or at least 1")
     tm["readahead"] = "auto" if str(tm["readahead"]).strip().lower() == "auto" else as_bool(tm["readahead"])
     tm["tiecore"] = as_bool(tm["tiecore"])
     tm["pdiffmodel"] = as_bool(tm["pdiffmodel"])
@@ -969,9 +1249,13 @@ def configure(kv):
                              "polalign models")
         if tm["kind"] == "rm" or not MODELS[tm["model"]][2]:
             raise ValueError("treemf.delaycentre and treemf.delayadapt need a model with a delay")
-        if tm["delaycentre"] not in ("zero", "track") and not os.path.exists(tm["delaycentre"]):
-            raise ValueError(f"treemf.delaycentre must be 'zero', 'track' or an existing h5parm, "
+        if tm["delaycentre"] not in ("zero", "track", "clock") and not os.path.exists(tm["delaycentre"]):
+            raise ValueError(f"treemf.delaycentre must be 'zero', 'track', 'clock' or an existing h5parm, "
                              f"got {tm['delaycentre']}")
+        if tm["clock_ratemax"] <= 0 or tm["clock_minseg"] <= 0 or tm["clock_block"] <= 0 \
+                or tm["clock_sigma"] < 0 or tm["clock_kinkpenalty"] < 0:
+            raise ValueError("treemf.clock_ratemax, treemf.clock_minseg and treemf.clock_block must be > 0, "
+                             "treemf.clock_sigma and treemf.clock_kinkpenalty >= 0")
         if tm["delaytrack_shortblock"] < 0 or tm["delaytrack_margin"] <= 0 or tm["delaytrack_nodetime"] < 0 \
                 or tm["delaytrack_fallback"] < 0:
             raise ValueError("treemf.delaytrack_shortblock, treemf.delaytrack_nodetime and "
@@ -1243,15 +1527,16 @@ def setup(c):
         minsnr = float(np.sqrt(2 * np.log(ncell / 0.01)))
     nint = int(np.ceil(info.nslot / solint))
     wide = None
-    if tm["delaycentre"] == "track":
+    if tm["delaycentre"] in ("track", "clock"):
         # delay bins of the track at about half the delay resolution 1 / (channel span): the FFT
         # length is the smallest power of two of at least twice the channel span (a fixed length
         # oversamples coarse channels, and the cost of the track grows with the number of bins)
         nspan = 1
         if len(nu_blk) > 1:
             nspan = int(np.rint((nu_blk[-1] - nu_blk[0]) / np.median(np.diff(nu_blk)))) + 1
+        # the clock model needs the delay to a fraction of the resolution: four times finer bins
         wide = FftFitter(nu_blk, tec_range=tm["tecmax"], tec_step=tm["delaytrack_tecstep"],
-                         nfft=int(2 ** np.ceil(np.log2(2 * nspan))),
+                         nfft=int(2 ** np.ceil(np.log2(2 * nspan))) * (4 if tm["delaycentre"] == "clock" else 1),
                          delay_max=tm["delaytrack_search"] * 1e-9, fit_tec=fit_tec,
                          fit_offset=fit_offset, fit_delay=fit_delay, c3=c3_start(tm))
     # time blocks of the delay track and the bound check
@@ -1261,6 +1546,8 @@ def setup(c):
         short_of = np.floor(np.arange(nint) * solint * info.dt
                             / (60 * tm["delaytrack_shortblock"])).astype(int)
     c3_block_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["tec3_block"])).astype(int)
+    # time blocks of the clock model
+    clock_of = np.floor(np.arange(nint) * solint * info.dt / (60 * tm["clock_block"])).astype(int)
     fitter_sh, dirs = None, None
     if c["ndir"] > 1:
         tm["delayshare_used"] = bool(tm["delayshare"] and fit_delay)
@@ -1291,7 +1578,7 @@ def setup(c):
     interval_vis = int(np.bincount(sl // solint).max()) * len(info.nu) if len(sl) else 0
     return dict(info=info, nant=nant, solint=solint, nsub=nsub, blocks=blocks, nu_blk=nu_blk,
                 factors=factors, group_of=group_of, fitter=fitter, wide=wide, block_of=block_of,
-                short_of=short_of, nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
+                short_of=short_of, clock_of=clock_of, nint=nint, minsnr=minsnr, c3_block_of=c3_block_of, fitter_sh=fitter_sh, dirs=dirs,
                 interval_vis=interval_vis)
 
 
@@ -1540,6 +1827,9 @@ def interval_prior(i, P, prev):
     fitter.set_centre(cen)
     dl_mu = np.zeros(nant) if cen is None else cen.copy()
     dl_sig = np.full(nant, np.inf if tm["delaysigma"] is None or rm else tm["delaysigma"] * 1e-9)
+    if G.get("clock_sig") is not None and not rm:
+        # stations with a clock model: a Gaussian prior around it (the narrower of the two)
+        dl_sig = np.minimum(dl_sig, G["clock_sig"])
     if prev is not None and prev[2][ref]:
         ptec, pdl, pok = prev
         ok = pok.copy()
@@ -2413,6 +2703,10 @@ def fr_run(t_start, frinfo):
         return results
     block_of = np.floor(np.arange(nint) * S["solint"] * S["info"].dt / (60 * tm["fr_slowblock"])).astype(int)
     nblock = int(block_of.max()) + 1
+    if nblock > 1 and 2 * np.sum(block_of == nblock - 1) < np.sum(block_of == nblock - 2):
+        # a last block of less than half a block joins the one before it
+        block_of[block_of == nblock - 1] = nblock - 2
+        nblock -= 1
     refs = np.array([results[i]["ref"] for i in ints])
     Sb = np.zeros((nblock, nant))
     for b in range(nblock):
@@ -2505,6 +2799,489 @@ def fr_run(t_start, frinfo):
             if k in pinfo[-1]:
                 frinfo[k] = pinfo[-1][k]
     return results
+
+
+def timetrack_spectra(i):
+    """
+    Station spectra of solution interval i for the tracker (timeaxis.station_sums per time slot)
+    with the solutions and the known part of each station's own gain in G['tt'].
+    Returns (i, z, n): (nunit, solint, nh * nblk).
+    """
+    c, S, T = G["c"], G["S"], G["tt"]
+    info, solint = S["info"], S["solint"]
+    fr = T["fr"]
+    slots = read_interval(i, c["modelcolumn"], fr=fr)
+    slots += [None] * (solint - len(slots))
+    if G.get("bp") is not None:
+        bpmod.apply(slots, G["bp"])
+    nf = (2 if fr else 1) * len(T["starts"])
+    z = np.zeros((T["nunit"], solint, nf), np.complex64)
+    n = np.zeros((T["nunit"], solint, nf), np.float32)
+    kap, cen, c3 = T["kap"][i], T["cen"][i], T["c3"][i]
+    for s, sl in enumerate(slots):
+        t = i * solint + s
+        if sl is None or not len(sl["a1"]) or t >= info.nslot:
+            continue
+        gain = ta.phases(info.nu, T["tec"][t], T["off"][t], T["delay"][t], c3,
+                         kap * T["tec"][t] + cen if fr else None)
+        gain = np.exp(1j * gain) * (T["ok"][t] * T["pw"])[:, None, None]   # no solution: not a partner
+        if T.get("mix") is not None:
+            timetrack_softgain(gain, t, i)
+        dem = ta.phases(info.nu, T["tecref"][t], 0.0, T["delay"][t], c3,
+                        kap * T["tecref"][t] + cen if fr else None)
+        zz, nn = ta.station_sums(sl, gain, np.exp(-1j * dem), T["unit_of"], T["nunit"], T["starts"])
+        z[:, s], n[:, s] = zz.reshape(T["nunit"], nf), nn.reshape(T["nunit"], nf)
+    return i, z, n
+
+
+def timetrack_softgain(gain, t, i):
+    """
+    Puts into gain (nant, nh, nchan; time slot t of solution interval i) the expected gains of
+    the stations with a soft track (G['tt']['mix']; timeaxis.soft_track): per channel the gain of
+    the track that was made without the cross-validation fold of that channel.
+    """
+    S, T = G["S"], G["tt"]
+    info, mix, fr = S["info"], T["mix"], T["fr"]
+    kap, cen, c3 = T["kap"][i], T["cen"][i], T["c3"][i]
+    for a in np.flatnonzero(mix["idx"] >= 0):
+        k = mix["idx"][a]
+        ga = np.zeros(gain.shape[1:], complex)
+        if T["chfold"] is None:      # first iteration: nothing is known of these stations
+            gain[a] = ga
+            continue
+        for f in range(mix["w"].shape[0]):
+            w = mix["w"][f, t, k]
+            nz = w > 0
+            ch = T["chfold"] == f
+            if not nz.any() or not ch.any():
+                continue
+            tec = mix["tec"][f, t, k, nz].astype(float)
+            ph = ta.phases(info.nu[ch], tec, mix["off"][f, t, k, nz].astype(float), T["delay"][t, a], c3,
+                           kap[a] * tec + cen[a] if fr else None)
+            ga[:, ch] = (w[nz][:, None, None] * np.exp(1j * ph)).sum(axis=0)
+        gain[a] = ga
+
+
+def timetrack_softjob(job):
+    """
+    The soft track of unit u made without the channels of a cross-validation fold, per time slot
+    (timeaxis.soft_track, soft_mixture): (job, (tec, offset, weight, certainty)), the TEC absolute;
+    (job, None) when it cannot be made.
+    """
+    u, fold = job
+    T = G["tt"]
+    z, n, F, fi, blk, tsec, o, _, prior, ref = timetrack_inputs(u)
+    p = ta.prepare(z, n, F, fi, blk, prior)
+    if p is None:
+        return job, None
+    z, n, F, blk, c = p
+    S = ta.soft_track(z, n, F, fi, blk, tsec, o, T["softL"][u], c, fold, ref)
+    if S is None:
+        return job, None
+    tec, off, w = ta.soft_mixture(S, tsec, o)
+    return job, (tec.astype(np.float32), off.astype(np.float32), w.astype(np.float32), S["pmax"], S["amp"])
+
+
+def timetrack_phase_per_tec(u):
+    """
+    Phase per TECU of the tracker channels of unit u: F (nF, nf) and its row per time slot.
+    K (1/nu + C3/nu^3), with a tied Faraday rotation -+ kappa lambda^2 for the two
+    polarisations; C3 and kappa per solution interval, kappa in steps of 2e-4 rad/m^2 per TECU
+    (the TEC of the tracker is the small part around the reference TEC).
+    """
+    S, T = G["S"], G["tt"]
+    nu, a = T["nu"], T["first"][u]
+    kq = np.round(T["kap"][:, a] / 2e-4) * 2e-4
+    rows, inv = np.unique(np.column_stack([T["c3"], kq]), axis=0, return_inverse=True)
+    base = K_TEC * (1 / nu[None, :] + rows[:, :1] / nu[None, :] ** 3)
+    if T["fr"]:
+        pol = rows[:, 1:] * (C_LIGHT / nu[None, :]) ** 2
+        F = np.concatenate([base - pol, base + pol], axis=1)
+    else:
+        F = base
+    return F, np.ravel(inv)[np.minimum(np.arange(T["nslot"]) // S["solint"], len(inv) - 1)]
+
+
+def timetrack_inputs(u):
+    """The spectra and settings of unit u as timeaxis.track_station takes them."""
+    T = G["tt"]
+    F, fi = timetrack_phase_per_tec(u)
+    nblk = len(T["nu"])
+    blk = np.tile(np.arange(nblk), 2 if T["fr"] else 1)
+    a = T["first"][u]
+    prior = (T["tec"][:, a] - T["tecref"][:, a], T["off"][:, a])
+    return T["z"][u], T["n"][u], F, fi, blk, T["tsec"], T["opts"], T["L"][u], prior, T["tecref"][:, a]
+
+
+def timetrack_cvjob(job):
+    """One fold of the cross-validation of window length L of unit u: (job, score per slot)."""
+    u, L, fold, slow = job
+    z, n, F, fi, blk, tsec, o, _, prior, ref = timetrack_inputs(u)
+    p = ta.prepare(z, n, F, fi, blk, prior)
+    if p is None:
+        return job, None
+    z, n, F, blk, c = p
+    return job, ta.cv_fold(z, n, F, fi, blk, tsec, o, L, c, fold, slow, ref)
+
+
+def timetrack_windows(todo):
+    """
+    The window length of every unit in `todo` by cross-validation (timeaxis.WindowSearch), with
+    the fits of all units, lengths and folds side by side: {unit: (length, scores, score with
+    the slow offset)}. Units without data are left out.
+    """
+    T = G["tt"]
+    o = T["opts"]
+    search = {}
+    for u in todo:
+        z, n, F, fi, blk, tsec, _, start, prior, _ = timetrack_inputs(u)
+        p = ta.prepare(z, n, F, fi, blk, prior)
+        if p is not None:
+            search[u] = ta.WindowSearch(p[1], len(tsec), o, p[4], start)
+    while True:
+        need = {u: s.need() for u, s in search.items()}
+        jobs = [(u, L, f, False) for u, Ls in need.items() for L in Ls for f in range(o.folds)]
+        if not jobs:
+            break
+        got = dict(parallel_map(timetrack_cvjob, jobs, "timetrack windows"))
+        for u, s in search.items():
+            for L in need[u]:
+                s.add(L, ta.cv_sum([got[(u, L, f, False)] for f in range(o.folds)]))
+            s.step()
+    chosen = {u: s.result() for u, s in search.items()}
+    if o.slow > 0:
+        jobs = [(u, L, f, True) for u, (L, sc) in chosen.items() if L in sc for f in range(o.folds)]
+        got = dict(parallel_map(timetrack_cvjob, jobs, "timetrack windows"))
+        chosen = {u: (L, sc, ta.cv_sum([got[(u, L, f, True)] for f in range(o.folds)]) if L in sc else None)
+                  for u, (L, sc) in chosen.items()}
+    return chosen
+
+
+def timetrack_station(u):
+    """The track of unit u from its spectra in G['tt'] (timeaxis.track_station): (u, track)."""
+    T = G["tt"]
+    z, n, F, fi, blk, tsec, o, start, prior, ref = timetrack_inputs(u)
+    r = ta.track_station(z, n, F, fi, blk, tsec, o, start, prior, ref, T["chosen"].get(u))
+    if r is not None and T.get("rmfit"):
+        r["dx_rm"] = ta.slow_rm(z, n, F, fi, blk, tsec, o, r, prior=prior, ref=ref, **T["rmfit"])
+    if r is not None:
+        for k in ("rho", "wkey", "lohi", "line"):
+            r.pop(k, None)
+    return u, r
+
+
+def timetrack_run(results, t_start):
+    """
+    The time-axis tracker (treemf.timetrack; timeaxis.py) after the solve: station spectra per
+    time slot from the solutions in `results`, a track of TEC and offset per station, iterated.
+    The results get one sub-solution per time slot (S['nsub'] becomes solint): the tracks, and
+    the solutions of the solve for the stations that the tracker does not detect. Returns the
+    diagnostics for <h5parm>.timetrack.npz (None when there is nothing to track).
+    """
+    c, S = G["c"], G["S"]
+    info, tm, nant, nint, solint, nsub = S["info"], c["treemf"], S["nant"], S["nint"], S["solint"], S["nsub"]
+    refs = [r["ref"] for r in results.values() if r["ref"] >= 0]
+    if not refs:
+        return None
+    vals, cnt = np.unique(refs, return_counts=True)
+    ref0 = int(vals[np.argmax(cnt)])
+    fr = tm["fr"] == "tied"
+    nslot, ntot, rep = info.nslot, nint * solint, solint // nsub
+    _, unit_of = np.unique(S["group_of"], return_inverse=True)
+    unit_of = np.ravel(unit_of)
+    nunit = int(unit_of.max()) + 1
+    members = [np.flatnonzero(unit_of == u) for u in range(nunit)]
+    tsec = np.arange(ntot) * info.dt
+    # the solve on the slot grid, relative to one reference
+    first = {k: np.zeros((ntot, nant)) for k in ("tec", "phase", "delay", "rm", "weight")}
+    c3 = np.zeros(nint)
+    for i, r in results.items():
+        if r["ref"] < 0:
+            continue
+        sl = slice(i * solint, (i + 1) * solint)
+        for k in ("tec", "phase", "delay", "rm"):
+            v = np.repeat(r[k], rep, axis=0)
+            first[k][sl] = v - v[:, [ref0]]
+        w = np.repeat(r["weight"], rep, axis=0)
+        first["weight"][sl] = np.where(w[:, [ref0]] > 0, w, 0.0)
+        c3[i] = r.get("c3") or 0.0
+    kap, cen = np.zeros((nint, nant)), np.zeros((nint, nant))
+    if fr:
+        for i in range(nint):
+            kap[i], cen[i] = fr_tied_terms(i, ref0)
+    ok1 = first["weight"] > 0
+    cur = dict(tec=first["tec"].copy(), off=first["phase"].copy(), ok=ok1.copy())
+    if MODELS[tm["model"]][2] and tm["timetrack_delaywin"] > 0:
+        delay = ta.smooth_series(first["delay"], ok1, tsec, 60 * tm["timetrack_delaywin"])
+        if tm["timetrack_delaymodel"] == "clock" or (tm["timetrack_delaymodel"] == "auto"
+                                                     and tm["delaycentre"] == "clock"):
+            delay = timetrack_clock(first["delay"], ok1, tsec, delay, rep, ref0)
+        # the solve's solutions with the slow delay: TEC and offset take over the phase of the
+        # delay difference (a delay is close to a TEC and an offset; without this the
+        # solutions of the other stations would be off by 2 pi nu times that difference)
+        a_tec, a_off = ta.delay_as_tec_offset(info.nu)
+        dd = np.where(ok1, first["delay"] - delay, 0.0)
+        cur["tec"] += a_tec * dd
+        cur["off"] += a_off * dd
+    else:
+        delay = first["delay"].copy()
+    start = dict(tec=cur["tec"].copy(), off=cur["off"].copy())
+    # weight of every station as a partner: how reliable its current solutions are (1: all)
+    pw = np.ones(nant)
+    cold = np.zeros(nant, bool)
+    refzero = np.zeros(nant, bool)
+    if tm["timetrack_partnerweight"]:
+        # A station whose solutions of the solve are not continuous in time (they are fitted to
+        # noise): the single solutions of the solve are no guide for it. The tracker starts it
+        # from the median of its solutions over an hour (the 10-min version of noise would have
+        # slopes that the windows cannot follow; the median over an hour still follows a slow
+        # drift where part of the solutions is right), with offset zero, and until it is
+        # detected it counts as a partner of the other stations only by how reliable it is: its
+        # gain would otherwise print the noise of the baselines it shares with them into their
+        # spectra, coherent across the band. The other stations are partners as they are.
+        Fnu = K_TEC * (1 / info.nu + float(np.median(c3)) / info.nu ** 3)
+        pw0 = ta.solution_continuity(cur["tec"], cur["off"], ok1, Fnu[::max(1, len(Fnu) // 24)])
+        cold = pw0 < ta.MIN_CONTINUITY
+        cold[ref0] = False
+        refzero = cold.copy()
+        pw = np.where(cold, pw0, 1.0)
+        slowref = ta.smooth_series(cur["tec"], ok1, tsec, 3600.0)
+        for d in (cur, start):
+            d["tec"][:, cold] = slowref[:, cold]
+            d["off"][:, cold] = 0.0
+        print("time-axis tracker: continuity of the solve's solutions: "
+              + " ".join(f"{info.names[a][:5]}:{pw0[a]:.2f}" for a in range(nant) if a != ref0), flush=True)
+        print(f"time-axis tracker: {int(cold.sum())} stations start from their hourly median (continuity "
+              f"below {ta.MIN_CONTINUITY:g})", flush=True)
+    pw_start = pw.copy()
+    # joint start: the stations whose solve failed are partners with the expected gain of a soft
+    # track, made per cross-validation fold of the channels (timeaxis.soft_track); nothing is
+    # known of them at the start
+    joint = bool(tm["timetrack_joint"]) and bool(cold.any())
+    # channel blocks of the tracker
+    blocks, nu = S["blocks"], info.nu
+    nb = tm["timetrack_nchan"]
+    if nb == "auto":
+        width = (nu[-1] - nu[0]) / max(len(nu) - 1, 1) * len(nu) / len(blocks)
+        nb = int(2.0 / (K_TEC * width / nu.min() ** 2))
+        nb = max(1, min(nb, len(blocks) // 24))
+    starts = np.asarray(blocks[::nb])
+    nu_t = np.add.reduceat(nu, starts) / np.diff(np.append(starts, len(nu)))
+    o = ta.options(dt=info.dt, tecrange=tm["timetrack_tecrange"], tecstep=0.8 * nu.min() / K_TEC,
+                   ratemax=tm["timetrack_ratemax"], slow=tm["timetrack_slow"],
+                   maxwin=max(2, int(tm["timetrack_maxwindow"] / info.dt)),
+                   window=tm["timetrack_window"], look=tm["timetrack_look"], ncandmax=max(16, tm["timetrack_ncand"]),
+                   flagtime=60 * tm["timetrack_flagtime"])
+    # the slow rotation measure of a tied Faraday rotation, fitted by the tracker (timeaxis.rm_from_hands)
+    rmfit = None
+    if tm["timetrack_rmfit"] and fr:
+        lam2 = (C_LIGHT / nu_t) ** 2
+        nrm = max(1, int(round(tm["timetrack_rmfitmax"] / 0.004)))
+        rmfit = dict(pol=np.repeat([0, 1], len(nu_t)), lam2=np.tile(lam2, 2),
+                     xs=np.arange(-nrm, nrm + 1) * tm["timetrack_rmfitmax"] / nrm, width=60 * float(tm["fr_slowblock"]))
+        if G.get("fr_S") is not None:
+            # the slow RM that the tracker starts from: a block of the solve that is far from the
+            # median of the blocks of its station is taken as failed and starts from that median
+            S0 = G["fr_S"] - G["fr_S"][:, [ref0]]
+            med = np.median(S0, axis=0)
+            mad = 1.4826 * np.median(np.abs(S0 - med), axis=0)
+            out = np.abs(S0 - med) > np.maximum(0.05, 4 * mad)[None, :]
+            cen = cen + np.where(out, med[None, :] - S0, 0.0)
+            if out.any():
+                print("time-axis tracker: slow RM of the solve replaced by the median of the station in "
+                      f"{100 * out[:, np.arange(nant) != ref0].mean():.1f}% of the solution intervals ("
+                      + ", ".join(f"{info.names[a][:5]} {100 * out[:, a].mean():.0f}%"
+                                  for a in np.flatnonzero(out.any(axis=0))) + ")", flush=True)
+    cen0 = cen.copy()
+    mix, chfold = None, None
+    if joint:
+        cidx = -np.ones(nant, int)
+        cidx[cold] = np.arange(int(cold.sum()))
+        nmix = 3 * o.softkeep
+        mix = dict(idx=cidx, **{k: np.zeros((o.folds, ntot, int(cold.sum()), nmix), np.float32) for k in ("tec", "off", "w")})
+        pw[cold] = 1.0
+        print(f"time-axis tracker: joint start of {int(cold.sum())} stations (soft tracks, {o.folds} folds of the "
+              "channel blocks)", flush=True)
+    print(f"time-axis tracker: {nunit - 1} stations relative to {info.names[ref0]}, {nslot} time slots "
+          f"of {info.dt:.3f} s, {len(starts)} channel blocks of {nb} x {c['nchan']} channels"
+          f"{' per polarisation' if fr else ''}, TEC grid +-{o.tecrange:g} in steps of {o.tecstep:.2g} "
+          f"TECU, {tm['timetrack_iter']} to {max(tm['timetrack_iter'], tm['timetrack_maxiter'])} iterations", flush=True)
+    data_slot = np.zeros((nunit, ntot), bool)
+    used = np.zeros(nunit, bool)
+    Lprev = [None] * nunit
+    diag = {}
+    nf = (2 if fr else 1) * len(starts)
+    Fbar = K_TEC / float(np.mean(info.nu))
+    change_before, nused_before, change_low, stalled = np.inf, 0, np.inf, 0
+    for it in range(max(tm["timetrack_iter"], tm["timetrack_maxiter"]) + (4 if joint else 0)):
+        before = (cur["tec"].copy(), cur["off"].copy())
+        tecref = ta.smooth_series(cur["tec"], cur["ok"], tsec, 600.0)
+        if refzero.any():
+            tecref[:, refzero] = slowref[:, refzero]
+        G["tt"] = dict(unit_of=unit_of, nunit=nunit, starts=starts, fr=fr, tec=cur["tec"], off=cur["off"],
+                       ok=cur["ok"], delay=delay, tecref=tecref, kap=kap, cen=cen, c3=c3, pw=pw.copy(),
+                       mix=mix, chfold=chfold, rmfit=rmfit)
+        z = np.zeros((nunit, ntot, nf), np.complex64)
+        n = np.zeros((nunit, ntot, nf), np.float32)
+        for i, zi, ni in parallel_map(timetrack_spectra, list(range(nint)), "timetrack spectra",
+                                      intervals=lambda job: [job]):
+            z[:, i * solint:(i + 1) * solint], n[:, i * solint:(i + 1) * solint] = zi, ni
+        if joint and o.foldmap is None:
+            # the cross-validation folds of the joint start are the same for all stations: the
+            # channel blocks that have data, in turn
+            has = np.any(n > 0, axis=(0, 1)).reshape(-1, len(starts)).any(axis=0)
+            o.foldmap = (np.cumsum(has) - 1) % o.folds
+            chfold = o.foldmap[np.searchsorted(starts, np.arange(len(nu)), side="right") - 1]
+        G["tt"].update(z=z, n=n, tsec=tsec, opts=o, nu=nu_t, L=Lprev, nslot=ntot,
+                       first=[int(m[0]) for m in members])
+        todo = [u for u in range(nunit) if u != unit_of[ref0] and np.any(n[u] > 0)]
+        G["tt"]["chosen"] = timetrack_windows(todo) if o.window == 0 else {}
+        res = dict(parallel_map(timetrack_station, todo, "timetrack"))
+        certain = {}
+        if joint:
+            softu = [u for u in todo if cold[members[u][0]] and res[u] is not None]
+            G["tt"]["softL"] = {u: res[u]["L"] for u in softu}
+            got = dict(parallel_map(timetrack_softjob, [(u, f) for u in softu for f in range(o.folds)],
+                                    "timetrack soft"))
+            mix = dict(idx=cidx, **{k: np.zeros_like(mix[k]) for k in ("tec", "off", "w")})
+            for (u, f), v in got.items():
+                if v is None:
+                    continue
+                m = min(v[0].shape[1], nmix)
+                for a in members[u]:
+                    for k, arr in zip(("tec", "off", "w"), v[:3]):
+                        mix[k][f, :, cidx[a], :m] = arr[:, :m]
+                certain.setdefault(u, []).append(v[3:5])
+        print(f"  tracker iteration {it + 1} ({time.time() - t_start:.0f} s)\n"
+              "  station      window    S/N per slot  amplitude  detection  not highest peak  "
+              "offset  window scores", flush=True)
+        # the amplitude that a reliable station has here (1 for a perfect model)
+        level = 1.0
+        if cold.any():
+            amps = [res[u]["cvamp"] for u in todo if res[u] is not None and not cold[members[u][0]]
+                    and np.isfinite(res[u]["cvamp"]) and res[u]["cvsnr"] >= ta.MIN_CVSNR]
+            if len(amps) >= 3:
+                level = float(np.median(amps))
+        for u in todo:
+            r, a = res[u], members[u]
+            name = info.names[a[0]] + (f" (+{len(a) - 1})" if len(a) > 1 else "")
+            if r is None:
+                used[u] = False
+                continue
+            Lprev[u] = r["L"]
+            # used when detected: the channels left out of the track sum coherently with it.
+            # (The coherent sum of the solve's own solutions over the same spectra is no
+            # measure: those solutions were fitted to these channels, noise included.)
+            used[u] = not np.isfinite(r["cvsnr"]) or r["cvsnr"] >= ta.MIN_CVSNR
+            g = r["good"]
+            is_cold = bool(cold[a[0]])
+            soft = False
+            if is_cold:
+                amp_rel = r["cvamp"] / level
+                if np.isfinite(amp_rel) and amp_rel > 1.5:
+                    # an amplitude far above that of a signal: the track follows noise that it
+                    # shares with the solutions of its partners
+                    used[u] = False
+                    amp_rel = 0.0
+                # the track of a station that is not detected is still its best guess: as a
+                # partner it counts by its cross-validated amplitude
+                soft = not used[u] and np.isfinite(amp_rel) and amp_rel > 0
+            nlost = 0
+            if used[u] and r.get("lost") is not None:
+                # time ranges in which the track is lost: no solution there
+                nlost = int((g & r["lost"]).sum())
+                g = g & ~r["lost"]
+            if used[u] or soft:
+                cur["tec"][np.ix_(g, a)] = tecref[np.ix_(g, a)] + r["tec"][g, None]
+                cur["off"][np.ix_(g, a)] = r["off"][g, None]
+                cur["ok"][:, a] = g[:, None]
+            else:
+                cur["tec"][:, a], cur["off"][:, a] = start["tec"][:, a], start["off"][:, a]
+                cur["ok"][:, a] = ok1[:, a]
+                cen[:, a] = cen0[:, a]
+            dxrm = r.get("dx_rm") if used[u] else None
+            if dxrm is not None:
+                # the slow RM that the tracker fitted: the next iteration takes it out
+                cen[:, a] += dxrm[:nint * solint].reshape(nint, solint).mean(axis=1)[:, None]
+            if is_cold:
+                refzero[a] = not used[u]
+                pw[a] = 1.0 if used[u] or joint else (float(np.clip(amp_rel, 0.0, 1.0)) if soft else pw_start[a])
+            cv = " ".join(f"{L}:{v:.3f}" for L, v in sorted(r["cv"].items()))
+            note = f"lost {100 * nlost / max(len(g), 1):.0f}%  " if nlost else ""
+            if dxrm is not None and np.any(dxrm != 0):
+                note += f"rm {dxrm.min():+.3g}..{dxrm.max():+.3g}  "
+            print(f"  {name:12s} {r['L']:4d} ({r['L'] * info.dt:5.0f} s) {r['snr1']:8.2f}      "
+                  f"{r['amp']:.3f}   {r['cvsnr']:8.1f}   {100 * r['switched']:8.1f}%      "
+                  f"{'slow  ' if r['slow'] else 'window'}{'' if used[u] else '   NOT USED'}  "
+                  f"{'w ' + format(pw[a[0]], '.2f') + '  ' if cold[a[0]] and not joint else ''}"
+                  f"{'a %.2f p %.2f  ' % tuple(np.mean(certain[u], axis=0)[::-1]) if u in certain else ''}{note}{cv}", flush=True)
+            diag[info.names[a[0]]] = r
+        data_slot = np.any(n > 0, axis=2)
+        del z, n
+        # how much the solutions of the tracked stations changed in this iteration: the rms over
+        # the time slots of the change of the phase at the band centre
+        ch = []
+        for u in np.flatnonzero(used):
+            a0 = members[u][0]
+            d = -Fbar * (cur["tec"][:, a0] - before[0][:, a0]) + cur["off"][:, a0] - before[1][:, a0]
+            ch.append(np.sqrt(np.mean(np.angle(np.exp(1j * d[cur["ok"][:, a0]])) ** 2)))
+        change = float(np.median(ch)) if ch else 0.0
+        print(f"  change of the tracks in this iteration: median {change:.3f} rad"
+              + (f", largest {max(ch):.3f} rad" if ch else ""), flush=True)
+        # after timetrack_iter iterations: go on only while the tracks are not settled and the
+        # change still falls (at the lowest S/N it stays at a level and more rounds add nothing)
+        if joint:
+            # the joint start settles slowly: it goes on while it finds more stations or the change
+            # of the tracks reaches a new low, and stops after two iterations without either
+            nused = int(used.sum())
+            if nused > nused_before or change < change_low:
+                stalled = 0
+            else:
+                stalled += 1
+            nused_before, change_low = max(nused, nused_before), min(change, change_low)
+            if it + 1 >= tm["timetrack_iter"] and (change <= tm["timetrack_tol"] or stalled >= 2):
+                break
+            continue
+        if it + 1 >= tm["timetrack_iter"] and (change <= tm["timetrack_tol"] or change > 0.85 * change_before):
+            break
+        change_before = change
+    G["tt"] = None
+    # the results on the slot grid
+    tracked = np.zeros(nant, bool)
+    slot_ok = np.zeros((ntot, nant), bool)
+    for u in np.flatnonzero(used):
+        tracked[members[u]] = True
+        slot_ok[:, members[u]] = (cur["ok"][:, members[u][0]] & data_slot[u])[:, None]
+    # the stations that are not tracked keep the solutions of the solve, with their weights or flagged
+    wfirst = first["weight"] if tm["timetrack_undetected"] == "solve" else np.zeros((ntot, nant))
+    for i, r in results.items():
+        sl = slice(i * solint, (i + 1) * solint)
+        old_w = np.repeat(r["weight"], rep, axis=0)
+        w = np.where(tracked[None, :], slot_ok[sl], wfirst[sl])
+        w[:, ref0] = np.any(old_w > 0)
+        r["detected"] = np.repeat(r["detected"], rep, axis=0)
+        r["tec"] = np.where(tracked[None, :], cur["tec"][sl], first["tec"][sl])
+        r["phase"] = np.where(tracked[None, :], cur["off"][sl], first["phase"][sl])
+        r["delay"] = np.where(tracked[None, :], delay[sl], first["delay"][sl])
+        r["rm"] = np.where(tracked[None, :], kap[i][None, :] * cur["tec"][sl] + cen[i][None, :],
+                           first["rm"][sl]) if fr else np.zeros((solint, nant))
+        r["weight"] = w.astype(float)
+        if r["ref"] >= 0:
+            r["ref"] = ref0
+    S["nsub"] = solint
+    names = sorted(diag)
+    print(f"time-axis tracker: {int(used.sum())} of {len(used) - 1} stations tracked, solutions per time "
+          f"slot ({time.time() - t_start:.0f} s)", flush=True)
+    return dict(ant=np.array(names), window=np.array([diag[k]["L"] for k in names]),
+                window_seconds=np.array([diag[k]["L"] * info.dt for k in names]),
+                snr_slot=np.array([diag[k]["snr1"] for k in names]),
+                amplitude=np.array([diag[k]["amp"] for k in names]),
+                detection=np.array([diag[k]["cvsnr"] for k in names]),
+                slow_offset=np.array([bool(diag[k]["slow"]) for k in names]),
+                used=np.array([bool(used[unit_of[info.names.index(k)]]) for k in names]),
+                reference=info.names[ref0],
+                **{f"scores_{k}": np.array(sorted(diag[k]["cv"].items())) for k in names},
+                **{f"windows_{k}": np.column_stack([diag[k]["tcs"], diag[k]["sel"]]) for k in names})
 
 
 def solve_chunk(intervals):
@@ -2677,6 +3454,296 @@ def delay_track(t_start):
         print(f"  {names[a]:10} {inf['nint'][a]:5d} int  score {inf['score'][a]:9.1f} / "
               f"{inf['null'][a]:9.1f}  {trk}")
     return centre, blk, inf
+
+
+def clock_track(t_start):
+    """
+    Delay-window centres from a clock model per station (delaycentre=clock; clockmodel.py): per
+    interval and antenna (s), the model per clock block and the per-antenna statistics.
+
+    The delay-TEC maps of the intervals (as for the delay track) are summed over blocks of
+    clock_block minutes and the TEC is marginalised per block. The clock model (continuous,
+    piecewise linear, rate at most clock_ratemax, knots clock_minseg apart) is fitted to the
+    block profiles of the whole observation. It is used when its score beats the same fit on
+    all delaytrack_nperm sets of profiles in which every block is shifted along the delay axis
+    by a random amount. A station with blocks that set the delay on their own
+    (delaytrack_margin) of which a fifth or more (and at least 3) lie more than 30 ns from its
+    model does not behave as a clock: it gets the path through its decisive blocks instead, and
+    no clock prior.
+    """
+    c, S = G["c"], G["S"]
+    tm, nint, nant, names = c["treemf"], S["nint"], S["nant"], S["info"].names
+    wide, clock_of = S["wide"], S["clock_of"]
+    nblock = int(clock_of.max()) + 1
+    stack = BlockStack(nblock, nant, len(wide.tecs), len(wide.taus), 0)
+    res = parallel_map(profile_interval, range(nint), "clock model", ordered=True, chunksize=2,
+                       intervals=lambda i: [i])
+    ref0, nskip = None, 0
+    for i, ref, maps, lp in res:
+        if ref < 0:
+            continue
+        ref0 = ref if ref0 is None else ref0
+        if ref != ref0:
+            nskip += 1
+            continue
+        stack.add(clock_of[i], maps, lp)
+    if ref0 is None:
+        return np.zeros((nint, nant)), None, None
+    tint = (np.arange(nint) + 0.5) * S["solint"] * S["info"].dt
+    tb = np.array([tint[clock_of == b].mean() for b in range(nblock)])
+    ratemax = tm["clock_ratemax"] * 1e-9 / 3600.0
+    minseg = 60.0 * tm["clock_minseg"]
+    knots = clk.knot_grid(tb.min(), tb.max(), minseg)
+    rng = np.random.default_rng(0)
+    centre, model = np.zeros((nint, nant)), np.zeros((nblock, nant))
+    info = dict(used=np.zeros(nant, bool), clock=np.zeros(nant, bool), score=np.zeros(nant),
+                null=np.zeros(nant), nint=stack.count.sum(axis=0), short=np.zeros(nant, bool),
+                decisive=np.zeros(nant), short_track=np.zeros((0, nant)), clock_knots=knots,
+                clock_delay=np.zeros((len(knots), nant)), clock_rate=np.zeros((len(knots) - 1, nant)),
+                clock_kinks=np.zeros(nant, int), clock_of=clock_of, clock_time=tb,
+                clock_disagree=np.zeros(nant))
+    taus = None
+    prof = {}
+    for a in sorted(stack.sums):
+        Sb, taus = stack.profiles(a, wide.taus)
+        prof[a] = Sb.astype(np.float32)
+        has = stack.count[:, a] > 0
+        sets = [Sb] + [np.stack([np.roll(r, k) for r, k in zip(Sb, rng.integers(0, Sb.shape[1], nblock))])
+                       for _ in range(tm["delaytrack_nperm"])]
+        fit = clk.detect(np.stack(sets), taus, tb, ratemax, minseg, tm["clock_kinkpenalty"])
+        info["score"][a], info["null"][a] = fit["score"], fit["null"]
+        if not fit["used"]:
+            continue
+        info["used"][a] = True
+        dec = has & (peak_margin(Sb, taus) >= tm["delaytrack_margin"])
+        far = dec & (np.abs(taus[np.argmax(Sb, axis=1)] - fit["model"]) > 30e-9)
+        info["decisive"][a] = dec[has].mean() if np.any(has) else 0.0
+        info["clock_disagree"][a] = far.sum() / max(dec.sum(), 1)
+        if far.sum() >= max(3, 0.2 * dec.sum()):
+            step = max(1, int(np.ceil(ratemax * 60 * tm["clock_block"] / abs(taus[1] - taus[0]))))
+            path, _ = viterbi(Sb, np.where(dec[:-1] & dec[1:], len(taus), step))
+            model[:, a] = taus[path]
+            info["short"][a] = True
+            centre[:, a] = np.interp(tint, tb, model[:, a])
+            continue
+        info["clock"][a] = True
+        model[:, a] = fit["model"]
+        info["clock_delay"][:, a], info["clock_rate"][:, a] = fit["delay"], fit["rate"]
+        info["clock_kinks"][a] = fit["nkink"]
+        centre[:, a] = clk.evaluate(fit, tint)
+    info["clock_taus"] = np.zeros(0) if taus is None else taus
+    info["clock_profiles"] = np.stack([prof.get(a, np.zeros((nblock, len(info["clock_taus"])), np.float32))
+                                       for a in range(nant)])
+    binw = abs(taus[1] - taus[0]) * 1e9 if taus is not None and len(taus) > 1 else 0.0
+    print(f"clock model ({time.time() - t_start:.0f} s): reference {names[ref0]}"
+          f"{f' ({nskip} intervals with another reference left out)' if nskip else ''}, search "
+          f"+-{tm['delaytrack_search']:g} ns (bins {binw:.3g} ns), TEC wander "
+          f"{tm['delaytrack_tecwander']:g} TECU, nodes >= {tm['delaytrack_nodetime']:g} s, {nblock} blocks "
+          f"of {tm['clock_block']:g} min, knots {tm['clock_minseg']:g} min apart, rate at most "
+          f"{tm['clock_ratemax']:g} ns/h, penalty per rate change {tm['clock_kinkpenalty']:g}; prior width "
+          f"{tm['clock_sigma']:g} ns; score vs largest of {tm['delaytrack_nperm']} shuffled; delay at the "
+          f"knots (ns), rate changes, largest rate (ns/h)")
+    odd = []
+    for a in range(nant):
+        if info["nint"][a] == 0:
+            continue
+        if info["clock"][a]:
+            d, r = 1e9 * info["clock_delay"][:, a], 3.6e12 * info["clock_rate"][:, a]
+            trk = " ".join(f"{v:6.1f}" for v in d) + f"  changes {info['clock_kinks'][a]}  rate {np.abs(r).max():.1f}"
+            if np.abs(d).max() > 70 or np.abs(r).max() > 0.95 * tm["clock_ratemax"]:
+                odd.append(names[a])
+        elif info["short"][a]:
+            trk = (f"not a clock ({info['clock_disagree'][a]:.0%} of its decisive blocks off the model): "
+                   "path through the decisive blocks " + " ".join(f"{1e9 * v:6.1f}" for v in model[::6, a]))
+        else:
+            trk = "not used (centre 0, no prior)"
+        print(f"  {names[a]:10} {info['nint'][a]:5d} int  score {info['score'][a]:9.1f} / "
+              f"{info['null'][a]:9.1f}  {trk}")
+    if odd:
+        print("clock model: beyond 70 ns of 0 or at the rate limit (check the data and the fit): "
+              + ", ".join(odd))
+    return centre, model, info
+
+
+def clock_from_solutions(results, t_start):
+    """
+    The clock model of every station from the solved delays (clockmodel.fit_points), for the
+    second pass of delaycentre=clock. The solve uses all baselines of a station, the block
+    profiles of clock_track only those to the reference, so this model also exists for stations
+    without baselines to the reference (a uv cut), and it is better for weak stations. Sets the
+    delay-window centres (G['centre']) to the model and the width of the Gaussian delay prior
+    around it per station (G['clock_sig']): clock_sigma and the error estimate of the model
+    (half the difference of the models from the even and the odd solutions) added in
+    quadrature. A station whose width would exceed half the delay bound gets no prior and keeps
+    its centre. Returns the arrays for <h5parm>.delaycentre.npz, or None without solutions.
+    """
+    c, S = G["c"], G["S"]
+    tm, nint, nant, nsub, names = c["treemf"], S["nint"], S["nant"], S["nsub"], S["info"].names
+    refs = [r["ref"] for r in results.values() if r["ref"] >= 0]
+    if not refs:
+        return None
+    vals, cnt = np.unique(refs, return_counts=True)
+    ref0 = int(vals[np.argmax(cnt)])
+    d, w = np.zeros((nint * nsub, nant)), np.zeros((nint * nsub, nant))
+    for i, r in results.items():
+        if r["ref"] != ref0:
+            continue
+        sl = slice(i * nsub, (i + 1) * nsub)
+        dl = np.atleast_2d(r["delay"])
+        d[sl], w[sl] = dl - dl[:, [ref0]], np.atleast_2d(r["weight"])
+    t = (np.arange(nint * nsub) + 0.5) * S["info"].dt * S["solint"] / nsub
+    tint = (np.arange(nint) + 0.5) * S["info"].dt * S["solint"]
+    ratemax, minseg = tm["clock_ratemax"] * 1e-9 / 3600.0, 60.0 * tm["clock_minseg"]
+    knots = clk.knot_grid(t.min(), t.max(), minseg)
+    centre = np.zeros((nint, nant)) if G.get("centre") is None else G["centre"].copy()
+    sig = np.full(nant, np.inf)
+    out = dict(clock2_knots=knots, clock2_delay=np.zeros((len(knots), nant)), clock2_err=np.full(nant, np.nan),
+               clock2_core=np.full(nant, np.nan), clock2_outside=np.full(nant, np.nan),
+               clock2_sigma=sig, clock2_ref=ref0)
+    lines = []
+    for a in range(nant):
+        if a == ref0 or not np.any(w[:, a] > 0):
+            continue
+        fit = clk.fit_points(d[:, a], w[:, a], t, ratemax, minseg, tm["clock_kinkpenalty"],
+                             block=60.0 * tm["clock_block"], window=2 * tm["delaymax"] * 1e-9)
+        if fit is None:
+            continue
+        err = np.inf if fit["err"] is None else fit["err"]
+        total = float(np.hypot(tm["clock_sigma"] * 1e-9, err))
+        out["clock2_delay"][:, a] = np.interp(knots, fit["knots"], fit["delay"])
+        out["clock2_err"][a], out["clock2_core"][a], out["clock2_outside"][a] = err, fit["core"], fit["outside"]
+        use = total <= 0.5 * tm["delaymax"] * 1e-9
+        if use:
+            centre[:, a] = clk.evaluate(fit, tint)
+            sig[a] = total
+        lines.append(f"  {names[a]:10} " + " ".join(f"{1e9 * v:6.1f}" for v in out["clock2_delay"][:, a])
+                     + f"  changes {fit['nkink']}  core {1e9 * fit['core']:.1f} ns  outside {fit['outside']:.2f}  "
+                     + (f"prior width {1e9 * total:.1f} ns" if use else "no prior (model too uncertain)"))
+    if not np.any(np.isfinite(sig)):
+        return None
+    G["centre"], G["clock_sig"] = centre, sig
+    print(f"clock model from the solved delays ({time.time() - t_start:.0f} s): reference {names[ref0]}, knots "
+          f"{tm['clock_minseg']:g} min apart, rate at most {tm['clock_ratemax']:g} ns/h; delay at the knots (ns), "
+          f"rate changes, width of the core of the solutions, fraction outside it, width of the delay prior "
+          f"(clock_sigma {tm['clock_sigma']:g} ns and the error of the model); solving again with the prior")
+    print("\n".join(lines), flush=True)
+    return out
+
+
+def timetrack_clock(delay, ok, tsec, slow, rep, ref0):
+    """
+    The delay that the tracker keeps fixed as a clock model (timetrack_delaymodel=clock): per
+    station the model fitted to the delays of the solve (clockmodel.fit_points; delay and ok on
+    the slot grid, each solution repeated rep times), evaluated at the slot times. A station
+    whose model is too uncertain (its error estimate and clock_sigma together above half the
+    delay bound) keeps the slow delay `slow` (the medians over timetrack_delaywin).
+
+    The delay also has parts that the clock model does not follow: changes within clock_minseg,
+    and on a poor model of the sky the delay that the model error gives. Where the medians are
+    precise they hold those parts, so the two are combined per station:
+    clock + w (median - clock), w = v / (v + s^2), with s the error of a median (from the
+    scatter of the solutions about the median of their window of timetrack_delaywin) and v the
+    variance of the medians about the clock model beyond s^2; w is 0 while that total variance
+    is below 2 s^2 and counts in full from 4 s^2. Where the medians scatter about the model by
+    about their own error (low S/N) this is the clock model; where they differ from it by
+    clearly more (high S/N, or a delay that is not a clock) it is the medians.
+    """
+    tm = G["c"]["treemf"]
+    out = slow.copy()
+    idx = np.arange(0, len(tsec), max(1, rep))
+    width = 60.0 * tm["timetrack_delaywin"]
+    win = np.floor(tsec[idx] / max(width, 1e-9)).astype(int) if width > 0 else None
+    used = []
+    for a in range(delay.shape[1]):
+        if a == ref0 or ok[idx, a].sum() < 6:
+            continue
+        fit = clk.fit_points(delay[idx, a], ok[idx, a].astype(float), tsec[idx], tm["clock_ratemax"] * 1e-9 / 3600.0,
+                             60.0 * tm["clock_minseg"], tm["clock_kinkpenalty"], block=60.0 * tm["clock_block"],
+                             window=2 * tm["delaymax"] * 1e-9)
+        if fit is None or fit["err"] is None or \
+                np.hypot(tm["clock_sigma"] * 1e-9, fit["err"]) > 0.5 * tm["delaymax"] * 1e-9:
+            continue
+        model = clk.evaluate(fit, tsec)
+        wmed = 0.0
+        if win is not None:
+            s2, dev = [], []
+            for j in np.unique(win):
+                sel = (win == j) & ok[idx, a]
+                if sel.sum() < 4:
+                    continue
+                d = delay[idx[sel], a]
+                med = np.median(d)
+                s2.append((1.2533 * 1.4826 * np.median(np.abs(d - med))) ** 2 / sel.sum())
+                dev.append(med - np.median(model[idx[sel]]))
+            if len(dev) >= 4:
+                s2m = max(float(np.median(s2)), 1e-30)
+                vtot = (1.4826 * np.median(np.abs(np.asarray(dev) - np.median(dev)))) ** 2
+                v = max(vtot - s2m, 0.0)
+                # only where the medians differ from the model by clearly more than their error:
+                # at low S/N the two are equal up to the noise of the estimate, and a median of
+                # solutions that are mostly fitted to noise is no measure of the delay
+                wmed = float(np.clip((vtot / s2m - 2.0) / 2.0, 0.0, 1.0)) * v / (v + s2m)
+        out[:, a] = model + wmed * (slow[:, a] - model)
+        used.append((a, wmed))
+    print(f"time-axis tracker: delay from the clock model of the solve's delays for {len(used)} stations; "
+          "weight of the medians per station: "
+          + " ".join(f"{G['S']['info'].names[a][:5]}:{w:.2f}" for a, w in used), flush=True)
+    return out
+
+
+def clock_split(results, times, tec, phase, delay, weight, rm, parset_text, t_start):
+    """
+    The terms of the solved phases (treemf.clocksplit; clocksplit.py): clock, TEC, third-order
+    term, offset and rotation measure per station, written together to <h5parm>.split.h5, with
+    C3(t), the errors and the phase left over in <h5parm>.split.npz. The solutions themselves do
+    not change. tec, phase, delay, weight, rm: (ntime, nant) as they go to the h5parm.
+    """
+    c, S = G["c"], G["S"]
+    info, tm, nsub = S["info"], c["treemf"], S["nsub"]
+    refs = [r["ref"] for r in results.values() if r["ref"] >= 0]
+    if not refs:
+        return
+    vals, cnt = np.unique(refs, return_counts=True)
+    ref0 = int(vals[np.argmax(cnt)])
+    c3 = np.zeros(len(times))
+    for i, r in results.items():
+        c3[i * nsub:(i + 1) * nsub] = r.get("c3") or 0.0
+    # the weight of the channel blocks in the fits: the summed |w V M| of some intervals
+    wch = np.zeros(len(S["nu_blk"]))
+    for i in np.unique(np.linspace(0, S["nint"] - 1, 8).astype(int)):
+        for nd in prepare(int(i))["prob"]["nodes"]:
+            y = np.abs(nd["Y"])
+            wch += y.reshape(-1, y.shape[-1]).sum(axis=0)
+    out = csp.split(np.asarray(S["nu_blk"]), times, tec, phase, delay, weight, info.names, ref0, c3=c3,
+                    chanweight=wch, knot=60.0 * tm["clocksplit_knot"], c3knot=60.0 * tm["clocksplit_c3knot"],
+                    ratesig=tm["clocksplit_ratesig"], log=lambda x: print(x, flush=True))
+    if out is None:
+        print("WARNING: clock split: no station with enough solutions; no terms written")
+        return
+    u = info.used
+    ok = np.repeat((out["used"][u] & np.isfinite(out["clock"][:, u]).all(axis=0))[None, :], len(times), axis=0)
+    ok[:, np.asarray(u) == ref0] = True
+    nt = len(times)
+    val = dict(clock=out["clock"], tec=out["tec"], phase=np.repeat(out["offset"][None, :], nt, axis=0),
+               # LoSoTo's definition: phase = -1e21 tec3rd / nu^3
+               tec3rd=K_TEC * out["tec"] * out["c3"][:, None] / 1e21)
+    if rm is not None:
+        out["rm"] = np.where(np.isfinite(out["tec"]), rm - rm[:, [ref0]], np.nan)
+        val["rotationmeasure"] = out["rm"]
+        # the rotation measure per TECU, from the changes of both over the run
+        lab = []
+        for a in range(len(info.names)):
+            g = np.isfinite(out["tec"][:, a]) & np.isfinite(out["rm"][:, a])
+            if g.sum() > 50 and np.ptp(out["tec"][g, a]) > 0.1:
+                lab.append(f"{info.names[a]} {np.polyfit(out['tec'][g, a], out['rm'][g, a], 1)[0]:.4f}")
+        if lab:
+            print("  rotation measure per TECU of the split (rad/m^2): " + ", ".join(lab))
+    fn = c["h5parm"] + ".split.h5"
+    write_h5parm_terms(fn, info.names, info.pos, u, [f"[{c['modelcolumn']}]"], [info.pdir], times,
+                       {k: v[:, u] for k, v in val.items()}, ok.astype(float), parset_text)
+    np.savez(c["h5parm"] + ".split.npz", times=times, ant=np.array(info.names), ref=ref0, **out)
+    print(f"clock split: wrote {fn} ({', '.join(k + '000' for k in val)}; {time.time() - t_start:.0f} s); the phase "
+          "solutions are unchanged")
 
 
 def centres_from_h5(fn):
@@ -3038,6 +4105,8 @@ def main(argv=None):
     trk_blk, trk_info = None, None
     if tm["kind"] != "rm" and tm["delaycentre"] == "track":
         G["centre"], trk_blk, trk_info = delay_track(t_start)
+    elif tm["kind"] != "rm" and tm["delaycentre"] == "clock":
+        G["centre"], trk_blk, trk_info = clock_track(t_start)
     elif tm["kind"] != "rm" and tm["delaycentre"] != "zero":
         G["centre"] = centres_from_h5(tm["delaycentre"])
     c3info = None
@@ -3095,6 +4164,17 @@ def main(argv=None):
                     + " (no delay track)") if fallback else "those windows"
             print(f"  moving {what} by {tm['delaymax'] / 2:g} ns and solving {len(redo)} intervals again")
             results.update(run_intervals(redo, t_start, f"intervals (round {rnd + 1})"))
+    clk2 = None
+    if tm["kind"] != "rm" and tm["delaycentre"] == "clock" and tm["clock_sigma"] > 0:
+        clk2 = clock_from_solutions(results, t_start)
+        if clk2 is not None:
+            results = fr_run(t_start, frinfo) if tm["fr"] != "none" else \
+                run_intervals(list(range(nint)), t_start, "intervals (clock prior)")
+    if tm["timetrack"]:
+        ttinfo = timetrack_run(results, t_start)
+        nsub = S["nsub"]
+        if ttinfo is not None:
+            np.savez(c["h5parm"] + ".timetrack.npz", **ttinfo)
     tec = np.zeros((nint * nsub, nant))
     phase, delay, weight = np.zeros_like(tec), np.zeros_like(tec), np.zeros_like(tec)
     for i, r in results.items():
@@ -3115,10 +4195,15 @@ def main(argv=None):
              f"detected (coherent S/N below {S['minsnr'] if tm['minsnr'] == 'auto' else tm['minsnr']:.2f}; "
              f"set to no correction)" if tm["kind"] in ("rm", "polalign") else ""))
     parset_text = "".join(f"{k}={v}\n" for k, v in sorted(kv.items()))
+    rm = None
     if tm["fr"] != "none":
         rm = np.zeros((nint * nsub, nant))
         for i, r in results.items():
             rm[i * nsub:(i + 1) * nsub] = r["rm"]
+    if tm["clocksplit"]:
+        clock_split(results, times, tec[:n], phase[:n], delay[:n], weight[:n], None if rm is None else rm[:n],
+                    parset_text, t_start)
+    if tm["fr"] != "none":
         write_fr(c, S, results, times, tec[:n], phase[:n], delay[:n], weight[:n], rm[:n],
                  parset_text, frinfo)
     elif tm["kind"] == "rm":
@@ -3177,6 +4262,10 @@ def main(argv=None):
                  track_short=np.zeros(0) if trk_info is None else trk_info["short_track"],
                  track_short_used=np.zeros(0) if trk_info is None else trk_info["short"],
                  short_of=np.zeros(0) if S["short_of"] is None else S["short_of"],
+                 **({} if clk2 is None else clk2),
+                 **({k: trk_info[k] for k in ("clock", "clock_knots", "clock_delay", "clock_rate", "clock_kinks",
+                                              "clock_of", "clock_time", "clock_disagree", "clock_taus", "clock_profiles")}
+                    if trk_info is not None and "clock" in trk_info else {}),
                  piles=np.array([(r, b, a, sd, f) for r, fl in enumerate(piles) for b, a, sd, f in fl]))
     print(f"Wrote {c['h5parm']}: {n} solution times x {len(u)} antennas. "
           f"Total time {time.time() - t_start:.1f} s")

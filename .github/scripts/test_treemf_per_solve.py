@@ -182,6 +182,30 @@ class TestSolveSettings(unittest.TestCase):
                          keys(treemf_command('DP3 msin=x.ms', self.args(), soltypenumber=0)))
         self.assertEqual(parse('--treemf-delaytrack-fallback=[1,None,0]')['treemf_delaytrack_fallback'], [1, None, 0])
 
+    def test_clock_model_keys(self):
+        """--treemf-delaycentre clock passes the clock keys; the tracker's delay model is passed with
+        the tracker, and the clock keys also when only the tracker uses the clock model."""
+        a = self.args(treemf_delaycentre=['clock', None, 'zero'], treemf_clock_sigma=[3.0, None, None],
+                      treemf_timetrack=[False, None, True], treemf_timetrack_delaymodel=[None, None, 'clock'])
+        k0 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=0))
+        k2 = keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=2))
+        self.assertEqual(k0['ddecal.treemf.delaycentre'], 'clock')
+        self.assertEqual((k0['ddecal.treemf.clock_sigma'], k0['ddecal.treemf.clock_ratemax'],
+                          k0['ddecal.treemf.clock_minseg']), ('3.0', '60.0', '30.0'))
+        self.assertNotIn('ddecal.treemf.timetrack_delaymodel', k0)
+        self.assertNotIn('ddecal.treemf.delaycentre', k2)
+        self.assertNotIn('ddecal.treemf.clock_sigma', k2)
+        self.assertEqual((k2['ddecal.treemf.timetrack_delaymodel'], k2['ddecal.treemf.clock_ratemax']),
+                         ('clock', '60.0'))
+        none = keys(treemf_command('DP3 msin=x.ms', self.args(), soltypenumber=0))
+        self.assertFalse([k for k in none if 'clock' in k])
+        check_treemf_per_solve(self.args(treemf_delaycentre='clock', treemf_timetrack=True,
+                                         treemf_timetrack_delaymodel='clock'))
+        with self.assertRaises(Exception):
+            check_treemf_per_solve(self.args(treemf_clock_ratemax=0.0))
+        with self.assertRaises(Exception):
+            check_treemf_per_solve(self.args(treemf_timetrack=True, treemf_timetrack_delaymodel="spline"))
+
     def test_fr_list_from_the_parser(self):
         """--treemf-fr as the parser gives it (a list object) goes through the Faraday-rotation checks."""
         a = parse("--treemf-fr=['free',None,'free']")

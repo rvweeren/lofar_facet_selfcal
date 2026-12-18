@@ -32,6 +32,27 @@ from submods.treemf.msio import main_fields, model_fields, read_main, read_model
 # read-ahead in intervals: at most CAP_MAX and at most CAP_FRACTION of the available memory
 CAP_MAX, CAP_FRACTION = 16, 0.05
 POLL = 0.005  # s: a reader's wait for room in the ring
+MEMORY_EVERY = 5.0  # s: how often memory() reads the readers' private memory (slow to read)
+
+
+def private_memory(pid="self"):
+    """
+    Memory (bytes) of process pid that no other process maps: Private_Clean + Private_Dirty of
+    /proc/<pid>/smaps_rollup. A forked process maps the pages of its parent until one of the two
+    writes to them, so its resident memory counts the parent's memory again, its private memory
+    does not. Includes the pages of the parent that it still holds after the parent wrote to them
+    (copy on write). None where smaps_rollup cannot be read (process ended, kernel before 4.14).
+    """
+    tot, seen = 0, False
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            for line in f:
+                if line.startswith(("Private_Clean:", "Private_Dirty:")):
+                    tot += int(line.split()[1]) * 1024
+                    seen = True
+    except (OSError, ValueError):
+        return None
+    return tot if seen else None
 
 
 def _shared(dtype, shape):
@@ -97,6 +118,7 @@ class SlotFeed:
         self.flags = _shared(np.int64, (2,))  # stop, dead
         self.count = np.zeros(self.n, int)  # parent: readers that have delivered an interval
         self.readers, self.q, self.parent, self.warned = [], None, os.getpid(), False
+        self._mem_own, self._mem_time = 0, -MEMORY_EVERY
         self.nbytes = sum(a.nbytes for r in self.ring for a in r.values())
 
     # ---- parent ----
@@ -144,17 +166,25 @@ class SlotFeed:
                 self.fail(f"reader {k} ended with exit code {p.exitcode}")
 
     def memory(self):
-        """Bytes of the ring and of the readers' own memory now."""
-        tot = self.nbytes
-        for p in self.readers:
-            try:
-                with open(f"/proc/{p.pid}/status") as f:
-                    for line in f:
-                        if line.startswith("RssAnon:"):
-                            tot += int(line.split()[1]) * 1024
-            except (OSError, ValueError):
-                pass
-        return tot
+        """Bytes of the ring and of the readers' own memory now: their private memory
+        (private_memory; without it their anonymous resident memory, which also counts what they
+        share with the main process), read at most every MEMORY_EVERY seconds."""
+        now = time.time()
+        if now - self._mem_time >= MEMORY_EVERY:
+            own = 0
+            for p in self.readers:
+                v = private_memory(p.pid)
+                if v is None:
+                    try:
+                        with open(f"/proc/{p.pid}/status") as f:
+                            for line in f:
+                                if line.startswith("RssAnon:"):
+                                    v = int(line.split()[1]) * 1024
+                    except (OSError, ValueError):
+                        pass
+                own += v or 0
+            self._mem_own, self._mem_time = own, now
+        return self.nbytes + self._mem_own
 
     def close(self):
         self.flags[0] = 1

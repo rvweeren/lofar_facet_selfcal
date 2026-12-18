@@ -202,6 +202,21 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_readahead.py
 
+      - name: Test treeMF time-axis tracker (treemf.timetrack)
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_timeaxis.py
+
+      - name: Test treeMF separate phase terms of a calibrator (treemf.clocksplit)
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_clocksplit.py
+
+      - name: Test treeMF clock model of the delay (treemf.delaycentre=clock)
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_clockmodel.py
+
       - name: Test merging of rotationmeasure solutions and full-Jones facet solutions
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \

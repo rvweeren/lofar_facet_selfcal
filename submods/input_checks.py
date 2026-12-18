@@ -794,7 +794,8 @@ def check_treemf_per_solve(args):
         if a['treemf_model'] not in TREEMF_MODELS:
             raise Exception('--treemf-model' + sol + ' (treemf) should be one of ' + ', '.join(TREEMF_MODELS)
                             + ', got ' + a['treemf_model'])
-        for key in ('treemf_propagate', 'treemf_tiecore', 'treemf_delayshare', 'treemf_offsetshare'):
+        for key in ('treemf_propagate', 'treemf_tiecore', 'treemf_delayshare', 'treemf_offsetshare',
+                    'treemf_timetrack'):
             if not isinstance(a[key], bool):
                 raise Exception('--' + key.replace('_', '-') + sol + ' should be True or False, got ' + str(a[key]))
         for key in ('treemf_tecmax', 'treemf_tecsig100', 'treemf_propagate_tecsigma', 'treemf_propagate_delaysigma',
@@ -803,6 +804,25 @@ def check_treemf_per_solve(args):
                 raise Exception('--' + key.replace('_', '-') + sol + ' should be > 0')
         if a['treemf_delaysigma'] is not None and number(a, 'treemf_delaysigma', i) <= 0:
             raise Exception('--treemf-delaysigma' + sol + ' should be > 0 or None')
+        if a['treemf_timetrack']:
+            if a['treemf_model'] not in ('tec+phase+delay', 'tec+phase'):
+                raise Exception('--treemf-timetrack' + sol + ' needs --treemf-model tec+phase+delay or tec+phase, got '
+                                + a['treemf_model'])
+            if a['treemf_fr'] == 'free':
+                raise Exception('--treemf-timetrack' + sol + " needs --treemf-fr 'none' or 'tied' (the tracker has no "
+                                'free rotation measure per solution)')
+            if args.get('DDE', False):
+                raise Exception('--treemf-timetrack' + sol + ' is not supported with --DDE')
+            if isinstance(a['treemf_timetrack_iter'], bool) or number(a, 'treemf_timetrack_iter', i) < 1 \
+                    or number(a, 'treemf_timetrack_iter', i) != int(number(a, 'treemf_timetrack_iter', i)):
+                raise Exception('--treemf-timetrack-iter' + sol + ' should be a whole number >= 1')
+            if number(a, 'treemf_timetrack_maxwindow', i) <= 0 or number(a, 'treemf_timetrack_slow', i) < 0 \
+                    or number(a, 'treemf_timetrack_delaywin', i) < 0 or number(a, 'treemf_timetrack_flagtime', i) < 0:
+                raise Exception('--treemf-timetrack-maxwindow' + sol + ' should be > 0, --treemf-timetrack-slow, '
+                                '--treemf-timetrack-delaywin and --treemf-timetrack-flagtime >= 0')
+            if a['treemf_timetrack_delaymodel'] not in ('auto', 'median', 'clock'):
+                raise Exception("--treemf-timetrack-delaymodel" + sol + " should be 'auto', 'median' or 'clock', got "
+                                + str(a['treemf_timetrack_delaymodel']))
         if a['treemf_tecprior'] not in ('geometric', 'none'):
             raise Exception("--treemf-tecprior" + sol + " should be 'geometric' or 'none', got " + a['treemf_tecprior'])
         if a['treemf_bandpass'] not in ('none', 'measure') and not os.path.isfile(a['treemf_bandpass']):
@@ -818,9 +838,19 @@ def check_treemf_per_solve(args):
                             + a['treemf_tec3_ddprofile'])
         # delay window centre and adaptation (not used by a model without a delay)
         centre = str(a['treemf_delaycentre'])
-        if centre not in ('zero', 'track') and not os.path.exists(centre):
-            raise Exception("--treemf-delaycentre" + sol + " should be 'zero', 'track' or an existing h5parm, got "
+        if centre not in ('zero', 'track', 'clock') and not os.path.exists(centre):
+            raise Exception("--treemf-delaycentre" + sol + " should be 'zero', 'track', 'clock' or an existing h5parm, got "
                             + centre)
+        if a['treemf_clocksplit']:
+            if a['treemf_model'] != 'tec+phase+delay':
+                raise Exception('--treemf-clocksplit' + sol + ' needs --treemf-model tec+phase+delay, got '
+                                + a['treemf_model'])
+            if args.get('DDE', False):
+                raise Exception('--treemf-clocksplit' + sol + ' is not supported with --DDE')
+        if number(a, 'treemf_clock_sigma', i) < 0 or number(a, 'treemf_clock_ratemax', i) <= 0 \
+                or number(a, 'treemf_clock_minseg', i) <= 0:
+            raise Exception('--treemf-clock-sigma' + sol + ' should be >= 0, --treemf-clock-ratemax and '
+                            '--treemf-clock-minseg > 0')
         if isinstance(a['treemf_delayadapt'], bool) or number(a, 'treemf_delayadapt', i) < 0 \
                 or number(a, 'treemf_delayadapt', i) != int(number(a, 'treemf_delayadapt', i)):
             raise Exception('--treemf-delayadapt' + sol + ' should be a whole number >= 0')

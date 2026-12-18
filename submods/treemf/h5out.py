@@ -132,6 +132,43 @@ def write_h5parm(fn, names, positions, used, dir_names, dir_radec, times, freq, 
             _str_attr(w, "AXES", axes)
 
 
+def write_h5parm_terms(fn, names, positions, used, dir_names, dir_radec, times, terms, weight, parset_text):
+    """
+    The separate terms of a phase solution, one soltab each with axes time,ant (as LoSoTo's
+    clock/TEC separation). DP3 applies clock000 (s; phase 2 pi nu clock), tec000 (TECU) and
+    phase000 (rad) one by one with applycal.
+
+    Parameters
+    ----------
+    fn, names, positions, used, dir_names, dir_radec, times, parset_text
+        As write_h5parm.
+    terms : dict
+        Soltab type ('clock', 'tec', ...) -> (ntime, nused) values; written as <type>000.
+    weight : numpy.ndarray
+        (ntime, nused) weights.
+    """
+    hist = (datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+            + ": CREATE by DP3_Python_treeMF (split of the phase terms)\nstep ddecal. in parset: \n" + parset_text)
+    ant_names = [names[a] for a in used]
+    with h5py.File(fn, "w") as f:
+        ss = f.create_group("sol000")
+        _str_attr(ss, "h5parm_version", "1.0")
+        _compound_dataset(ss, "antenna", names, 16, np.asarray(positions, np.float32), "<f4", (3,))
+        _compound_dataset(ss, "source", dir_names, 128, np.asarray(dir_radec, np.float64), "<f8", (2,))
+        for kind, val in terms.items():
+            g = ss.create_group(kind + "000")
+            _str_attr(g, "TITLE", kind)
+            _str_attr(g, "h5parm_version", "1.0")
+            _str_dataset(g, "ant", ant_names, max(len(n) for n in ant_names))
+            g.create_dataset("time", data=np.asarray(times, dtype=np.float64))
+            ok = np.isfinite(val)
+            v = g.create_dataset("val", data=np.where(ok, val, 0.0).astype(np.float64))
+            _str_attr(v, "AXES", "time,ant")
+            _str_attr(v, "HISTORY000", hist)
+            w = g.create_dataset("weight", data=np.where(ok, weight, 0.0).astype(np.float32))
+            _str_attr(w, "AXES", "time,ant")
+
+
 def add_rotationmeasure(fn, names, used, dir_names, times, freq, rm, weight, parset_text):
     """
     Append a rotationmeasure000 soltab (rad/m^2; axes time,ant,dir, with a freq dataset of one

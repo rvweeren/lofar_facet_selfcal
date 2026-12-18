@@ -1041,6 +1041,7 @@ document.addEventListener("DOMContentLoaded", function () {
         var frameIndex = startLast ? Math.max(frames.length - 1, 0) : 0;
         // a series with one frame has nothing to blink or step through
         var markSeries = function () {
+            if (frameSlider) frameSlider.max = String(Math.max(frames.length - 1, 0));
             tool.classList.toggle("blink-single", frames.length < 2);
             seriesTabs.forEach(function (tab) {
                 var active = tab.getAttribute("data-blink-series-tab") === seriesSelect.value;
@@ -1143,7 +1144,6 @@ document.addEventListener("DOMContentLoaded", function () {
                 frames.forEach(function (frame, index) {
                     if (frame.label.split(":")[0] === current) frameIndex = index;
                 });
-                if (frameSlider) frameSlider.max = String(Math.max(frames.length - 1, 0));
                 if (seriesHash) history.replaceState(null, "", "#series=" + encodeURIComponent(seriesSelect.value));
                 markSeries();
                 render();
@@ -9947,7 +9947,17 @@ def _treemf_setting_rows(data):
         parts = ["bound ±{}".format(number("treemf.delaymax", "ns"))]
         if number("treemf.delaysigma"):
             parts.append("Gaussian prior of {}".format(number("treemf.delaysigma", "ns")))
-        if text("treemf.delaycentre"):
+        if text("treemf.delaycentre") == "clock":
+            centre = "clock model per station (rate at most {} per hour, knots {} apart".format(
+                number("treemf.clock_ratemax", "ns") or "-", number("treemf.clock_minseg", "min") or "-")
+            if number("treemf.delaytrack_search"):
+                centre += ", search ±{}".format(number("treemf.delaytrack_search", "ns"))
+            centre += ")"
+            if number("treemf.clock_sigma") and number("treemf.clock_sigma") != "0":
+                centre += ", solved twice, the second time with a Gaussian prior of {} around it".format(
+                    number("treemf.clock_sigma", "ns"))
+            parts.append(centre)
+        elif text("treemf.delaycentre"):
             centre = "window centre {}".format(text("treemf.delaycentre"))
             if number("treemf.delaytrack_search"):
                 centre += " (search ±{}, blocks of {})".format(number("treemf.delaytrack_search", "ns"),
@@ -10017,7 +10027,10 @@ def _treemf_setting_rows(data):
             parts.append("phase offset per window" if slow == "0" else "phase offset on {} s".format(slow))
         if number("treemf.timetrack_maxwindow"):
             parts.append("windows up to {}".format(number("treemf.timetrack_maxwindow", "s")))
-        if has_delay and number("treemf.timetrack_delaywin"):
+        delaymodel = (text("treemf.timetrack_delaymodel") or "auto").lower()
+        if has_delay and (delaymodel == "clock" or (delaymodel == "auto" and text("treemf.delaycentre") == "clock")):
+            parts.append("delay from a clock model of the solve's delays")
+        elif has_delay and number("treemf.timetrack_delaywin"):
             parts.append("delay median over {}".format(number("treemf.timetrack_delaywin", "min")))
         if number("treemf.timetrack_flagtime"):
             parts.append("signal check per {}".format(number("treemf.timetrack_flagtime", "min")))
@@ -10401,7 +10414,9 @@ def _treemf_section(run_root, site_dir, ms_inputs):
         "signal-to-noise of the station per time slot, and the coherent amplitude is 1 for a perfect model and "
         "track.</p>"
         "<p><strong>Plots:</strong> the overview shows all stations in one panel per parameter (Dutch stations "
-        "grey), the other plots one panel per station. The solution plots of the cycle galleries show the same "
+        "grey), the other plots one panel per station. The treeMF plots use fixed axes across solves for "
+        "blinking; the station plots keep separate y-ranges for Dutch and international stations. "
+        "The solution plots of the cycle galleries show the same "
         "solutions as applied, in the correlation basis of the data, where a rotation appears as amplitudes below "
         "one and as cross-hand terms. The solves can be stepped through or blinked to see how the solutions "
         "change.</p></details>"

@@ -195,6 +195,10 @@ class BlockStack:
             short blocks with data that are decisive); and short_track (nshort, nant; s).
         """
         nblock = self.shape[1]
+        # the delay bins in increasing order: the bins of the fitter are in FFT order (0, +, -),
+        # in which a path could not pass from a negative delay to 0
+        self._order = np.argsort(taus)
+        taus = np.asarray(taus)[self._order]
         binw = abs(taus[1] - taus[0])
         step = max(1, int(np.ceil(maxstep / binw)))
         cen = np.zeros((nblock, self.nant))
@@ -207,7 +211,7 @@ class BlockStack:
             lp_once = (self.lp[:, a] / cnt[:, None])[:, :, None]  # the prior once per block
             scores = []
             for p in range(self.nperm + 1):
-                Sb = logsumexp(acc[p] + lp_once, axis=1)
+                Sb = logsumexp(acc[p] + lp_once, axis=1)[:, self._order]
                 Sb[self.count[:, a] == 0] = 0.0
                 path, score = viterbi(Sb - np.median(Sb, axis=1, keepdims=True), step)
                 if p == 0:
@@ -221,14 +225,27 @@ class BlockStack:
                     self._short_track(a, taus, maxstep * shortratio, margin, info)
         return cen, info
 
+    def profiles(self, a, taus):
+        """
+        The delay profile per block of antenna a with the TEC marginalised (the TEC prior once
+        per block), minus its median over the delays, on the delays in increasing order:
+        (profiles (nblock, ntau), with zeros for blocks without data; the sorted delays).
+        """
+        order = np.argsort(taus)
+        cnt = np.maximum(self.count[:, a], 1)
+        Sb = logsumexp(self.sums[a][0] + (self.lp[:, a] / cnt[:, None])[:, :, None], axis=1)[:, order]
+        Sb = Sb - np.median(Sb, axis=1, keepdims=True)
+        Sb[self.count[:, a] == 0] = 0.0
+        return Sb, np.asarray(taus)[order]
+
     def _short_track(self, a, taus, maxstep, margin, info):
         """Step 5 of the module description for antenna a: fills info short, decisive and
-        short_track."""
+        short_track. taus: the delays in increasing order."""
         has = self.short_count[:, a] > 0
         if has.sum() < 2:
             return
         cnt = np.maximum(self.short_count[:, a], 1)
-        Sb = logsumexp(self.short[a] + (self.short_lp[:, a] / cnt[:, None])[:, :, None], axis=1)
+        Sb = logsumexp(self.short[a] + (self.short_lp[:, a] / cnt[:, None])[:, :, None], axis=1)[:, self._order]
         Sb[~has] = 0.0
         Sb -= np.median(Sb, axis=1, keepdims=True)
         dec = has & (peak_margin(Sb, taus) >= margin)

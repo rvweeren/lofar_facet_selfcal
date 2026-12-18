@@ -38,6 +38,11 @@ def concurrent_count(arg):
     return n + 0 * hold[0]
 
 
+def sum_of_big(x):
+    """Job that reads the main process's array G['big'] (no write)."""
+    return float(drv.G["big"].sum())
+
+
 def killed_once(arg):
     """Job 2 is killed (as by the out-of-memory killer) the first time it runs."""
     d, x = arg
@@ -82,6 +87,19 @@ class TestParallelMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             counts = list(drv.parallel_map(concurrent_count, [(d, x, 1e6) for x in range(8)], "solve"))
         self.assertGreater(max(counts), 1)
+
+    def test_shared_memory_of_the_main_process_not_counted(self):
+        # the workers map the main process's array after the fork: their own memory is small,
+        # in the pool (small jobs) and with one process per job (large jobs)
+        import numpy as np
+        for nant in (10, 200):
+            configure(nproc=3, nant=nant)
+            drv.G["big"] = np.ones(int(0.6e9) // 8)  # touched: resident in the main process
+            out = sorted(drv.parallel_map(sum_of_big, range(4), "solve"))
+            self.assertEqual(out, [float(len(drv.G["big"]))] * 4)
+            self.assertLess(drv.G["worker_peak"]["solve"], 0.3e9)
+            self.assertLess(drv.estimated_memory(), 0.3e9 if nant == 10 else 4e9)
+        drv.G.pop("big", None)
 
     def test_killed_job_runs_again(self):
         configure(nproc=3, nant=200)

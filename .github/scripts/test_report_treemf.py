@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -113,6 +114,44 @@ class TreemfReport(unittest.TestCase):
         series = json.loads(self._attribute(page, "data-blink-series"))
         self.assertEqual([label for label, _ in series["tec"]], ["Cycle 0 (sky model)", "Cycle 0", "Cycle 1"])
         self.assertIn("treemf0_selfcalcycle001_tec_nolosoto.png", series["tec"][-1][1])
+
+    def test_blink_frames_share_axes_and_layout(self):
+        names = ["treemf0_skyselfcalcycle000", "treemf0_selfcalcycle000"]
+        figures = {}
+
+        def capture(fig, path, *, dpi):
+            ax = [ax for ax in fig.axes if ax.get_visible()]
+            figures[Path(path).name] = (
+                tuple(fig.get_size_inches() * dpi),
+                [(a.get_position().bounds, a.get_xlim(), a.get_ylim()) for a in ax],
+            )
+
+        def plot_frame(solve, shift, time_shift, factor):
+            path = str(self.run / "h5_solutions" / f"{solve}_{MS}.h5")
+            write_h5(path, shift=shift)
+            par = plot_treemf.read_treemf_parameters(path)
+            tec = par["tec"]
+            sidecar = dict(times=par["times"] + time_shift, ant=par["ant"], tec=tec, offset=par["offset"],
+                           delay=par["delay"], weight=np.isfinite(tec), rm=tec * 0.1, slow_rm=tec * factor)
+            if factor > 1:
+                sidecar["kappa_factor"] = np.full(NTIME, factor)
+            np.savez(path + ".fr.npz", **sidecar)
+            return plot_treemf.plot_treemf_solutions(path, MS, solve, str(self.run))
+
+        with patch.object(plot_treemf.plt.Figure, "savefig", capture):
+            plot_frame(names[0], 0, 0, 0.05)
+            original = figures.copy()
+            figures.clear()
+            written = plot_frame(names[1], 2, 8, 2)
+
+        self.assertTrue(all(Path(path).name.startswith(names[1]) for path in written))
+        for kind in ("overview", "tec", "rm"):
+            first, second = [f"{solve}_{kind}_nolosoto.png" for solve in names]
+            self.assertEqual(figures[first], figures[second])
+            self.assertNotEqual(figures[first], original[first])
+        _, rm_axes = figures[f"{names[0]}_rm_nolosoto.png"]
+        self.assertLess(rm_axes[1][2][1], rm_axes[3][2][1])  # Dutch retain their own scale
+        self.assertGreater(rm_axes[3][2][1], 5.0)  # include the slow RM curve
 
     def test_section_several_and_old_summaries(self):
         """Several solves get an overview table; a summary without settings and stations still shows."""

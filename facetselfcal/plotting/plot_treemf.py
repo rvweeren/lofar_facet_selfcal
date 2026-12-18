@@ -11,13 +11,16 @@ terms. These plots show the parameters per station instead, relative to the refe
 Files, per solve and selfcal cycle (one set per direction for a direction-dependent solve):
 solution_plots_<ms>/<solve>_{overview,tec,rm,offset,delay}_nolosoto.png and a summary
 treemf/<solve>_<ms>.json, which the HTML report reads.
+Plots of the same solve series use common time and parameter axes for blinking between cycles.
 
-Usage on an existing run directory (all treeMF solves in h5_solutions/):
+To regenerate the plots of an existing run (from its h5_solutions/):
     python plot_treemf.py <run directory>
 """
 import argparse
+from collections import defaultdict
 import glob
 import json
+import logging
 import os
 import re
 
@@ -207,15 +210,15 @@ def _station_order(names):
     return sorted(range(len(names)), key=lambda i: key(names[i]))
 
 
-def _hours(times):
-    return (times - times[0]) / 3600.0
+def _hours(times, start):
+    return (times - start) / 3600.0
 
 
-def _start_utc(times):
+def _start_utc(start):
     try:
         from astropy.time import Time
 
-        return Time(times[0] / 86400.0, format="mjd").iso[:16] + " UTC"
+        return Time(start / 86400.0, format="mjd").iso[:16] + " UTC"
     except Exception:  # astropy missing or odd times: leave the start out
         return ""
 
@@ -240,88 +243,135 @@ def _present(par, key):
     return finite.size > 0 and np.nanmax(np.abs(finite)) > 0
 
 
-def _station_grid(par, d, key, label, unit, scale, wrapped, title, outfile):
+def _plot_setup(frames):
+    """One layout and set of limits for all solves of a plotted direction."""
+    stations = sorted({name for par, _ in frames for name in par["ant"]})
+    stations = [stations[a] for a in _station_order(stations)]
+    start = min(par["times"][0] for par, _ in frames)
+    span = max(_hours(par["times"][-1], start) for par, _ in frames)
+    pad = 0.05 * span if span > 0 else 1.0 / 3600
+    time_axis = (start, (-pad, span + pad), "time (h) from {}".format(_start_utc(start)).rstrip())
+    limits = defaultdict(list)
+    rows = [p for p in PARAMETERS if p[0] == "tec" or any(_present(par, p[0]) for par, _ in frames)]
+    for par, d in frames:
+        dutch = np.array([_is_dutch(name) for name in par["ant"]])
+        for key, _, _, scale, wrapped in rows:
+            if par[key] is None:
+                continue
+            values = par[key][:, :, d] * scale
+            slow = par["slow_rm"][:, :, d] if key == "rm" and par["slow_rm"] is not None else None
+            for group, mask in ((None, slice(None)), (True, dutch), (False, ~dutch)):
+                selected = values[:, mask]
+                ranges = limits[key, group]
+                if np.isfinite(selected).any():
+                    ranges.append(_limits(selected, wrapped))
+                if slow is not None and group is not None:
+                    sel = slow[:, mask]
+                    finite = sel[np.isfinite(sel)]
+                    if finite.size:
+                        ranges.append((finite.min(), finite.max()))
+    extra = []
+    for key, label in (("c3", "C3 (third-order term) (MHz²)"), ("kappa_factor", "κ factor")):
+        parts = [par[key][np.isfinite(par[key])] for par, _ in frames if par.get(key) is not None]
+        if parts and any(part.size for part in parts):
+            lo, hi = min(part.min() for part in parts if part.size), max(part.max() for part in parts if part.size)
+            pad = 0.05 * (hi - lo or max(abs(lo), 1e-3))
+            limits[key, None].append((lo - pad, hi + pad))
+            extra.append((key, label))
+    bounds = {key: (min(lo for lo, _ in ranges), max(hi for _, hi in ranges))
+              for key, ranges in limits.items() if ranges}
+    return stations, time_axis, rows, extra, bounds
+
+
+def _station_grid(par, d, key, label, unit, scale, wrapped, title, outfile, setup):
     """One panel per station; y-range shared by the Dutch stations and by the international stations."""
-    names, hours = par["ant"], _hours(par["times"])
-    order = _station_order(names)
+    names = {name: a for a, name in enumerate(par["ant"])}
+    stations, (start, xlim, xlabel), _, _, limits = setup
+    hours = _hours(par["times"], start)
     values = par[key][:, :, d] * scale
     slow = par["slow_rm"][:, :, d] if key == "rm" and par.get("slow_rm") is not None else None
-    dutch = np.array([_is_dutch(n) for n in names])
-    limits = {True: _limits(values[:, dutch], wrapped), False: _limits(values[:, ~dutch], wrapped)}
     ncol = 6
-    nrow = int(np.ceil(len(order) / ncol))
+    nrow = int(np.ceil(len(stations) / ncol))
     with plt.rc_context(STYLE):
         fig, axes = plt.subplots(nrow, ncol, figsize=(3.1 * ncol, 1.9 * nrow + 0.9), sharex=True,
                                  squeeze=False)
         for k, ax in enumerate(axes.flat):
-            if k >= len(order):
+            if k >= len(stations):
                 ax.set_visible(False)
                 continue
-            a = order[k]
-            colour = DUTCH_COLOUR if dutch[a] else INTL_COLOUR
-            if wrapped:
-                ax.plot(hours, values[:, a], ".", ms=1.6, color=colour)
-            else:
-                ax.plot(hours, values[:, a], "-", lw=0.8, color=colour)
-            if slow is not None:
-                ax.plot(hours, slow[:, a], "-", lw=1.4, color="black", drawstyle="steps-mid")
+            name = stations[k]
+            dutch = _is_dutch(name)
+            if name in names:
+                a = names[name]
+                colour = DUTCH_COLOUR if dutch else INTL_COLOUR
+                if wrapped:
+                    ax.plot(hours, values[:, a], ".", ms=1.6, color=colour)
+                else:
+                    ax.plot(hours, values[:, a], "-", lw=0.8, color=colour)
+                if slow is not None:
+                    ax.plot(hours, slow[:, a], "-", lw=1.4, color="black", drawstyle="steps-mid")
             ax.axhline(0.0, color="0.6", lw=0.5, zorder=0)
-            ax.set_ylim(*limits[bool(dutch[a])])
-            ax.text(0.03, 0.95, names[a], transform=ax.transAxes, ha="left", va="top", fontsize=9,
+            ax.set_ylim(limits.get((key, dutch), (-1.0, 1.0)))
+            ax.text(0.03, 0.95, name, transform=ax.transAxes, ha="left", va="top", fontsize=9,
                     bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.8))
             if k % ncol == 0:
                 ax.set_ylabel(unit)
-        for ax in axes[-1]:
-            ax.set_xlabel("time (h)")
+        axes[0, 0].set_xlim(xlim)
+        height = fig.get_figheight()
+        fig.supxlabel(xlabel, y=0.1 / height, fontsize=11)
         legend = "Dutch stations in blue, international stations in red, y-range shared per group"
         if slow is not None:
             legend += "; black: slow rotation measure (the rest is tied to the TEC)"
-        fig.suptitle("{}: {} relative to the reference station\n{}".format(title, label, legend), fontsize=11)
-        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        fig.suptitle("{}\n{} relative to the reference station; {}".format(title, label, legend),
+                     y=1 - 0.12 / height, fontsize=11)
+        fig.subplots_adjust(left=0.055, right=0.985, bottom=0.52 / height, top=1 - 0.62 / height,
+                            wspace=0.35, hspace=0.27)
         fig.savefig(outfile, dpi=90)
         plt.close(fig)
 
 
-def _overview(par, d, title, outfile):
+def _overview(par, d, title, outfile, setup):
     """All stations per parameter in one column of panels; Dutch stations grey, international stations coloured."""
-    names, hours = par["ant"], _hours(par["times"])
-    rows = [p for p in PARAMETERS if _present(par, p[0])]
-    extra = []
-    if par.get("c3") is not None:
-        extra.append(("c3", "C3 (third-order term)", "MHz²"))
-    if par.get("kappa_factor") is not None:
-        extra.append(("kappa_factor", "κ factor", ""))
-    intl = [a for a in _station_order(names) if not _is_dutch(names[a])]
-    colours = plt.get_cmap("tab20")(np.linspace(0, 1, max(len(intl), 1)))
+    stations, (start, xlim, xlabel), rows, extra, limits = setup
+    names = {name: a for a, name in enumerate(par["ant"])}
+    hours = _hours(par["times"], start)
+    intl = [name for name in stations if not _is_dutch(name)]
+    colours = plt.get_cmap("tab20")(np.linspace(0, 1, len(intl)))
     with plt.rc_context(STYLE):
         fig, axes = plt.subplots(len(rows) + len(extra), 1, figsize=(12, 2.5 * (len(rows) + len(extra)) + 0.6),
                                  sharex=True, squeeze=False)
         axes = axes[:, 0]
         for ax, (key, label, unit, scale, wrapped) in zip(axes, rows):
-            values = par[key][:, :, d] * scale
+            values = par[key][:, :, d] * scale if par[key] is not None else None
             style = dict(ls="none", marker=".", ms=1.5) if wrapped else dict(lw=0.8)
-            for a in range(len(names)):
-                if _is_dutch(names[a]):
+            for name, a in names.items():
+                if values is not None and _is_dutch(name):
                     ax.plot(hours, values[:, a], color="0.65", zorder=1, **style)
-            for c, a in zip(colours, intl):
-                ax.plot(hours, values[:, a], color=c, zorder=2, label=names[a], **style)
+            for c, name in zip(colours, intl):
+                if values is not None and name in names:
+                    ax.plot(hours, values[:, names[name]], color=c, zorder=2, label=name, **style)
             ax.axhline(0.0, color="0.3", lw=0.5, zorder=0)
-            ax.set_ylim(*_limits(values, wrapped))
+            ax.set_ylim(limits.get((key, None), (-1.0, 1.0)))
             ax.set_ylabel("{} ({})".format(label, unit))
-        for ax, (key, label, unit) in zip(axes[len(rows):], extra):
-            ax.plot(hours, par[key], "-", color="black", lw=1.0)
-            ax.set_ylabel("{} ({})".format(label, unit) if unit else label)
-        if intl:
+        for ax, (key, label) in zip(axes[len(rows):], extra):
+            if par.get(key) is not None:
+                ax.plot(hours, par[key], "-", color="black", lw=1.0)
+            ax.set_ylim(limits[key, None])
+            ax.set_ylabel(label)
+        if any(name in names for name in intl):
             axes[0].legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), ncol=1, markerscale=6,
                            title="international")
-        axes[-1].set_xlabel("time (h) from {}".format(_start_utc(par["times"])).rstrip())
+        axes[-1].set_xlim(xlim)
+        axes[-1].set_xlabel(xlabel)
         info = "model {}".format(par["model"] or "?")
         if par.get("rm") is not None:
             info += ", rotation {}".format(par["fr"])
             if par.get("kappa") is not None:
                 info += ", median κ {:.3f} rad/m² per TECU".format(par["kappa"])
-        fig.suptitle("{} ({}); Dutch stations grey".format(title, info), fontsize=11)
-        fig.tight_layout(rect=(0, 0, 1, 0.98))
+        height = fig.get_figheight()
+        fig.suptitle("{}\n{}; Dutch stations grey".format(title, info), y=1 - 0.12 / height, fontsize=11)
+        fig.subplots_adjust(left=0.11, right=0.86 if intl else 0.975,
+                            bottom=0.52 / height, top=1 - 0.62 / height, hspace=0.22)
         fig.savefig(outfile, dpi=90)
         plt.close(fig)
 
@@ -471,9 +521,69 @@ def summary(par, solve, ms, plots, settings=None, tracker=None, previous=None, p
                 directions=directions, plots=plots)
 
 
+def _render_series(files, ms, run_directory, required=None):
+    """Render a measurement set and solver's frames on shared axes, then write their summaries."""
+    data = {}
+    frames = defaultdict(list)
+    for solve, h5file in files.items():
+        try:
+            par = read_treemf_parameters(h5file)
+        except (ValueError, OSError, KeyError) as e:
+            if solve == required:
+                raise
+            logging.warning("Skipping treeMF plots for %s: %s", h5file, e)
+            continue
+        data[solve] = par
+        for d in range(len(par["dirs"])):
+            frames[d if len(par["dirs"]) > 1 else None].append((par, d))
+    plots = {}
+    if not data:
+        return plots
+    setups = {direction: _plot_setup(group) for direction, group in frames.items()}
+    plotdir = os.path.join(run_directory, "solution_plots_" + ms)
+    os.makedirs(plotdir, exist_ok=True)
+    summarydir = os.path.join(run_directory, "treemf")
+    os.makedirs(summarydir, exist_ok=True)
+    for solve, par in data.items():
+        written = plots[solve] = []
+        for d, dname in enumerate(par["dirs"]):
+            multi = len(par["dirs"]) > 1
+            setup = setups[d if multi else None]
+            stem = os.path.join(plotdir, solve + ("_dirDir{:02d}".format(d) if multi else ""))
+            title = "{} {}{}".format(ms, solve, " " + dname if multi else "")
+            outfile = stem + "_overview_nolosoto.png"
+            _overview(par, d, title, outfile, setup)
+            written.append(outfile)
+            for key, label, unit, scale, wrapped in PARAMETERS:
+                if _present(par, key):
+                    outfile = "{}_{}_nolosoto.png".format(stem, key)
+                    _station_grid(par, d, key, label, unit, scale, wrapped, title, outfile, setup)
+                    written.append(outfile)
+        h5file = files[solve]
+        previous_h5 = previous_solve(h5file)
+        previous_name = H5_NAME.match(os.path.basename(previous_h5)).group(1) if previous_h5 else None
+        previous = data.get(previous_name)
+        with open(os.path.join(summarydir, "{}_{}.json".format(solve, ms)), "w") as f:
+            json.dump(summary(par, solve, ms, [os.path.relpath(p, run_directory) for p in written],
+                              settings=solve_settings(h5file), tracker=_tracker_info(h5file),
+                              previous=previous, previous_name=previous_name if previous is not None else None),
+                      f, indent=1)
+    return plots
+
+
+def _solution_groups(paths):
+    groups = defaultdict(dict)
+    for h5file in paths:
+        match = H5_NAME.match(os.path.basename(h5file))
+        if match:
+            solve, ms = match.group(1, 3)
+            groups[ms, solve.split("_", 1)[0]].setdefault(solve, h5file)
+    return groups
+
+
 def plot_treemf_solutions(h5file, ms, outplotname, run_directory="."):
     """
-    Parameter plots and the summary of one treeMF solve.
+    Plot a new treeMF solve and refresh its earlier frames on the same axes.
 
     Parameters
     ----------
@@ -489,52 +599,28 @@ def plot_treemf_solutions(h5file, ms, outplotname, run_directory="."):
     Returns
     -------
     list of str
-        The PNG files written.
+        The PNG files for the requested solve.
     """
-    par = read_treemf_parameters(h5file)
     ms = os.path.basename(os.path.normpath(ms))
     solve = os.path.basename(outplotname)
-    plotdir = os.path.join(run_directory, "solution_plots_" + ms)
-    os.makedirs(plotdir, exist_ok=True)
-    written = []
-    for d, dname in enumerate(par["dirs"]):
-        stem = os.path.join(plotdir, solve + ("_dirDir{:02d}".format(d) if len(par["dirs"]) > 1 else ""))
-        title = "{} {}{}".format(ms, solve, " " + dname if len(par["dirs"]) > 1 else "")
-        _overview(par, d, title, stem + "_overview_nolosoto.png")
-        written.append(stem + "_overview_nolosoto.png")
-        for key, label, unit, scale, wrapped in PARAMETERS:
-            if _present(par, key):
-                outfile = "{}_{}_nolosoto.png".format(stem, key)
-                _station_grid(par, d, key, label, unit, scale, wrapped, title, outfile)
-                written.append(outfile)
-    previous, previous_name = None, None
-    previous_h5 = previous_solve(h5file)
-    if previous_h5 is not None:
-        try:
-            previous = read_treemf_parameters(previous_h5)
-            previous_name = H5_NAME.match(os.path.basename(previous_h5)).group(1)
-        except (ValueError, OSError, KeyError):
-            previous = None
-    os.makedirs(os.path.join(run_directory, "treemf"), exist_ok=True)
-    with open(os.path.join(run_directory, "treemf", "{}_{}.json".format(solve, ms)), "w") as f:
-        json.dump(summary(par, solve, ms, [os.path.relpath(p, run_directory) for p in written],
-                          settings=solve_settings(h5file), tracker=_tracker_info(h5file),
-                          previous=previous, previous_name=previous_name), f, indent=1)
-    return written
+    files = {}
+    match = H5_NAME.match(os.path.basename(h5file))
+    if match and match.group(1, 3) == (solve, ms):
+        prefix = solve.split("_", 1)[0]
+        paths = sorted(glob.glob(os.path.join(os.path.dirname(h5file), prefix + "_*selfcalcycle*.h5")))
+        files.update(_solution_groups(paths).get((ms, prefix), {}))
+    files[solve] = h5file
+    return _render_series(files, ms, run_directory, required=solve)[solve]
 
 
 def plot_run_directory(run_directory):
     """Plots of every treeMF solve of a run directory (h5parms in h5_solutions/ or the run directory)."""
     done = []
-    for h5file in sorted(glob.glob(os.path.join(run_directory, "h5_solutions", "treemf*.h5"))
-                         + glob.glob(os.path.join(run_directory, "treemf*.h5"))):
-        match = H5_NAME.match(os.path.basename(h5file))
-        if not match:
-            continue
-        try:
-            done += plot_treemf_solutions(h5file, match.group(3), match.group(1), run_directory)
-        except (ValueError, OSError, KeyError) as e:
-            print("skipped {}: {}".format(h5file, e))
+    paths = (sorted(glob.glob(os.path.join(run_directory, "h5_solutions", "treemf*.h5")))
+             + sorted(glob.glob(os.path.join(run_directory, "treemf*.h5"))))
+    for (ms, _), files in _solution_groups(paths).items():
+        for written in _render_series(files, ms, run_directory).values():
+            done.extend(written)
     return done
 
 
