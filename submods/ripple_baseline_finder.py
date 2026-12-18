@@ -967,7 +967,8 @@ _DROP_ARGS = {
     "-local-rms": 0, "-local-rms-window": 1, "-local-rms-method": 1, "-save-source-list": 0,
     "-fit-spectral-pol": 1, "-deconvolution-channels": 1, "-no-negative": 0, "-iuwt": 0,
     "-python-deconvolution": 1, "-deconvolution-threads": 1, "-facet-regions": 1, "-apply-facet-solutions": 2,
-    "-apply-facet-beam": 0, "-facet-beam-update": 1, "-diagonal-visibilities": 0, "-diagonal-solutions": 0,
+    "-apply-facet-beam": 0, "-facet-beam-update": 1, "-diagonal-visibilities": 0, "-scalar-visibilities": 0,
+    "-diagonal-solutions": 0,
     "-data-column": 1, "-name": 1, "-temp-dir": 1, "-j": 1, "-continue": 0, "-predict": 0,
     "-save-first-residual": 0, "-save-weights": 0, "-save-uv": 0, "-update-model-required": 0,
 }
