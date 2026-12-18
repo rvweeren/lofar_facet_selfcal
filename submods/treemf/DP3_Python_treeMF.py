@@ -2606,7 +2606,7 @@ def fr_profile_interval_dd(i):
 
 def fr_map_intervals(fun, label, t_start):
     """fun(i) -> (i, value) over all intervals, in parallel: list of values (None without)."""
-    c, nint = G["c"], G["S"]["nint"]
+    nint = G["S"]["nint"]
     out = [None] * nint
     for k, (i, v) in enumerate(parallel_map(fun, range(nint), label, intervals=lambda i: [i])):
         out[i] = v
@@ -3334,7 +3334,7 @@ def solve_chunk(intervals):
 
 def run_intervals(intervals, t_start, label="intervals"):
     """Solve the given intervals in parallel (in chunks with propagation): {interval: result}."""
-    c, tm = G["c"], G["c"]["treemf"]
+    tm = G["c"]["treemf"]
     n = len(intervals)
     if tm["propagate"]:
         nchunk = max(1, min(tm["nchunk"], n))
