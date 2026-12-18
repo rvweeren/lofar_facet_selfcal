@@ -600,6 +600,50 @@ def test_keep_tec(workdir, special_inputs, dir_inputs):
     assert same_phase(read_soltab(out, "phase000")["val"], p1["val"])
 
 
+@pytest.fixture(scope="module")
+def clock_inputs(workdir):
+    """Clock-only tables (axes time,ant: no freq or dir axis) in the directions of DIR1 and DIR2."""
+    d = Path(workdir) / "clock_inputs"
+    d.mkdir(exist_ok=True)
+    rng = np.random.default_rng(455)
+    clocks = [rng.normal(0, 5e-9, (48, 29)) for _ in range(2)]
+    files = [add_soltab(src, d / f"clock{n}.h5", "clock000", "clock", ["time", "ant"], clock,
+                        drop=("phase000", "amplitude000"))
+             for n, (src, clock) in enumerate(zip((DIR1, DIR2), clocks))]
+    return files, clocks
+
+
+def test_clock_only_needs_frequencies(workdir, clock_inputs):
+    """Tables without frequency axis need the frequencies of an MS or h5 (issue #455)."""
+    output = run_merger_expect_failure(workdir, clock_inputs[0], "clock_nofreq.h5")
+    assert "--ms" in output and "--h5_time_freq" in output
+
+
+def test_clock_only_converted_to_phase(workdir, clock_inputs, dir_inputs):
+    """Clock tables are delays: phase = 2 pi freq clock, one output direction per input (issue #455)."""
+    files, clocks = clock_inputs
+    out = run_merger(workdir, "clock_phase.h5", files, "--h5_time_freq", str(DIR1))
+    assert_valid_h5parm(out)
+    phase = read_soltab(out, "phase000")
+    assert phase["axes"] == ["time", "freq", "ant", "dir", "pol"] and len(phase["dir"]) == 2
+    freqs = dir_inputs[0]["freq"][None, :, None]
+    for n, clock in enumerate(clocks):
+        assert same_phase(phase["val"][:, :, :, n, 0], 2 * np.pi * clock[:, None, :] * freqs)
+    assert not list(Path(workdir).glob("*_temph5merger.h5")), "temporary copies left behind"
+
+
+def test_clock_only_keep_tec(workdir, clock_inputs):
+    """--keep_tec writes the clock tables as a delay table (DP3 reads clock as delay)."""
+    files, clocks = clock_inputs
+    out = run_merger(workdir, "clock_keep.h5", files, "--h5_time_freq", str(DIR1), "--keep_tec")
+    assert_valid_h5parm(out)
+    with tables.open_file(str(out)) as H:
+        assert set(H.root.sol000._v_groups) == {"delay000"}
+    delay = read_soltab(out, "delay000")
+    for n, clock in enumerate(clocks):
+        np.testing.assert_array_equal(delay["val"][:, 0, :, n, 0], clock)
+
+
 # ---------------------------------------------------------------- concatenation, flags, min_distance
 
 def slice_h5(src, dst, axis_name, sl):

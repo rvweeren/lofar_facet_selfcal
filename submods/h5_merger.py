@@ -641,7 +641,9 @@ class MergeH5:
 
         # validation checks
         if len(self.ax_freq) == 0:
-            sys.exit('ERROR: Cannot read frequency axis from input MS set or input H5.')
+            sys.exit('ERROR: Cannot read frequency axis from input MS set or input H5.\n'
+                     'Tables without a frequency axis (tec, delay, clock) are written on a frequency axis: '
+                     'give the measurement sets with --ms, or an h5 with a frequency axis with --h5_time_freq.')
         if len(self.ax_time) == 0:
             sys.exit('ERROR: Cannot read time axis from input MS or input H5.')
         if not self.have_same_antennas and not no_antenna_crash:
@@ -1101,6 +1103,9 @@ class MergeH5:
                                             for group in self.all_soltabs):
                 self._make_template_values(soltab)
                 self.axes_final = [an for an in self.solaxnames if an in st_axes]
+                # tec/delay tables without frequency axis are spread over the output frequencies (_unpack_h5)
+                if remove_numbers(soltab) in ('tec', 'delay') and 'freq' not in self.axes_final:
+                    self.axes_final.insert(self.axes_final.index('time'), 'freq')
                 if len(self.polarizations) > 1 and 'pol' not in st_axes:
                     self.axes_final.insert(0, 'pol')
 
@@ -1898,6 +1903,12 @@ class MergeH5:
                             axes = axes + ['freq']
                             freq_in = np.zeros(1)
 
+                        # tables without direction axis (as in _unpack_h5): one direction
+                        if 'dir' not in axes:
+                            weight_axes = [a for a in axes_new if a in axes or a == 'dir']
+                            weight = np.expand_dims(weight, weight_axes.index('dir'))
+                            axes = axes + ['dir']
+
                         # keep only the weights of the directions that survived --filter_directions
                         if self.filtered_dir and 'dir' in weight_axes:
                             dir_axis = weight_axes.index('dir')
@@ -2068,6 +2079,42 @@ def _change_solset(h5, solset_in, solset_out, delete=True, overwrite=True):
         if delete:
             H.root._f_get_child(solset_in)._f_remove(recursive=True)
             print(f'Removed {solset_in} in output')
+
+
+def _clock_as_delay(h5_tables, out_dir):
+    """
+    Clock soltabs are delays in seconds (DP3 reads 'clock' as the old name of 'delay': phase = 2 pi freq delay).
+    Inputs with clock soltabs in sol000 are replaced by temporary copies (in out_dir) where they are delay soltabs.
+
+    :param h5_tables: input h5 tables
+    :param out_dir: directory for the temporary copies
+
+    :return: h5 tables to merge
+    """
+
+    out = []
+    for n, h5 in enumerate(h5_tables):
+        with tables.open_file(h5) as H:
+            ss = H.root.sol000
+            clocks = [name for name, st in ss._v_groups.items()
+                      if remove_numbers(make_utf8(st._v_title) or name) == 'clock']
+            if any(remove_numbers(name) == 'delay' for name in ss._v_groups) and clocks:
+                sys.exit(f'ERROR: {h5} has both clock and delay tables: merge them in separate runs.')
+        if not clocks:
+            out.append(h5)
+            continue
+        if h5.endswith('_temph5merger.h5'):
+            temph5 = h5
+        else:
+            temph5 = os.path.join(out_dir, f'{os.path.splitext(os.path.basename(h5))[0]}_{n}_temph5merger.h5')
+            shutil.copy(h5, temph5)
+        print(f'Merging the clock tables of {h5} as delay tables')
+        with tables.open_file(temph5, 'r+') as H:
+            for name in clocks:
+                H.rename_node(H.root.sol000._f_get_child(name), name.replace('clock', 'delay'))
+                H.root.sol000._f_get_child(name.replace('clock', 'delay'))._v_title = 'delay'
+        out.append(temph5)
+    return out
 
 
 def output_check(h5):
@@ -2449,6 +2496,11 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
             _change_solset(temph5, use_solset, 'sol000')
             h5_tables[h5_ind] = temph5
 
+    clock_inputs = list(h5_tables)
+    h5_tables = _clock_as_delay(h5_tables, os.path.dirname(os.path.abspath(h5_out)))
+    # temporary copies with delay tables --> their input
+    temp_tables = {h5: h5_in for h5, h5_in in zip(h5_tables, clock_inputs) if h5 != h5_in}
+
     # polarization basis of the inputs (stops on inconsistent names or conversions)
     out_basis = merge_pol_basis(h5_tables, pol_basis=pol_basis, lin2circ=lin2circ, circ2lin=circ2lin)
     if out_basis is not None:
@@ -2593,6 +2645,9 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     for h5 in h5_tables:
         if '_temph5merger.h5' in h5:
             os.remove(h5)
+    for h5 in temp_tables:
+        if os.path.exists(h5):
+            os.remove(h5)
 
     if check_output:
         output_check(h5_out)
@@ -2602,7 +2657,7 @@ def merge_h5(h5_out=None, h5_tables=None, ms_files=None, h5_time_freq=None, time
     tables.file._open_files.close_all()
 
     if not merge_all_in_one and len(h5_tables) > 1:
-        _copy_config_to_output(h5_out, h5_tables)
+        _copy_config_to_output(h5_out, [temp_tables.get(h5, h5) for h5 in h5_tables])
 
     if _has_free_space(h5_out):
         repack(h5_out)
