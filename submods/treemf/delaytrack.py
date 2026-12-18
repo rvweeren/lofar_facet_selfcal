@@ -53,6 +53,9 @@ delaytrack_fallback rounds, for the stations whose track was rejected. Their win
 solutions pile up at the window edge nearest the delay. For these stations a pile-up needs at
 least 5 solutions at the edge, so that a few solutions of a short run do not move a window.
 """
+import mmap
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.special import i0e, logsumexp
@@ -130,17 +133,44 @@ def interval_maps(prob, ref_nodes, wide, sig2, prior, nant, wander=0.0, fr=None)
     return maps, lp
 
 
+def shared_zeros(shape, dtype=np.float32):
+    """
+    Zeros in anonymous shared memory (mmap with MAP_SHARED; np.zeros where that fails). The block
+    sums of the track are written by the main process while it forks worker processes. In private
+    memory every first write to a page after a fork copies the page (copy on write), which made
+    the additions about 2.5 times slower, and the workers keep the old copies. Shared pages are not
+    copied, and a forked worker that does not touch them does not count them in its resident
+    memory. The workers must not write to them: they would write to the main process's sums.
+    """
+    n = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    if n == 0:
+        return np.zeros(shape, dtype)
+    try:
+        buf = mmap.mmap(-1, n)
+    except (OSError, ValueError):
+        return np.zeros(shape, dtype)
+    return np.frombuffer(buf, dtype).reshape(shape)
+
+
 class BlockStack:
     """
     The block sums of the interval maps per antenna, and the same with each interval's map shifted
     circularly along tau by a random delay (for the permutation test); optionally also the
-    unshifted sums over short blocks (step 5 of the module description).
+    unshifted sums over short blocks (step 5 of the module description). The sums are in shared
+    memory (shared_zeros); add() and track() treat the antennas in up to `threads` threads, each
+    antenna as in one thread (the same result). With the permutation test the block sums are
+    stored with the delay axis first: a circular shift along the delay is then two additions of
+    contiguous parts, about twice as fast as np.roll and an addition when the worker processes keep
+    the memory busy; block_sum() returns them in the order of the maps.
     """
 
-    def __init__(self, nblock, nant, ntec, ntau, nperm=20, seed=0, nshort=0):
+    def __init__(self, nblock, nant, ntec, ntau, nperm=20, seed=0, nshort=0, threads=1):
         self.shape = (nperm + 1, nblock, ntec, ntau)
         self.nperm, self.nant, self.ntau = nperm, nant, ntau
-        self.sums = {}  # antenna -> (nperm + 1, nblock, ntec, ntau); index 0 unshifted
+        self.taufirst = nperm > 0
+        # antenna -> (nperm + 1, nblock, ntau, ntec) with the permutation test, else
+        # (1, nblock, ntec, ntau); index 0 unshifted; block_sum() in the order of the maps
+        self.sums = {}
         self.lp = np.zeros((nblock, nant, ntec))
         self.count = np.zeros((nblock, nant), int)
         self.rng = np.random.default_rng(seed)
@@ -148,27 +178,65 @@ class BlockStack:
         self.short = {}  # antenna -> (nshort, ntec, ntau)
         self.short_lp = np.zeros((nshort, nant, ntec))
         self.short_count = np.zeros((nshort, nant), int)
+        self.threads = max(1, int(threads))
 
     def add(self, b, maps, lp, s=None):
-        """Add one interval's maps (nant, ntec, ntau) and log priors (nant, ntec) to block b (and
-        to short block s)."""
-        for a in range(self.nant):
-            if not np.all(np.isfinite(maps[a])):
-                continue
+        """Add one interval's maps and log priors (nant, ntec) to block b (and to short block s).
+        maps: (nant, ntec, ntau), antennas with a non-finite map left out; or a dict antenna ->
+        (ntec, ntau) map of only the antennas with a finite map."""
+        short = s is not None and self.nshort > 0
+        if isinstance(maps, dict):
+            items = sorted(maps.items())
+        else:
+            items = [(a, maps[a]) for a in range(self.nant) if np.all(np.isfinite(maps[a]))]
+        todo = []
+        for a, m in items:
             if a not in self.sums:
-                self.sums[a] = np.zeros(self.shape, np.float32)
-            acc = self.sums[a]
-            acc[0, b] += maps[a]
-            for p, k in enumerate(self.rng.integers(0, self.ntau, self.nperm)):
-                acc[p + 1, b] += np.roll(maps[a], k, axis=1)
+                n0, nb, ntec, ntau = self.shape
+                self.sums[a] = shared_zeros((n0, nb, ntau, ntec) if self.taufirst else self.shape)
+            if short and a not in self.short:
+                self.short[a] = shared_zeros((self.nshort,) + self.shape[2:])
+            # the shifts drawn here, in antenna order: they do not depend on the threads
+            todo.append((a, m, self.rng.integers(0, self.ntau, self.nperm)))
             self.lp[b, a] += lp[a]
             self.count[b, a] += 1
-            if s is not None and self.nshort:
-                if a not in self.short:
-                    self.short[a] = np.zeros((self.nshort,) + self.shape[2:], np.float32)
-                self.short[a][s] += maps[a]
+            if short:
                 self.short_lp[s, a] += lp[a]
                 self.short_count[s, a] += 1
+
+        n = self.ntau
+
+        def one(item):
+            a, m, shifts = item
+            acc = self.sums[a]
+            if short:
+                self.short[a][s] += m
+            if self.taufirst:
+                m = np.ascontiguousarray(m.T)
+            acc[0, b] += m
+            for p, k in enumerate(shifts):
+                # acc[p + 1, b] += np.roll(m, k) along the delay (here the first axis)
+                d = acc[p + 1, b]
+                if k:
+                    d[k:] += m[:n - k]
+                    d[:k] += m[n - k:]
+                else:
+                    d += m
+
+        nthread = min(self.threads, len(todo))
+        if nthread > 1:
+            # a pool per call: no threads are left when the caller forks worker processes
+            with ThreadPoolExecutor(nthread) as pool:
+                list(pool.map(one, todo))
+        else:
+            for item in todo:
+                one(item)
+
+    def block_sum(self, a, p=0):
+        """Block sums (nblock, ntec, ntau) of antenna a, unshifted (p 0) or of shuffle p, in the
+        order of the maps (C-contiguous: the same arithmetic in track() as with that layout)."""
+        x = self.sums[a][p]
+        return np.ascontiguousarray(x.transpose(0, 2, 1)) if self.taufirst else x
 
     def track(self, taus, maxstep, shortratio=0.0, margin=30.0):
         """
@@ -206,12 +274,15 @@ class BlockStack:
                     null=np.zeros(self.nant), nint=self.count.sum(axis=0),
                     short=np.zeros(self.nant, bool), decisive=np.zeros(self.nant),
                     short_track=np.zeros((self.nshort, self.nant)))
-        for a, acc in self.sums.items():
+
+        def one(a):
+            # antenna a: the track, its score and the shuffled scores; writes only antenna a's
+            # entries of cen and info, so the antennas can run in threads
             cnt = np.maximum(self.count[:, a], 1)
             lp_once = (self.lp[:, a] / cnt[:, None])[:, :, None]  # the prior once per block
             scores = []
             for p in range(self.nperm + 1):
-                Sb = logsumexp(acc[p] + lp_once, axis=1)[:, self._order]
+                Sb = logsumexp(self.block_sum(a, p) + lp_once, axis=1)[:, self._order]
                 Sb[self.count[:, a] == 0] = 0.0
                 path, score = viterbi(Sb - np.median(Sb, axis=1, keepdims=True), step)
                 if p == 0:
@@ -223,6 +294,15 @@ class BlockStack:
                 cen[:, a] = taus[best]
                 if a in self.short:
                     self._short_track(a, taus, maxstep * shortratio, margin, info)
+
+        ants = list(self.sums)
+        nthread = min(self.threads, len(ants))
+        if nthread > 1:
+            with ThreadPoolExecutor(nthread) as pool:
+                list(pool.map(one, ants))
+        else:
+            for a in ants:
+                one(a)
         return cen, info
 
     def profiles(self, a, taus):
@@ -233,7 +313,7 @@ class BlockStack:
         """
         order = np.argsort(taus)
         cnt = np.maximum(self.count[:, a], 1)
-        Sb = logsumexp(self.sums[a][0] + (self.lp[:, a] / cnt[:, None])[:, :, None], axis=1)[:, order]
+        Sb = logsumexp(self.block_sum(a) + (self.lp[:, a] / cnt[:, None])[:, :, None], axis=1)[:, order]
         Sb = Sb - np.median(Sb, axis=1, keepdims=True)
         Sb[self.count[:, a] == 0] = 0.0
         return Sb, np.asarray(taus)[order]

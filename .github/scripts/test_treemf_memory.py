@@ -43,6 +43,13 @@ def sum_of_big(x):
     return float(drv.G["big"].sum())
 
 
+def grow_and_wait(q):
+    import numpy as np
+    x = np.ones(int(0.2e9) // 8)
+    q.put(float(x[0]))
+    time.sleep(60)
+
+
 def killed_once(arg):
     """Job 2 is killed (as by the out-of-memory killer) the first time it runs."""
     d, x = arg
@@ -100,6 +107,30 @@ class TestParallelMap(unittest.TestCase):
             self.assertLess(drv.G["worker_peak"]["solve"], 0.3e9)
             self.assertLess(drv.estimated_memory(), 0.3e9 if nant == 10 else 4e9)
         drv.G.pop("big", None)
+
+    def test_shared_block_sums_not_in_the_base_of_a_worker(self):
+        # a forked worker does not map the main process's shared memory (the block sums of the
+        # delay track): its base is the main process's private memory, so its own memory while it
+        # runs (_proc_own) is what it allocated, not that minus the shared memory
+        import multiprocessing as mp
+        from submods.treemf.delaytrack import shared_zeros
+        sums = shared_zeros((int(0.6e9) // 4,))
+        sums += 1.0  # touched: resident in the main process
+        self.assertGreater(drv._own_rss() - drv._fork_base(), 0.5e9)
+        ctx = mp.get_context("fork")
+        q = ctx.Queue()
+        p = ctx.Process(target=grow_and_wait, args=(q,))
+        base = drv._fork_base()
+        p.start()
+        try:
+            q.get(timeout=60)  # the child has allocated its 0.2 GB
+            own = drv._proc_own(p.pid, base)
+            self.assertGreater(own, 0.15e9)
+            self.assertLess(own, 0.45e9)
+        finally:
+            p.terminate()
+            p.join()
+        del sums
 
     def test_killed_job_runs_again(self):
         configure(nproc=3, nant=200)

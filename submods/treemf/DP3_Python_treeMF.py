@@ -569,6 +569,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 import multiprocessing as mp  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -674,6 +675,9 @@ MEM_FRACTION = 0.8
 # that solves several intervals keeps part of the memory of the earlier ones (13 directions:
 # 14 GB for one interval, 18 GB for two)
 MEM_FRESH_BYTES = 1e9
+# threads of the main process that add the interval maps of the delay track and the clock model
+# to the block sums (BlockStack.add; more gave no gain in a test with 26 stations)
+STACK_THREADS = 8
 
 
 def _available_memory(maxmem_gb):
@@ -696,16 +700,27 @@ def _available_memory(maxmem_gb):
     return (None if maxmem_gb is None else int(maxmem_gb * 1e9)), "treemf.maxmem"
 
 
-def _own_rss():
-    """Resident memory of this process in bytes (0 if unknown)."""
+def _own_rss(field="VmRSS"):
+    """Resident memory of this process in bytes (0 if unknown); field RssAnon: only its anonymous
+    private memory."""
     try:
         with open("/proc/self/status") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
+                if line.startswith(field + ":"):
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError):
         pass
     return 0
+
+
+def _fork_base():
+    """
+    Resident memory a worker forked now starts with (bytes): the anonymous private memory of this
+    process, whose pages the worker maps after the fork. Not this process's shared memory (the
+    block sums of the delay track, delaytrack.shared_zeros) nor its file pages: the worker maps
+    those only when it touches them.
+    """
+    return _own_rss("RssAnon") or _own_rss()
 
 
 def worker_memory(label):
@@ -764,11 +779,12 @@ def _job_peak(base):
     """
     Peak own memory (bytes) of this worker process: its peak resident memory minus `base`, its
     resident memory at the start (the pages of the main process it maps after the fork, which are
-    in memory once however many workers map them). The peak resident memory itself counts the main
-    process again in every worker: during the delay track the main process holds the block sums,
-    which grow with the length of the observation. Not in it: the pages of the main process a
-    worker keeps after the main process wrote to them or freed them (copy on write); the memory
-    available on the node, re-read before every start, covers those.
+    in memory once however many workers map them). The peak resident memory itself counts the
+    private memory of the main process again in every worker. Not in it: the pages of the main
+    process a worker keeps after the main process wrote to them or freed them (copy on write); the
+    memory available on the node, re-read before every start, covers those. (The block sums of the
+    delay track, which the main process writes throughout the pass, are shared memory: not copied,
+    and not mapped by the workers.)
     """
     import resource
     return max(0, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - base)
@@ -800,10 +816,11 @@ def _run_job(fun, idx, job, q):
 
 
 def _proc_own(pid, base):
-    """Own memory of the running worker pid (bytes): its resident memory above base, that of the
-    main process when it was forked (as _job_peak); 0 if it has ended. From /proc/<pid>/status,
-    which is cheap to read (the private memory in /proc/<pid>/smaps_rollup takes about 0.1 s for a
-    process of several GB, too slow for every running process before every start)."""
+    """Own memory of the running worker pid (bytes): its resident memory above base, what it
+    mapped of the main process when it was forked (_fork_base; as _job_peak); 0 if it has ended.
+    From /proc/<pid>/status, which is cheap to read (the private memory in
+    /proc/<pid>/smaps_rollup takes about 0.1 s for a process of several GB, too slow for every
+    running process before every start)."""
     return max(0, _proc_rss(pid) - base)
 
 
@@ -934,7 +951,7 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                         break
                 idx = pending.pop()
                 p = ctx.Process(target=_run_job, args=(fun, idx, jobs[idx], q))
-                base[idx] = _own_rss()
+                base[idx] = _fork_base()
                 p.start()
                 running[idx] = p
                 order.append(idx)
@@ -2195,8 +2212,8 @@ def c3_select(prof, t_start, verbose=True):
         fin = np.isfinite(prof[i])
         if np.any(fin):  # outside a profile window (fr with tec3=auto): excluded
             bprof[block_of[i]] += np.where(fin, prof[i] - np.max(prof[i][fin]), -np.inf)
-    tblock = np.array([info.t0 + (np.mean(np.flatnonzero(block_of == b)) * S["solint"]
-                                  + (S["solint"] - 1) / 2) * info.dt for b in range(nblock)])
+    tblock = info.t0 + block_times((np.arange(nint) * S["solint"] + (S["solint"] - 1) / 2) * info.dt,
+                                   block_of, nblock)
     pmean = np.full(nblock, np.nan)
     psig = np.full(nblock, np.nan)
     post = bprof.copy()
@@ -2280,9 +2297,28 @@ def track_prob(P):
     return prob, ref
 
 
+def track_ref_key(ref):
+    """
+    The reference node that the delay-track maps of an interval with reference ref (from
+    profile_interval) are relative to: -2 for the core tied for the track (track_prob; its
+    reference is the first core station with data, which changes when that station has no data,
+    while the node and so the maps stay the same), else the reference station's group. Maps
+    stack only when their keys are equal.
+    """
+    S, tm = G["S"], G["c"]["treemf"]
+    names, group_of = S["info"].names, S["group_of"]
+    core = [a for a in range(S["nant"]) if names[a].startswith("CS") and group_of[a] == a]
+    if not tm["tiecore"] and len(core) >= 2 and ref in core:
+        return -2
+    return int(group_of[ref])
+
+
 def profile_interval(i):
     """Delay-TEC maps and TEC log priors of interval i for the delay track, and its reference,
-    on the nodes of track_prob."""
+    on the nodes of track_prob: (i, ref, maps, lp), maps a dict antenna -> (ntec, ntau) map of the
+    antennas whose map is finite (the others are NaN; the maps go to the main process through a
+    pipe, and with the clock model's finer delay bins those of all antennas are a few hundred MB
+    per interval)."""
     S = G["S"]
     P = prepare(i)
     if P["ref"] < 0:
@@ -2299,8 +2335,9 @@ def profile_interval(i):
     if tm["fr"] != "none":
         f = S["fitter"]
         fr = (f.lam2, tm["fr_rmmax"], f.rmstep)
-    return (i, ref) + interval_maps(prob, ref_nodes, wide, P["sig2"], prior, S["nant"],
-                                    tm["delaytrack_tecwander"], fr)
+    maps, lp = interval_maps(prob, ref_nodes, wide, P["sig2"], prior, S["nant"],
+                             tm["delaytrack_tecwander"], fr)
+    return i, ref, {a: maps[a] for a in range(S["nant"]) if np.all(np.isfinite(maps[a]))}, lp
 
 
 def load_rmextract(c, info):
@@ -3401,6 +3438,16 @@ def measure_bandpass(t_start):
     return g
 
 
+def block_times(t, block_of, nblock):
+    """Time of each block: the mean of t over its intervals; for a block without intervals
+    (intervals longer than a block) interpolated in the block index."""
+    tb = np.array([t[block_of == b].mean() if np.any(block_of == b) else np.nan for b in range(nblock)])
+    have = np.isfinite(tb)
+    if not np.all(have) and np.any(have):
+        tb[~have] = np.interp(np.flatnonzero(~have), np.flatnonzero(have), tb[have])
+    return tb
+
+
 def delay_track(t_start):
     """
     Delay-window centres from the data (delaycentre=track): per interval and antenna (s), the
@@ -3410,18 +3457,21 @@ def delay_track(t_start):
     tm, nint, nant, names = c["treemf"], S["nint"], S["nant"], S["info"].names
     wide, block_of, short_of = S["wide"], S["block_of"], S["short_of"]
     stack = BlockStack(int(block_of.max()) + 1, nant, len(wide.tecs), len(wide.taus),
-                       tm["delaytrack_nperm"], nshort=0 if short_of is None else int(short_of.max()) + 1)
+                       tm["delaytrack_nperm"], nshort=0 if short_of is None else int(short_of.max()) + 1,
+                       threads=min(STACK_THREADS, c["nproc"]))
     # in the order of the intervals: the reference kept and the shifts of the permutation test
     # then do not depend on which process finishes first
     res = parallel_map(profile_interval, range(nint), "delay track", ordered=True, chunksize=2,
                        intervals=lambda i: [i])
-    # maps relative to different references cannot be stacked: keep the first reference's
-    ref0, nskip = None, 0
+    # maps relative to different reference nodes cannot be stacked: keep those of the first
+    # interval's (track_ref_key)
+    ref0, key0, nskip = None, None, 0
     for i, ref, maps, lp in res:
         if ref < 0:
             continue
-        ref0 = ref if ref0 is None else ref0
-        if ref != ref0:
+        if ref0 is None:
+            ref0, key0 = ref, track_ref_key(ref)
+        if track_ref_key(ref) != key0:
             nskip += 1
             continue
         stack.add(block_of[i], maps, lp, None if short_of is None else short_of[i])
@@ -3475,22 +3525,24 @@ def clock_track(t_start):
     tm, nint, nant, names = c["treemf"], S["nint"], S["nant"], S["info"].names
     wide, clock_of = S["wide"], S["clock_of"]
     nblock = int(clock_of.max()) + 1
-    stack = BlockStack(nblock, nant, len(wide.tecs), len(wide.taus), 0)
+    stack = BlockStack(nblock, nant, len(wide.tecs), len(wide.taus), 0,
+                       threads=min(STACK_THREADS, c["nproc"]))
     res = parallel_map(profile_interval, range(nint), "clock model", ordered=True, chunksize=2,
                        intervals=lambda i: [i])
-    ref0, nskip = None, 0
+    ref0, key0, nskip = None, None, 0
     for i, ref, maps, lp in res:
         if ref < 0:
             continue
-        ref0 = ref if ref0 is None else ref0
-        if ref != ref0:
+        if ref0 is None:
+            ref0, key0 = ref, track_ref_key(ref)
+        if track_ref_key(ref) != key0:
             nskip += 1
             continue
         stack.add(clock_of[i], maps, lp)
     if ref0 is None:
         return np.zeros((nint, nant)), None, None
     tint = (np.arange(nint) + 0.5) * S["solint"] * S["info"].dt
-    tb = np.array([tint[clock_of == b].mean() for b in range(nblock)])
+    tb = block_times(tint, clock_of, nblock)
     ratemax = tm["clock_ratemax"] * 1e-9 / 3600.0
     minseg = 60.0 * tm["clock_minseg"]
     knots = clk.knot_grid(tb.min(), tb.max(), minseg)
@@ -3504,13 +3556,27 @@ def clock_track(t_start):
                 clock_disagree=np.zeros(nant))
     taus = None
     prof = {}
-    for a in sorted(stack.sums):
+    ants = sorted(stack.sums)
+    # the shifts of the shuffled sets drawn first, in antenna order: the fits then run in threads
+    # with the same shifts
+    shifts = {a: [rng.integers(0, len(wide.taus), nblock) for _ in range(tm["delaytrack_nperm"])]
+              for a in ants}
+
+    def fit_one(a):
         Sb, taus = stack.profiles(a, wide.taus)
+        sets = [Sb] + [np.stack([np.roll(r, k) for r, k in zip(Sb, ks)]) for ks in shifts[a]]
+        return Sb, taus, clk.detect(np.stack(sets), taus, tb, ratemax, minseg, tm["clock_kinkpenalty"])
+
+    nthread = min(STACK_THREADS, c["nproc"], max(1, len(ants)))
+    if nthread > 1:
+        with ThreadPoolExecutor(nthread) as pool:
+            fits = dict(zip(ants, pool.map(fit_one, ants)))
+    else:
+        fits = {a: fit_one(a) for a in ants}
+    for a in ants:
+        Sb, taus, fit = fits[a]
         prof[a] = Sb.astype(np.float32)
         has = stack.count[:, a] > 0
-        sets = [Sb] + [np.stack([np.roll(r, k) for r, k in zip(Sb, rng.integers(0, Sb.shape[1], nblock))])
-                       for _ in range(tm["delaytrack_nperm"])]
-        fit = clk.detect(np.stack(sets), taus, tb, ratemax, minseg, tm["clock_kinkpenalty"])
         info["score"][a], info["null"][a] = fit["score"], fit["null"]
         if not fit["used"]:
             continue
