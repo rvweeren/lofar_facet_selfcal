@@ -147,6 +147,7 @@ PREDICT_KEEP = ('-j', '-channels-out', '-channel-division-frequencies', '-gap-ch
                 '-spws', '-reorder', '-no-reorder', '-parallel-reordering', '-padding')
 # with facets (-facet-regions) the predict corrupts the model like the imaging corrects the data
 PREDICT_KEEP_FACETS = ('-facet-regions', '-apply-facet-solutions', '-apply-facet-beam', '-facet-beam-update',
+                       '-beam-model',
                        '-use-differential-lofar-beam', '-diagonal-visibilities', '-scalar-visibilities',
                        '-diagonal-solutions', '-shared-facet-reads', '-shared-facet-writes')
 

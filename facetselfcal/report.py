@@ -7100,6 +7100,9 @@ def _summary_calibration_band(run_root, config, artifacts, telescope_names):
     if (beamcor and beamcor.casefold() != "auto"
             and any(name.casefold() == "lofar" for name in telescope_names)):
         chips.append("beamcor {}".format(beamcor))
+    if (str(config.get("meerkat_beam_model") or "").strip().strip("'\"") == "holography"
+            and any(name.casefold() == "meerkat" for name in telescope_names)):
+        chips.append("MeerKAT holography beam")
     return facts, [_escape(chip) for chip in chips]
 
 

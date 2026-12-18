@@ -168,7 +168,8 @@ from submods.ms_fixes import (changes_ms_in_place, fix_antenna_info_gmrt, fix_ba
                               remove_flagged_data_startend,
                               remove_syspower, set_metadata_compression,
                               updateCrosshand)
-from submods.telescopes import (describe_telescopes, everybeam_telescopes,
+from submods.applied_beam import sync_applied_beam
+from submods.telescopes import (MEERKAT_HOLOGRAPHY_BEAM, describe_telescopes, everybeam_telescopes,
                                 group_by_telescope, is_mixed, meerkatcal_applied,
                                 mslist_of_telescope, pbcor_function_name,
                                 single_telescope, telescope_of,
@@ -4886,7 +4887,11 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                        + describe_telescopes(image_telescopes) + '): not all have a beam model in EveryBeam')
         logger.warning('No WSClean primary beam for telescopes ' + describe_telescopes(image_telescopes))
 
-    if image_telescopes <= {'MeerKAT', 'GMRT'}:
+    # MeerKAT holography beam (--meerkat-beam-model holography): full-Jones, turns with the parallactic angle
+    meerkat_holography = args.get('meerkat_beam_model') == 'holography' and 'MeerKAT' in image_telescopes
+    beam_model_option = '-beam-model ' + MEERKAT_HOLOGRAPHY_BEAM + ' ' if meerkat_holography else ''
+
+    if image_telescopes <= {'MeerKAT', 'GMRT'} and not meerkat_holography:
         # static primary beam, this should speed up the imaging
         facet_beam_update_time = 12*3600 # set an 12 hr
 
@@ -5064,7 +5069,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         # with the AIPS VLA beam (VLA_pbcor)
         if beam_supported:
             if not disable_primarybeam_predict:
-                cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
+                cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' ' + beam_model_option
                 if has_lofar: cmd += '-use-differential-lofar-beam '
 
         if args['modelstoragemanager'] is not None:
@@ -5180,7 +5185,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                             # check if -model-fpb.fits is there for image000 (in case image000 was made without facets)
                             if selfcalcycle == 0:
                                 fix_fpb_images(imageout)    
-                            cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
+                            cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' ' + beam_model_option
                             if has_lofar: cmd += '-use-differential-lofar-beam '
                             if not fulljones_h5_facetbeam:
                                 # cmd += '-diagonal-visibilities ' # different XX and YY solutions
@@ -5232,6 +5237,13 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
     # if set explicitly by user override
     if forced_imcol is not None:
         imcol = forced_imcol
+
+    # EveryBeam reads the applied-beam keywords from the imaged column: give it those of DATA
+    if meerkat_holography:
+        for ms in mslist:
+            if telescope_of(ms) == 'MeerKAT' and sync_applied_beam(ms, imcol):
+                terminal_print(ms + ': applied-beam keywords of DATA written on ' + imcol)
+                logger.info(ms + ': applied-beam keywords of DATA written on ' + imcol)
 
     baselineav = str(1.5e3 * 60000. * 2. * np.pi * 1.5 / (24. * 60. * 60 * float(imsize)))
 
@@ -5363,7 +5375,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
 
             if beam_supported:
                 if not disable_primarybeam_image:
-                    cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
+                    cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' ' + beam_model_option
                     if has_lofar: cmd += '-use-differential-lofar-beam '
         elif forceimagingwithfacets and facetregionfile is not None:  # so h5list is zero, but we still want facet imaging
             if args['groupms_h5facetspeedup'] and len(mslist) > 1:
@@ -5371,7 +5383,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             cmd += '-facet-regions ' + facetregionfile + ' '
             if sharedfacetreads: cmd += '-shared-facet-reads -shared-facet-writes '
             if beam_supported and not disable_primarybeam_image:
-                cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' '
+                cmd += '-apply-facet-beam -facet-beam-update ' + str(facet_beam_update_time) + ' ' + beam_model_option
                 if has_lofar: cmd += '-use-differential-lofar-beam '
                 if not fulljones_h5_facetbeam and not fullpol:  # full-pol needs all correlations
                     # cmd += '-diagonal-visibilities ' # different XX and YY solutions
@@ -5384,7 +5396,15 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                         cmd += '-apply-primary-beam -use-differential-lofar-beam '
                         cmd += '-facet-beam-update ' + str(facet_beam_update_time) + ' '
             elif beam_supported and not idg and not disable_primarybeam_image:
-                cmd += '-apply-primary-beam '
+                if fullpol and meerkat_holography:
+                    # the image-plane correction (-apply-primary-beam) is only right for Stokes I with the
+                    # full-Jones holography beam: apparent images (and the manual correction below)
+                    msg = (imageout + ': full-polarisation image without facets, not corrected with the MeerKAT '
+                           'holography beam (WSClean -apply-primary-beam is only right for Stokes I with this beam)')
+                    terminal_print('WARNING: ' + msg)
+                    logger.warning(msg)
+                else:
+                    cmd += '-apply-primary-beam ' + beam_model_option
 
 
         if shift_override:  # WR-NNLS fit: dirty image and PSF centred on the brightest source
