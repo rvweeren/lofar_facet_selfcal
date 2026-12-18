@@ -25,7 +25,7 @@ from submods.ms_columns import _get_stack_groups, addcol, mscolexist
 from submods.ms_fixes import fix_uvw, get_telescope_from_ms
 from submods.ms_info import (check_phaseup_station, get_chan_freqs, getAntennas,
                              number_of_unique_obsids)
-from submods.runtime_utils import (allocated_cpu_count, get_logger, in_tmpdir, run, terminal_print,
+from submods.runtime_utils import (allocated_cpu_count, get_logger, get_tmpdir, in_tmpdir, run, terminal_print,
                                    work_path)
 from submods.skymodels import getregioncenter
 from submods.telescopes import telescope_of
@@ -963,7 +963,7 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
                 msout = ms + '.avgphasediffstat'
 
             msout = os.path.basename(msout)
-            if in_tmpdir(ms) and not make_extract:  # products of a working MS stay in --tmpdir
+            if get_tmpdir() is not None and not make_extract:  # products stay in --tmpdir
                 msout = work_path(msout)
             cmd = 'DP3 msin=' + ms + ' av.type=averager '
             
@@ -1064,7 +1064,7 @@ def average(mslist, freqstep, timestep=None, start=0, msinnchan=None, msinstartc
 
             msouttmp = ms + '.avgtmp'
             msouttmp = os.path.basename(msouttmp)
-            if in_tmpdir(ms) and not make_extract:
+            if get_tmpdir() is not None and not make_extract:
                 msouttmp = work_path(msouttmp)
             cmd = 'DP3 msin=' + ms + ' av.type=averager '
             
@@ -1189,7 +1189,7 @@ def makemslist(mslist):
     return
 
 
-def copy_mslist_to_tmpdir(mslist, start=0):
+def copy_mslist_to_tmpdir(mslist, start=0, copy=True):
     """
     Copy the input MSs into --tmpdir, so that facetselfcal works on copies there.
 
@@ -1199,11 +1199,13 @@ def copy_mslist_to_tmpdir(mslist, start=0):
         Measurement Set paths. Those already in --tmpdir (e.g. regularised copies) are kept.
     start : int, optional
         Start cycle; on a restart (start > 0) the copies of the first run are reused.
+    copy : bool, optional
+        If False the input MSs are returned uncopied (the backup step makes <ms>.copy in --tmpdir).
 
     Returns
     -------
     list of str
-        The Measurement Sets in --tmpdir, in the same order.
+        The Measurement Sets in --tmpdir (or the input MSs if not copied), in the same order.
     """
     names = [os.path.basename(ms) for ms in mslist]
     duplicates = sorted({name for name in names if names.count(name) > 1})
@@ -1215,17 +1217,17 @@ def copy_mslist_to_tmpdir(mslist, start=0):
         if in_tmpdir(ms):
             mslist_out.append(ms)
             continue
-        ms_copy = work_path(name)
+        ms_copy = work_path(name if copy else name + '.copy')
         if start > 0:
             if not os.path.isdir(ms_copy):
                 raise SystemExit('--tmpdir: ' + ms_copy + ' does not exist; a restart (--start > 0) needs the '
                                  'working MSs of the first run in the same --tmpdir')
-        else:
+        elif copy:
             if os.path.isdir(ms_copy):
                 shutil.rmtree(ms_copy)
             terminal_print('Copying ' + ms + ' to ' + ms_copy)
             shutil.copytree(ms, ms_copy, symlinks=True)
-        mslist_out.append(ms_copy)
+        mslist_out.append(ms_copy if copy else ms)
     return mslist_out
 
 

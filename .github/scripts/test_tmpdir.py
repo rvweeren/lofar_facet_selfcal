@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from submods import runtime_utils
+from submods.ms_fixes import changes_ms_in_place
 from submods.ms_operations import copy_mslist_to_tmpdir
 from submods.runtime_utils import _add_wsclean_temp_dir, in_tmpdir, run, set_tmpdir, work_path
 
@@ -117,6 +118,22 @@ class CopyToTmpdirTests(TmpdirTestCase):
     def test_ms_in_tmpdir_kept(self):
         regularised = make_fake_ms(self.tmpdir / 'a.ms.regularised')
         self.assertEqual(copy_mslist_to_tmpdir([str(regularised)]), [str(regularised)])
+
+    def test_no_copy(self):
+        ms = make_fake_ms(self.base / 'in' / 'a.ms')
+        self.assertEqual(copy_mslist_to_tmpdir([str(ms)], copy=False), [str(ms)])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+        with self.assertRaises(SystemExit):  # a restart needs the backup copy
+            copy_mslist_to_tmpdir([str(ms)], start=1, copy=False)
+        make_fake_ms(self.tmpdir / 'a.ms.copy')
+        self.assertEqual(copy_mslist_to_tmpdir([str(ms)], start=1, copy=False), [str(ms)])
+
+
+class ChangesInPlaceTests(unittest.TestCase):
+    def test_changes_ms_in_place(self):
+        data = Path(__file__).resolve().parents[1] / 'data'
+        self.assertFalse(changes_ms_in_place(str(data / 'test.ms')))
+        self.assertTrue(changes_ms_in_place(str(data / 'gmrt_3C147_bandpass.ms')))
 
 
 class RunDirectoryLockTests(unittest.TestCase):

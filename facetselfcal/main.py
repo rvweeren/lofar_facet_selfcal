@@ -158,7 +158,7 @@ from submods.runtime_utils import (_log_machine_info, _run_predict_command,
 # step names for the live status text and the resource chart (functions of standalone modules)
 merge_h5 = _track_resource_step("Merge solutions")(merge_h5)
 compress_h5parms = _track_resource_step("Compress solutions")(compress_h5parms)
-from submods.ms_fixes import (fix_antenna_info_gmrt, fix_bad_weightspectrum,
+from submods.ms_fixes import (changes_ms_in_place, fix_antenna_info_gmrt, fix_bad_weightspectrum,
                               fix_equidistant_times, fix_GMRT_weights,
                               fix_decreasing_frequencies, fix_interval_mismatch,
                               fix_time_axis_gmrt, fix_uvw,
@@ -6882,7 +6882,9 @@ def main():
             raise SystemExit('--tmpdir: the input MSs must not be in --tmpdir: ' + ', '.join(inside))
     mslist = _check_inputs(args)
     if args['tmpdir'] is not None:
-        mslist = copy_mslist_to_tmpdir(mslist, start=args['start'])
+        # the backup step makes the working copies (<ms>.copy) in --tmpdir, unless the input changes before it
+        copy = args['skipbackup'] or args['bandpass'] or any(changes_ms_in_place(ms) for ms in mslist if not in_tmpdir(ms))
+        mslist = copy_mslist_to_tmpdir(mslist, start=args['start'], copy=copy)
 
     # Gunzip wscleanskymodels if needed
     if args['wscleanskymodel'] is not None and args['start'] == 0:
