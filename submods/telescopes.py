@@ -79,7 +79,7 @@ def telescopes_of(mslist):
     return [telescope_of(ms) for ms in _as_list(mslist)]
 
 
-def _everybeam_loads(ms):
+def _everybeam_loads(ms, extra_args=()):
     """
     Whether WSClean (EveryBeam) can apply the primary beam of a Measurement Set.
 
@@ -91,6 +91,8 @@ def _everybeam_loads(ms):
     ----------
     ms : str
         Path to the Measurement Set (only read).
+    extra_args : sequence of str, optional
+        More WSClean options, for example ('-beam-model', 'MEERKAT_HOLOGRAPHY').
 
     Returns
     -------
@@ -100,7 +102,7 @@ def _everybeam_loads(ms):
     with tempfile.TemporaryDirectory(prefix='everybeam_check_', dir=os.getcwd()) as tmpdir:
         cmd = ['wsclean', '-no-reorder', '-no-update-model-required', '-interval', '0', '2',
                '-channel-range', '0', '1', '-size', '32', '32', '-scale', '20asec', '-pol', 'i',
-               '-niter', '0', '-apply-primary-beam', '-j', '4', '-temp-dir', tmpdir,
+               '-niter', '0', '-apply-primary-beam', *extra_args, '-j', '4', '-temp-dir', tmpdir,
                '-name', os.path.join(tmpdir, 'check'), os.path.abspath(str(ms))]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -150,6 +152,33 @@ def everybeam_telescopes(mslist):
         if _everybeam_support[telescope]:
             supported.add(telescope)
     return frozenset(supported)
+
+
+# WSClean -beam-model name of the MeerKAT holography beam (EveryBeam), and the result of its test
+MEERKAT_HOLOGRAPHY_BEAM = 'MEERKAT_HOLOGRAPHY'
+_holography_support = {}
+
+
+def meerkat_holography_available(ms):
+    """
+    Whether WSClean can apply the MeerKAT holography beam (-beam-model MEERKAT_HOLOGRAPHY).
+
+    It needs a WSClean that accepts the model name (newer than 3.8) and an EveryBeam with the model and
+    its beam file. Tested once per process with a small image of ``ms`` (_everybeam_loads).
+
+    Parameters
+    ----------
+    ms : str
+        Path to a MeerKAT Measurement Set (only read).
+
+    Returns
+    -------
+    tuple of (bool, str)
+        Whether the beam can be applied, and the error message if not.
+    """
+    if 'result' not in _holography_support:
+        _holography_support['result'] = _everybeam_loads(ms, ('-beam-model', MEERKAT_HOLOGRAPHY_BEAM))
+    return _holography_support['result']
 
 
 def unique_telescopes(mslist):
@@ -242,6 +271,34 @@ def meerkatcal_angle_calibrated(ms):
     except RuntimeError:
         return False
     return MEERKATCAL_ANGLE_TABLE in [entry.strip() for entry in applied.split(',')]
+
+
+def meerkatcal_parang_applied(ms):
+    """
+    Whether a --meerkatcal target output is corrected for the parallactic angle (sky frame).
+
+    The target stage lists 'parang' in MEERKATCAL_APPLIED and writes MEERKATCAL_FRAME 'sky'.
+
+    Parameters
+    ----------
+    ms : str
+        Path to the Measurement Set.
+
+    Returns
+    -------
+    bool
+        True if MEERKATCAL_APPLIED lists parang and MEERKATCAL_FRAME (if present) is 'sky'.
+    """
+    try:
+        with table(str(ms), ack=False) as t:
+            names = t.keywordnames()
+            if 'MEERKATCAL_APPLIED' not in names:
+                return False
+            applied = str(t.getkeyword('MEERKATCAL_APPLIED'))
+            frame = str(t.getkeyword('MEERKATCAL_FRAME')) if 'MEERKATCAL_FRAME' in names else 'sky'
+    except RuntimeError:
+        return False
+    return frame == 'sky' and 'parang' in [entry.strip() for entry in applied.split(',')]
 
 
 def single_telescope(mslist):
