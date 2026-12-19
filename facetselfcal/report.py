@@ -81,12 +81,12 @@ _IMAGE_METRIC_FIELDS = (
     ("max_image", "Max image"),
     ("min_image", "Min image"),
     ("rms_noise", "RMS noise"),
-    ("dynamic_range", "Dynamic range"),
+    ("dynamic_range", "Max / |Min|"),
 )
 _JY_IMAGE_METRICS = frozenset(("max_image", "min_image", "rms_noise"))
 _CYCLE_IMAGE_METRIC_FIELDS = (
     ("rms_noise", "RMS noise"),
-    ("dynamic_range", "Dynamic range"),
+    ("dynamic_range", "Max / |Min|"),
 )
 
 # selfcal.log line with the suggested WSClean -dd-psf-grid size of a cycle; must match
@@ -301,7 +301,7 @@ html.run-live .live-pill { display: inline-flex; }
 .ddpsf-mismatch { display: inline-block; white-space: nowrap; padding: 0 6px; border-radius: 4px; color: #78350f; background: var(--amber-pale); border: 1px solid var(--amber-border); }
 .data-table.progression-table th, .data-table.progression-table td { overflow-wrap: anywhere; }
 .data-table.progression-table thead th { overflow-wrap: normal; }
-/* right-aligned like their (numeric) cells: Duration, RMS noise, Dynamic range, DD PSF grid,
+/* right-aligned like their (numeric) cells: Duration, RMS noise, Max / |Min|, DD PSF grid,
    Niter, Interval, Smoothness; Solution Type and Workflow Steps are text */
 .data-table.progression-table thead th:nth-child(3),
 .data-table.progression-table thead th:nth-child(4),
@@ -7746,7 +7746,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             '<th scope="col">Start Time</th>'
             '<th scope="col">Duration</th>'
             '<th scope="col">RMS noise</th>'
-            '<th scope="col">Dynamic range</th>'
+            '<th scope="col">Max / |Min|</th>'
             '<th scope="col">DD PSF grid</th>'
             '<th scope="col">Niter</th>'
             '<th scope="col">Solution Type</th>'
