@@ -29,7 +29,12 @@ The tracker runs after a first solve (the first pass) and gives a solution per t
    the shape of the reference does not matter.) The rate is the dispersive form of the fringe rate: it
    removes the smearing of a long window by a TEC that changes linearly, so that the window can
    be as long as the S/N needs. The highest separate peaks of |P| are the candidates of the
-   window (the offset is the phase of P).
+   window (the offset is the phase of P). A window without signal where its weights promise
+   one (its highest peak at noise level, and far below the S/N that the other windows of the
+   station reach for their weights) is left out, as are time slots with a negligible weight:
+   such a window, e.g. data that do not belong to the observation, holds no information on
+   the TEC, and the path would put it on any peak. Its slots get the track of the windows
+   around them, or no solution when no window covers them.
 3. Path. One candidate per window is chosen by dynamic programming: the path with the highest
    summed |P| / noise minus a cost for the mismatch of the phase across the band where
    consecutive windows meet (one number for the continuity of TEC, rate and offset) and for the
@@ -104,6 +109,13 @@ MIN_CONTINUITY = 0.5
 LOST_SIGMA = 3.0
 # the slow rotation measure (rm_from_hands) is changed when its sum is this many times its noise
 MIN_RMSNR = 4.0
+# a window has no signal (window_candidates) when its highest peak is below this S/N and below
+# EMPTY_FRAC times the S/N that its weights give at the median signal level of the station
+EMPTY_SNR = 4.0
+EMPTY_FRAC = 0.25
+# a time slot whose summed weight is below this fraction of the median over the slots with data
+# counts as a slot without data (prepare)
+MIN_SLOT_WEIGHT = 1e-3
 
 
 def options(**kw):
@@ -436,6 +448,15 @@ def window_candidates(z, n, F, fi, tsec, o, L, c, ref=None, ncand=None):
             cands.append(cd)
             rho.append(np.sqrt(N / c))
             wkey.append(k)
+    if wins:
+        # windows without signal where their weights promise one: the highest peak at noise level
+        # and far below what the station reaches elsewhere for the same weights
+        best = np.array([cd[0, 3] for cd in cands])
+        q = best / np.maximum(np.array(rho), 1e-30)
+        keep = ~((best < EMPTY_SNR) & (q < EMPTY_FRAC * np.median(q)))
+        if not keep.all():
+            idx = np.flatnonzero(keep)
+            wins, tcs, cands, rho, wkey, lines = ([v[k] for k in idx] for v in (wins, tcs, cands, rho, wkey, lines))
     if not wins:
         return None
     tcs, rho, lines = np.array(tcs), np.array(rho), np.array(lines)
@@ -1072,12 +1093,19 @@ def noise_scale(z, n, F, fi, prior=None):
 def prepare(z, n, F, fi, blk, prior=None):
     """
     The spectra of a station as the tracker uses them: the channels with data, in double
-    precision, and the noise scale. Returns z, n, F, blk, c, or None without (enough) data.
+    precision, and the noise scale. A time slot with a negligible summed weight (below
+    MIN_SLOT_WEIGHT of the median over the slots with data) counts as a slot without data.
+    Returns z, n, F, blk, c, or None without (enough) data.
     """
     valid = np.any(n > 0, axis=0)
     if len(z) < 2 or valid.sum() < 3:
         return None
     z, n, F, blk = z[:, valid].astype(complex), n[:, valid].astype(float), F[:, valid], blk[valid]
+    ns = n.sum(axis=1)
+    has = ns > 0
+    if has.any():
+        tiny = has & (ns < MIN_SLOT_WEIGHT * np.median(ns[has]))
+        z[tiny], n[tiny] = 0.0, 0.0
     c = noise_scale(z, n, F, fi, prior)
     if not c > 0:
         return None

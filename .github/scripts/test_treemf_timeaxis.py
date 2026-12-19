@@ -341,6 +341,47 @@ class TestTrack(unittest.TestCase):
         self.assertEqual(r0["switched"], 0.0)
         self.assertGreater(np.mean(phase_error(r0, tec, off) > 1.0), 0.1)
 
+    def test_window_without_signal_is_left_out(self):
+        # slots with full weight but no signal (e.g. data that do not belong to the observation):
+        # with one-slot windows they get no solution, with longer windows the track of the
+        # windows around them, never a random peak
+        nt = 200
+        t, tec, off = truth(nt)
+        z, n, F = spectra(tec, off, 0.3)
+        rng = np.random.default_rng(7)
+        for k in (0, 100):
+            z[k] = 0.3 * (rng.standard_normal(z.shape[1]) + 1j * rng.standard_normal(z.shape[1])) / np.sqrt(2)
+        r1 = track(z, n, F, window=1, slow=0)
+        self.assertFalse(r1["good"][0])
+        self.assertFalse(r1["good"][100])
+        self.assertEqual(int(r1["good"].sum()), nt - 2)
+        err1 = phase_error(r1, tec, off)
+        self.assertLess(np.median(err1[r1["good"]]), 0.1)
+        r4 = track(z, n, F, window=4, slow=0)
+        self.assertTrue(r4["good"].all())
+        self.assertLess(phase_error(r4, tec, off)[100], 0.5)
+
+    def test_slot_with_negligible_weight(self):
+        nt = 200
+        t, tec, off = truth(nt)
+        z, n, F = spectra(tec, off, 0.3)
+        rng = np.random.default_rng(8)
+        n[50] = 1e-6
+        z[50] = 1e-3 * 0.3 * (rng.standard_normal(z.shape[1]) + 1j * rng.standard_normal(z.shape[1])) / np.sqrt(2)
+        r = track(z, n, F, window=1, slow=0)
+        self.assertFalse(r["good"][50])
+        self.assertEqual(int(r["good"].sum()), nt - 1)
+
+    def test_weak_station_keeps_its_windows(self):
+        # a low signal level throughout (e.g. a poor model) is no reason to leave windows out
+        nt = 300
+        t, tec, off = truth(nt)
+        z, n, F = spectra(tec, off, 3.0)
+        z = 0.3 * z + (1 - 0.3) * (z - np.exp(1j * (-tec[:, None] * F + off[:, None])))   # signal x 0.3
+        for L in (1, 8):
+            r = track(z, n, F, window=L, slow=0)
+            self.assertTrue(r["good"].all())
+
     def test_gap_without_data(self):
         t, tec, off = truth(300)
         z, n, F = spectra(tec, off, 1.0)
