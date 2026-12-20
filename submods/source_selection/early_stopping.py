@@ -167,14 +167,7 @@ def early_stopping(station: str = 'international',
     if cycle == start_cycle:
         _initialize_nn_model(nn_model_cache, skip_neural_network)
 
-    # Check if first image is already clearly good according to the Neural Network
-    if cycle == 0:
-        predict_score = _get_predict_score(images, 0)
-        if predict_score < 0.4:
-            _save_best(mergedh5, images, skymodels, cycle, template_h5)
-            return True
-
-    # If first cycle was not good enough, we need 3 cycles to be completed before we continue with early stopping
+    # Cycles 0 to 3 always run before early stopping is evaluated
     if cycle <= 3:
         if cycle >= end_cycle - 1:
             _save_best(mergedh5, images, skymodels, cycle, template_h5)
