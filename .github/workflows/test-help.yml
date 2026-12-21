@@ -152,6 +152,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_losoto_runner.py
 
+      - name: Test the direction names of the facet regions
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_facet_labels.py
+
       - name: Test WSClean -in-memory decision
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \

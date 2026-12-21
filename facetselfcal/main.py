@@ -89,6 +89,7 @@ from facetselfcal.report_server import ReportServer
 
 from submods.dysco_settings import dp3_dysco_args, set_dysco_databitrate
 from submods.fits_compression import compress_fits_images
+from submods.ds9facetgenerator import label_facet_regions
 from submods.h5_helpers.h5_compression import compress_h5_directory, compress_h5parms
 from submods.fair_log.config import add_config_to_h5, add_version_to_h5
 from submods.h5_helpers.flagging import (flag_bad_amps, flaghighamps,
@@ -4388,6 +4389,21 @@ def primary_beam_fwhm_deg(telescope, freq):
     return 1.0  # degr
 
 
+def label_facets_for_wsclean(facetregionfile, h5list, ms):
+    """
+    Name the facets of facetregionfile after the h5parm directions they contain, so that WSClean
+    -apply-facet-solutions takes the solutions of each facet by name instead of from the direction
+    nearest to the facet centroid (see ds9facetgenerator.label_facet_regions). The region file is
+    left without names when the facets and directions do not match one to one.
+    """
+    try:
+        _, message = label_facet_regions(facetregionfile, [str(h5) for h5 in h5list], ms)
+    except Exception as e:
+        message = f'Could not name the facets of {facetregionfile} after the h5parm directions: {e}'
+    terminal_print(message)
+    logger.info(message)
+
+
 def _predict_ms_groups(mslist, maxms):
     """
     Split the MSs of a WSClean predict into groups of at most ``maxms`` MSs.
@@ -5054,6 +5070,8 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
 
         cmd += '-facet-regions ' + facetregionfile + ' '
         if sharedfacetreads: cmd += '-shared-facet-reads -shared-facet-writes '
+        if DDE_predict == 'WSCLEAN':
+            label_facets_for_wsclean(facetregionfile, h5list, mslist[0])
 
         # full-Jones solutions (e.g. a phase difference solved on linear data) need all correlations
         if not fulljones_h5_facetbeam and not any(fulljonesparmdb(h5) for h5 in h5list):
@@ -5354,8 +5372,10 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 mslist_concat, h5list_concat = concat_ms_wsclean_facetimaging(mslist, h5list=h5list, concatms=selfcalcycle is not None and ((selfcalcycle+1 in args['aoflagger_correcteddata_selfcalcycle_list']) or (selfcalcycle+1 in args['aoflagger_residualdata_selfcalcycle_list'])))
                 cmd += '-apply-facet-solutions ' + ','.join(map(str, h5list_concat)) + ' '
                 cmd += ' amplitude000,phase000 '
+                label_facets_for_wsclean(facetregionfile, h5list_concat, mslist_concat[0])
             else:
                 cmd += '-apply-facet-solutions ' + ','.join(map(str, h5list)) + ' amplitude000,phase000 '
+                label_facets_for_wsclean(facetregionfile, h5list, mslist[0])
 
             # full-pol and full-Jones solutions (e.g. a phase difference solved on linear data) need all correlations
             if not fulljones_h5_facetbeam and not fullpol and not any(fulljonesparmdb(h5) for h5 in h5list):

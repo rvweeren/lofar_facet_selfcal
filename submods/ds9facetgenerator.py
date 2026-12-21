@@ -10,6 +10,8 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 import numpy as np
 import argparse
+import os
+import re
 import sys
 import casacore.tables as pt
 import matplotlib.pyplot as plt
@@ -270,6 +272,131 @@ def write_ds9(fname, polygons):
         f.write("\n".join(polygon_strings))
 
 
+# A polygon line of a DS9 region file: the polygon and what follows it (DS9 attributes after '#').
+_POLYGON_LINE = re.compile(r'^(\s*polygon\s*\([^)]*\))(.*)$', re.IGNORECASE)
+# A DS9 text attribute in the comment part of a line: text={...}, text="..." or text=word.
+_TEXT_ATTRIBUTE = re.compile(r'\s*,?\s*text\s*=\s*(\{[^}]*\}|"[^"]*"|[^\s,]+)', re.IGNORECASE)
+
+
+def _decode(values):
+    return [value.decode() if isinstance(value, bytes) else str(value) for value in values]
+
+
+def _h5_sources(h5parm):
+    """
+    Direction names and (RA, Dec) in radians of the source table of solset sol000, and the names
+    missing from the direction axis of a soltab (WSClean looks the source name up on that axis).
+    """
+    with tables.open_file(h5parm, mode='r') as H5:
+        source = H5.root.sol000.source[:]
+        names = _decode(source['name'])
+        missing = set()
+        for soltab in H5.root.sol000._v_groups.values():
+            if 'dir' in soltab:
+                missing |= set(names) - set(_decode(soltab.dir[:]))
+    return names, np.asarray(source['dir'], dtype=float).reshape(-1, 2), sorted(missing)
+
+
+def _with_label(line, label):
+    """The region line with its DS9 text attribute replaced by text=label (removed for None)."""
+    match = _POLYGON_LINE.match(line.rstrip('\n'))
+    shape, rest = match.group(1), match.group(2)
+    rest = _TEXT_ATTRIBUTE.sub('', rest).strip()
+    if rest.startswith('#'):
+        rest = rest[1:].strip().lstrip(',').strip()
+    # WSClean takes the name from 'text=' up to the next space or comma, so no braces or quotes
+    attributes = ' '.join(part for part in ('' if label is None else 'text=' + label, rest) if part)
+    newline = '\n' if line.endswith('\n') else ''
+    return (shape + ' # ' + attributes if attributes else shape) + newline
+
+
+def label_facet_regions(regionfile, h5parms, ms):
+    """
+    Give each facet polygon of a DS9 region file the name of the h5parm direction it contains.
+
+    WSClean (-apply-facet-solutions) takes the solutions of a facet from the h5parm direction with the
+    facet's name (text=<name> after the polygon). A facet without a name gets the direction nearest to
+    the centroid of the facet polygon, which for a large facet at the edge of the image can be the
+    direction of a neighbouring facet. The facets are matched to the directions by position: each
+    polygon must contain exactly one direction of the h5parms, in the tangent-plane projection about the
+    phase centre of ms that ds9facetgenerator uses to make the facets. The labels are written only if
+    every polygon gets a direction and all h5parms have the same direction names and positions;
+    otherwise any text labels are removed, so that WSClean uses the nearest direction for every facet.
+
+    Parameters
+    ----------
+    regionfile : str
+        DS9 facet region file, updated in place.
+    h5parms : list of str
+        The h5parms given to WSClean with this region file.
+    ms : str
+        Measurement set whose phase centre defines the projection.
+
+    Returns
+    -------
+    labels : list of str or None
+        Direction name of each polygon, or None when the polygons were left without names.
+    message : str
+        What was done, for the log.
+    """
+    with open(regionfile) as f:
+        lines = f.readlines()
+    polygon_lines = [i for i, line in enumerate(lines) if _POLYGON_LINE.match(line.rstrip('\n'))]
+
+    def write(labels):
+        new = list(lines)
+        for i, label in zip(polygon_lines, labels):
+            new[i] = _with_label(lines[i], label)
+        if new != lines:
+            tmp = regionfile + '.tmp'
+            with open(tmp, 'w') as f:
+                f.writelines(new)
+            os.replace(tmp, regionfile)
+
+    def unlabelled(reason):
+        write([None] * len(polygon_lines))
+        return None, f'Facet regions {regionfile} without direction names ({reason}); WSClean uses the nearest direction for each facet'
+
+    if not polygon_lines:
+        return None, f'Facet regions {regionfile}: no polygons'
+    names, dirs, missing = _h5_sources(h5parms[0])
+    if missing:
+        return unlabelled(f'source names {missing} of {h5parms[0]} are not on the direction axis of its soltabs')
+    for h5parm in h5parms[1:]:
+        names_other, dirs_other, missing = _h5_sources(h5parm)
+        if names_other != names or dirs_other.shape != dirs.shape or missing \
+                or np.max(np.abs(dirs_other - dirs)) > np.deg2rad(1.0 / 3600.0):
+            return unlabelled(f'the directions of {h5parm} differ from those of {h5parms[0]}')
+    if len(set(names)) != len(names) or any(not name or any(c in name for c in ' ,#{}"') for name in names):
+        return unlabelled(f'direction names {names} are not unique or not usable as a region label')
+    if len(names) != len(polygon_lines):
+        return unlabelled(f'{len(names)} directions in {h5parms[0]} for {len(polygon_lines)} facets')
+
+    with pt.table(ms + '::FIELD', ack=False) as t:
+        phasedir = np.asarray(t.getcol('PHASE_DIR')).reshape(-1, 2)[0]
+    w = makeWCS(0, 0, np.rad2deg(phasedir[0]), np.rad2deg(phasedir[1]), 1.0 / 3600.0)
+    xs, ys = w.wcs_world2pix(np.rad2deg(dirs[:, 0]), np.rad2deg(dirs[:, 1]), 1)
+    labels, order = [], []
+    for i in polygon_lines:
+        values = np.array(re.findall(r'[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?',
+                                     _POLYGON_LINE.match(lines[i].rstrip('\n')).group(1)), dtype=float)
+        vx, vy = w.wcs_world2pix(values[0::2], values[1::2], 1)
+        polygon = Polygon(np.column_stack([vx, vy]))
+        inside = [j for j in range(len(names)) if polygon.contains(Point(xs[j], ys[j]))]
+        if len(inside) != 1:
+            return unlabelled(f'facet {len(labels)} contains {len(inside)} directions of {h5parms[0]}')
+        labels.append(names[inside[0]])
+        order.append(inside[0])
+    if len(set(order)) != len(order):
+        return unlabelled(f'several facets contain the same direction of {h5parms[0]}')
+    write(labels)
+    message = f'Facet regions {regionfile}: direction names {", ".join(labels)} from {h5parms[0]}'
+    if order != list(range(len(order))):
+        message += (f'. Warning: the facets are not in the direction order of the h5parm (facet k holds '
+                    f'direction {order}); WSClean uses the names, other steps may use the facet index')
+    return labels, message
+
+
 def argparser():
     parser = argparse.ArgumentParser(description='Make DS9 Voroni region tesselation region file for WSClean')
     parser.add_argument('--ms', help='Measurement Set', type=str, required=True)
@@ -354,6 +481,8 @@ def main():
 
     write_ds9(args.DS9regionout, facets_out)
     # write_ds9(args.DS9regionout, facets)
+    if tables.is_hdf5_file(args.h5):  # an h5parm has direction names; a facetdirections pickle has not
+        print(label_facet_regions(args.DS9regionout, [args.h5], args.ms)[1])
 
 if __name__ == "__main__":
     main()
