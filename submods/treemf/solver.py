@@ -18,6 +18,115 @@ import numpy as np
 from submods.treemf.fitter import meanfield_update, wrap
 
 
+def _layout(nant, solint, nsub, factors, group_of):
+    """Node index of each (slot, antenna) and the antenna that carries each node's prior."""
+    keys, node_of = {}, np.zeros((solint, nant), int)
+    for a in range(nant):
+        for t in range(solint):
+            key = (group_of[a], (t * nsub // solint) // factors[a])
+            if key not in keys:
+                keys[key] = len(keys)
+            node_of[t, a] = keys[key]
+    nn = len(keys)
+    ant_of = np.zeros(nn, int)
+    for a in range(nant - 1, -1, -1):  # the first antenna of a group carries the prior
+        ant_of[node_of[:, a]] = a
+    return node_of, ant_of
+
+
+def _slot_terms(sl, blocks):
+    """Per-baseline terms of a slot on the channel blocks: y = d conj(m) summed per block ((nbl,
+    nblk), or (nbl, 2, nblk) with the RR and LL axis) and m2 = |m|^2 summed per block (and over the
+    hands), (nbl, nblk). Blocks of one channel each need no sum."""
+    d, m = sl["d"], sl["m"]
+    single = len(blocks) == d.shape[-1]
+    if d.ndim == 3:
+        y = d * np.conj(m)
+        y = np.moveaxis(y if single else np.add.reduceat(y, blocks, axis=2), 0, 1)
+        m2 = np.sum(np.abs(m) ** 2, axis=0)
+        return y, (m2 if single else np.add.reduceat(m2, blocks, axis=1))
+    y = d * np.conj(m)
+    m2 = np.abs(m) ** 2
+    if single:
+        return y, m2
+    return np.add.reduceat(y, blocks, axis=1), np.add.reduceat(m2, blocks, axis=1)
+
+
+def _add_rows(acc, ids, vals):
+    """acc[ids] += vals, the rows of an id added one at a time in their order (ids may repeat):
+    in rounds, round j adding the j-th row of every id."""
+    if len(np.unique(ids)) == len(ids):
+        acc[ids] += vals
+        return
+    order = np.argsort(ids, kind="stable")
+    so = ids[order]
+    first = np.r_[True, so[1:] != so[:-1]]
+    gstart = np.maximum.accumulate(np.where(first, np.arange(len(so)), 0))
+    rank = np.empty(len(ids), int)
+    rank[order] = np.arange(len(so)) - gstart
+    for j in range(int(rank.max()) + 1):
+        sel = rank == j
+        acc[ids[sel]] += vals[sel]
+
+
+def build_nodes_collapsed(slots, nant, solint, nsub, factors, group_of, blocks, absw=False):
+    """
+    As build_nodes, but each node holds only its terms summed per partner node (Yc, pc; see
+    _collapse) and the model power summed the same way, without the terms per (slot, antenna)
+    (Y, pidx): for the sweeps, which need only the coherent sums (_z). The sums are formed slot by
+    slot in the order build_nodes collects the terms (equal to build_nodes' Yc up to rounding).
+    absw: also Ya, the sums of |Y| (over the hands too) per partner node, (len(pc), nblk), for the
+    curvature weights of the slow-RM update (fr_slow_sums).
+    """
+    node_of, ant_of = _layout(nant, solint, nsub, factors, group_of)
+    nn = node_of.max() + 1
+    flat = node_of.ravel()
+    pid = -np.ones((nn, nn), int)  # (node, partner node) -> row of the sums
+    pol, nblk = False, len(blocks)
+    for t, sl in enumerate(slots):
+        if sl is None:
+            continue
+        n1, n2 = node_of[t, sl["a1"]], node_of[t, sl["a2"]]
+        keep = n1 != n2
+        pid[n1[keep], n2[keep]] = 0
+        pid[n2[keep], n1[keep]] = 0
+        pol = pol or sl["d"].ndim == 3
+    pairs = np.argwhere(pid == 0)  # sorted by node, then partner node
+    pid[pairs[:, 0], pairs[:, 1]] = np.arange(len(pairs))
+    Yc = np.zeros((len(pairs), 2, nblk) if pol else (len(pairs), nblk), complex)
+    M2c = np.zeros((len(pairs), nblk))
+    Ya = np.zeros((len(pairs), nblk)) if absw else None
+    for t, sl in enumerate(slots):
+        if sl is None:
+            continue
+        y, m2 = _slot_terms(sl, blocks)
+        n1, n2 = node_of[t, sl["a1"]], node_of[t, sl["a2"]]
+        keep = n1 != n2
+        yk, mk = y[keep], m2[keep]
+        ak = (np.abs(yk).sum(axis=1) if yk.ndim == 3 else np.abs(yk)) if absw else None
+        for ids, vals in ((pid[n1[keep], n2[keep]], yk), (pid[n2[keep], n1[keep]], np.conj(yk))):
+            _add_rows(Yc, ids, vals)
+            _add_rows(M2c, ids, mk)
+            if absw:
+                _add_rows(Ya, ids, ak)
+    # one flat index per node (its gains are the same for all its members)
+    rep = np.zeros(nn, int)
+    for k in range(nn):
+        rep[k] = np.flatnonzero(flat == k)[0]
+    start = np.searchsorted(pairs[:, 0], np.arange(nn + 1))
+    nodes = []
+    for k in range(nn):
+        sl_ = slice(start[k], start[k + 1])
+        part = pairs[sl_, 1]
+        m2k = M2c[sl_]
+        nodes.append(dict(ant=ant_of[k], members=np.flatnonzero(flat == k), Yc=Yc[sl_],
+                          pc=rep[part], sens=float(m2k.sum()), nblk=int(np.sum(m2k.sum(axis=0) > 0)),
+                          link=part[m2k.sum(axis=1) > 0]))
+        if absw:
+            nodes[-1]["Ya"] = Ya[sl_]
+    return dict(nodes=nodes, node_of=node_of, nflat=solint * nant)
+
+
 def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
     """
     Nodes and their terms for one interval.
@@ -92,9 +201,29 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
             Y = np.zeros((0, 2, nblk) if pol else (0, nblk), complex)
         members = np.flatnonzero(node_of.ravel() == k)
         link = np.unique(node_of.ravel()[pidx[M2.sum(axis=1) > 0]])
+        Yc, pc = _collapse(Y, pidx, node_of)
         nodes.append(dict(ant=ant_of[k], members=members, pidx=pidx, Y=Y, sens=float(M2.sum()),
-                          nblk=int(np.sum(M2.sum(axis=0) > 0)), link=link))
+                          nblk=int(np.sum(M2.sum(axis=0) > 0)), link=link, Yc=Yc, pc=pc))
     return dict(nodes=nodes, node_of=node_of, nflat=solint * nant)
+
+
+def _collapse(Y, pidx, node_of):
+    """
+    The terms of a node summed per partner node: (Yc, pc), Yc the sum of the rows of Y whose
+    partner (slot, antenna) lies in the same node, pc one flat index of that partner node. The
+    gains of a node are the same for all its members wherever the coherent sums are formed (the
+    gains per (slot, antenna), hflat, are set node by node), so sum Yc h[pc] = sum Y h[pidx] (_z),
+    with fewer terms: one per partner node instead of one per partner (slot, antenna).
+    """
+    if len(pidx) == 0:
+        return Y, pidx
+    pn = node_of.ravel()[pidx]
+    order = np.argsort(pn, kind="stable")
+    ps = pn[order]
+    starts = np.flatnonzero(np.r_[True, ps[1:] != ps[:-1]])
+    if len(starts) == len(pidx):
+        return Y, pidx
+    return np.add.reduceat(Y[order], starts, axis=0), pidx[order][starts]
 
 
 def isolate(prob, ref_nodes):
@@ -228,6 +357,10 @@ MF_TOL = 1e-5
 
 
 def _z(node, hflat):
+    """Coherent sum of a node: sum over its terms of Y times the partner gains (hflat, the same
+    for all members of a node), over the terms summed per partner node (_collapse)."""
+    if "Yc" in node:
+        return np.sum(node["Yc"] * hflat[node["pc"]], axis=0)
     return np.sum(node["Y"] * hflat[node["pidx"]], axis=0)
 
 
@@ -303,8 +436,10 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
     return converge(prob, params, ref_set, fitter, prior, maxsweeps, tol)
 
 
-def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4):
-    """Gauss-Seidel sweeps of hard coherent fits (step 1) until the phases stop changing."""
+def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, local=False):
+    """Gauss-Seidel sweeps of hard coherent fits (step 1) until the phases stop changing.
+    local: each fit is the refinement from the node's current parameters only
+    (fitter.refine_local), without the grid search; for profiles continued along a grid."""
     nodes = prob["nodes"]
     params = params.copy()
     for k in ref_set:
@@ -318,8 +453,12 @@ def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4):
     states = [{} for _ in nodes]  # per node, between its fits (fitter.fit_rows)
     for it in range(maxsweeps):
         for k in order:
-            f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior, p0=params[k],
-                           st=states[k])
+            if local:
+                f = fitter.refine_local(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior,
+                                        p0=params[k])
+            else:
+                f = fitter.fit(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior, p0=params[k],
+                               st=states[k])
             if f is None or not np.all(np.isfinite(f)):
                 continue
             dlt = f - params[k]

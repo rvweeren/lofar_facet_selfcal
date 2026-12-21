@@ -365,6 +365,14 @@ TEC, offset and delay with a dir axis. Keys:
                         delay or offset)
   ddtol                 stop when the mean change of the gains in a pass is below this (rad,
                         default 1e-3)
+  profile_fits          tec3=auto and fr_kappa=auto, one direction: the fits at each grid value
+                        of the C3 and kappa-factor profiles. 'local' (default): each station
+                        solution is refined from its solution at the neighbouring grid value,
+                        without the grid search over TEC, delay (and RM); 'global': the full
+                        search at every grid value, which costs about one solve per grid value
+                        and interval (on a wide band with many channel blocks and a fine TEC
+                        grid, many times the rest of the run). The profile starts from a full
+                        solve either way
   tec3_ddprofile        tec3=auto: the C3 profile of an interval from 'bright' (default): the
                         brightest direction against the residual of the others, its TEC, offset
                         and delay free per station, or 'all': all directions together, one pass
@@ -478,7 +486,8 @@ enter). The RM is per station, relative to the reference. Keys:
                         or 'diagonalphase'
                         (per-channel phase000 with a pol axis: XX = phi + RM lambda^2 and
                         YY = phi - RM lambda^2, that is RR and LL of circular data). All values per
-                        solution are also written to <h5parm>.fr.npz
+                        solution are also written to <h5parm>.fr.npz. A tied solve also writes the
+                        terms of the phase as separate soltabs to <h5parm>.terms.h5 (see below)
   fr_kappa              tied: kappa, the RM per slant TECU (rad/m^2 per TECU), per station and time:
                         'spinifex' (default: -2.62e-6 B_parallel[nT] at each station's pierce point,
                         from spinifex with an IONEX map and the IGRF field), a number (one value for
@@ -534,9 +543,42 @@ enter). The RM is per station, relative to the reference. Keys:
                         rotationmeasure soltabs (summed), or 'spinifex' (recomputed as a proxy).
                         The applied RM is taken as that of the phase centre for all directions.
                         On data with an RM correction and without fr_applied, use fr=free
+  fr_appliedsolve       tied: the corrections of an earlier direction-independent tied solve
+                        (TEC and Faraday rotation towards its direction) are in the data, and this
+                        solve fits what is left, for example per facet direction. The tie of the
+                        residual, kappa_d TEC, then misses (kappa_d - kappa_0) TEC_0 + term 2_d -
+                        term 2_0, which is added from the earlier solve: an h5parm with a tec000
+                        soltab and one direction (the <h5parm>.terms.h5 of the earlier solve, or
+                        the <h5parm>.split.h5 of a solve with clocksplit; kappa_0 and the slant TEC
+                        of term 2_0 are recomputed with spinifex towards that direction, kappa_0
+                        times the earlier solve's factor from the file's table sol000/treemf_kappa;
+                        this assumes the earlier solve took kappa from spinifex, fr_kappa=spinifex
+                        or auto), or the <h5parm>.fr.npz of the earlier solve (its own TEC, kappa
+                        times the kappa factor, and slant TEC; needed when the earlier solve used a
+                        number or a file for fr_kappa).
+                        Needs fr_applied=none and fr_term2=none: the applied RM and term 2 are
+                        part of the earlier correction. The slow RM then fits only what differs
+                        from the earlier solve's, so a narrow fr_slowsigma suits it.
+                        Default 'none'
   fr_ionexdir, fr_ionexprefix, fr_ionexserver, fr_height   spinifex options: IONEX directory
                         (default ./IONEXdata/), prefix (default uqr), server and single-layer
                         height (km; default: spinifex's)
+
+The terms of a tied solve, <h5parm>.terms.h5: the solved values themselves, one soltab per term
+with axes time,ant,dir and the weights of the solve: tec000 (TECU; phase -K TEC / nu),
+phase000 (the frequency-independent offset, rad), delay000 (s; phase 2 pi nu delay),
+rotationmeasure000 (rad/m^2) and, when a third-order term was used, tec3rd000 (LoSoTo's
+definition, phase -1e21 tec3rd / nu^3, tec3rd = K TEC C3 / 1e21). Per channel the sum of
+tec000, tec3rd000, phase000 and delay000 is the phase000 of the h5parm (modulo 2 pi), and
+rotationmeasure000 its rotationmeasure000 (fr_output=rotationmeasure); with diagonalphase
+the RR and LL phases are that sum plus and minus RM lambda^2. DP3 applies the soltabs one by one
+with applycal; on circular data apply the h5parm itself instead (DP3 applies a rotationmeasure
+soltab as a rotation of the linear basis). The file can be given as fr_appliedsolve of a later
+solve (one direction). It also holds the table sol000/treemf_kappa (a dataset next to antenna and
+source, not a soltab, so applycal and the mergers do not see it): per solution interval the time
+(interval centre, MJD s) and the factor on the spinifex kappa (fitted factor of fr_kappa=auto times
+fr_kappafactor), with the attributes kappa_source (fr_kappa) and kappa_auto. <h5parm>.split.h5
+of a tied solve holds the same table.
   fr_spinifex_step      time step of the spinifex evaluation, interpolated to the solutions
                         (s, default 300)
   fr_ddfree             several directions with fr=free: 'shared' (default: the brightest
@@ -583,9 +625,9 @@ from submods.treemf import timeaxis as ta  # noqa: E402
 from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps, peak_margin,  # noqa: E402
                                        to_intervals, viterbi)
 from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
-from submods.treemf.faraday import FrFitter, joint_rm_step, slow_rm_blocks  # noqa: E402
+from submods.treemf.faraday import FrFitter, applied_solve_rm, joint_rm_step, slow_rm_blocks  # noqa: E402
 from submods.treemf.feed import CAP_FRACTION, CAP_MAX, SlotFeed, interval_bytes  # noqa: E402
-from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter  # noqa: E402
+from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter, refine_compiled  # noqa: E402
 from submods.treemf.h5out import (add_rotationmeasure, diagonal_pols, solution_times,  # noqa: E402
                                   write_h5parm, write_h5parm_phase, write_h5parm_phasediff,
                                   write_h5parm_terms)
@@ -645,11 +687,11 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, readahead="auto", d
                        tec3=0.0, tec3_max=40.0, tec3_step=2.5, tec3_block=15.0, tec3_maxstep=10.0,
                        tec3_start=10.0, tec3_fof2file=None, tec3_fof2factor=1.5,
                        tec3_fof2width=0.5, dirs=None, delayshare=True, offsetshare=False,
-                       ddpasses=4, ddtol=1e-3, tec3_ddprofile="bright",
+                       ddpasses=4, ddtol=1e-3, tec3_ddprofile="bright", profile_fits="local",
                        fr="none", fr_rmmax=0.5, fr_rmstep=None, fr_output="auto",
                        fr_kappa="spinifex", fr_kappafactor=1.0, fr_slowblock=30.0, fr_npass=3,
                        fr_tol=0.05, fr_warmstart=True, fr_slowsigma="auto",
-                       fr_term2="spinifex", fr_applied="none", fr_ionexdir="./IONEXdata/",
+                       fr_term2="spinifex", fr_applied="none", fr_appliedsolve="none", fr_ionexdir="./IONEXdata/",
                        fr_ionexprefix="uqr", fr_ionexserver=None, fr_height=None,
                        fr_spinifex_step=300.0, fr_ddfree="shared", fr_kappamin=0.6,
                        fr_kappamax=1.4, fr_kappastep=0.05, fr_kappasigma=0.1)
@@ -1303,6 +1345,9 @@ def configure(kv):
             raise ValueError("treemf.tec3=auto needs 0 < tec3_step <= tec3_max")
         if tm["tec3_fof2file"] is not None and not os.path.exists(tm["tec3_fof2file"]):
             raise ValueError(f"treemf.tec3_fof2file {tm['tec3_fof2file']} does not exist")
+    tm["profile_fits"] = str(tm["profile_fits"]).strip().lower()
+    if tm["profile_fits"] not in ("local", "global"):
+        raise ValueError(f"treemf.profile_fits must be 'local' or 'global', got {tm['profile_fits']}")
     tm["tec3_ddprofile"] = str(tm["tec3_ddprofile"]).strip().lower()
     if tm["tec3_ddprofile"] not in ("bright", "all"):
         raise ValueError(f"treemf.tec3_ddprofile must be 'bright' or 'all', got {tm['tec3_ddprofile']}")
@@ -1413,6 +1458,15 @@ def configure_fr(tm, ndir):
             if not os.path.exists(fn):
                 raise ValueError(f"treemf.fr_applied: {fn} does not exist")
         tm["fr_applied"] = lst
+    aps = str(tm["fr_appliedsolve"]).strip()
+    tm["fr_appliedsolve"] = "none" if aps.lower() in ("", "none") else aps
+    if tm["fr"] == "tied" and tm["fr_appliedsolve"] != "none":
+        if not os.path.exists(tm["fr_appliedsolve"]):
+            raise ValueError(f"treemf.fr_appliedsolve: {tm['fr_appliedsolve']} does not exist")
+        if tm["fr_applied"] != "none" or tm["fr_term2"] != "none":
+            raise ValueError("treemf.fr_appliedsolve needs fr_applied=none and fr_term2=none: the applied RM "
+                             "and term 2 are part of the earlier solve's correction, whose difference to each "
+                             "direction fr_appliedsolve adds")
     if tm["fr"] == "none":
         return
     if tm["kind"] != "tec":
@@ -1824,7 +1878,10 @@ def fr_slow_sums(prob, params, fitter, ref_nodes, keep, nant):
         r, l_ = fitter.slow_sums(_z(nd, hflat), params[k], a, keep[a])
         uR[a] += r
         uL[a] += l_
-        np.add.at(W[a], pant[nd["pidx"]], np.abs(nd["Y"]).sum(axis=1) @ lam4)
+        if "Y" in nd:
+            np.add.at(W[a], pant[nd["pidx"]], np.abs(nd["Y"]).sum(axis=1) @ lam4)
+        else:  # the sums of |Y| per partner node (solver.build_nodes_collapsed with absw)
+            np.add.at(W[a], pant[nd["pc"]], nd["Ya"] @ lam4)
     return uR, uL, W
 
 
@@ -2029,7 +2086,7 @@ def fr_dd_sums(dds, fitter, keep_of, nant):
     of the others; keep_of(d): the RM centre without the slow RM of direction d."""
     tot = None
     for d in dds.order:
-        prob = dds.build(d, dds.nfree)
+        prob = dds.build(d, dds.nfree, absw=True)
         dds.use(d)
         sm = fr_slow_sums(prob, dds.params[d], fitter, sorted(set(prob["node_of"][:, dds.ref])),
                           keep_of(d), nant)
@@ -2129,7 +2186,8 @@ def c3_profile_interval(i):
         params = params0
         for j in order:
             fitter.set_c3(1e12 * grid[j])
-            params, _ = converge(prob, params, set(ref_nodes), fitter, prior)
+            params, _ = converge(prob, params, set(ref_nodes), fitter, prior,
+                                 local=tm["profile_fits"] == "local")
             prof[j] = array_objective(prob, params, fitter, None, ref_nodes) / sig2
     return i, prof
 
@@ -2399,8 +2457,8 @@ def fr_inputs(t_start):
     out = dict(interval_time=tmid)
     G["fr_kappa"], G["fr_stec"], G["fr_rmapp"] = None, None, None
     if tm["fr"] != "tied":
-        if tm["fr_applied"] != "none":
-            print("fr=free: fr_applied is not used (the free RM is the RM left in the data)")
+        if tm["fr_applied"] != "none" or tm["fr_appliedsolve"] != "none":
+            print("fr=free: fr_applied and fr_appliedsolve are not used (the free RM is the RM left in the data)")
         return out
 
     def to_int(t, v, names_in=None):
@@ -2415,6 +2473,13 @@ def fr_inputs(t_start):
     kap = stec = rm_sp = None
     kf = tm["fr_kappa"]
     need_sp = kf == "spinifex" or tm["fr_applied"] == "spinifex"
+    aps = None
+    if tm["fr_appliedsolve"] != "none":
+        # the slant TEC of every direction for its term 2
+        need_sp = True
+        from submods.treemf.faraday import read_applied_solve
+        aps = read_applied_solve(tm["fr_appliedsolve"], info.names,
+                                 info.t0 + np.arange(info.nslot) * info.dt, S["solint"], tmid)
     if isinstance(kf, str) and kf != "spinifex":
         z = np.load(kf)
         names_in = [str(n) for n in z["ant"]]
@@ -2432,6 +2497,14 @@ def fr_inputs(t_start):
         dirs = [info.pdir] if ndir == 1 else list(S["dirs"])
         sp = [spinifex_kappa(info.pos, info.used, tg, dd, tm["fr_ionexdir"], tm["fr_ionexprefix"],
                              tm["fr_ionexserver"], tm["fr_height"]) for dd in dirs]
+        if aps is not None and aps[0] is None:
+            # kappa and slant TEC of the earlier solve's direction
+            k_a, s_a, _ = spinifex_kappa(info.pos, info.used, tg, aps[3], tm["fr_ionexdir"], tm["fr_ionexprefix"],
+                                         tm["fr_ionexserver"], tm["fr_height"])
+            # times the earlier solve's kappa factor, from the table sol000/treemf_kappa
+            from submods.treemf.faraday import applied_solve_kappa_factor
+            kfac0 = applied_solve_kappa_factor(tm["fr_appliedsolve"], tmid)
+            aps = (to_int(tg, k_a) * kfac0[:, None], to_int(tg, s_a), aps[2], aps[3])
         if tm["fr_applied"] == "spinifex":
             # the applied RM of the phase centre
             r_pc = sp[0][2] if ndir == 1 else spinifex_kappa(
@@ -2466,6 +2539,11 @@ def fr_inputs(t_start):
               + (f"; slant TEC (term 2) {np.nanmin(stec[d][:, u]):.1f}-{np.nanmax(stec[d][:, u]):.1f} TECU"
                  if stec is not None and tm["fr_term2"] == "spinifex" else "; no term 2"))
     G["fr_kappa"], G["fr_stec"], G["fr_rmapp"] = kap, stec, rmapp
+    G["fr_appsolve"] = None
+    if aps is not None:
+        G["fr_appsolve"] = dict(k0=aps[0], s0=aps[1], tec0=aps[2])
+        fr_appliedsolve_report(tm, aps, kap, stec, u, c["modelcolumns"], fitter_lam2max())
+        out.update(appliedsolve_tec=aps[2], appliedsolve_kappa=aps[0], appliedsolve_stec=aps[1])
     sq = (lambda v: v[0]) if ndir == 1 else (lambda v: v)
     out.update(kappa=sq(kap), stec=np.zeros(0) if stec is None else sq(stec),
                rm_applied=np.zeros(0) if rmapp is None else rmapp)
@@ -2484,7 +2562,33 @@ def fr_keep(i, ref, d=0, f=None):
         keep -= r - r[ref]
     if tm["fr_term2"] == "spinifex" and G.get("fr_stec") is not None:
         keep += (kap - kap[ref]) * np.nan_to_num(G["fr_stec"][d][i, ref])
+    A = G.get("fr_appsolve")
+    if A is not None:
+        keep += applied_solve_rm(kap, G["fr_stec"][d][i], A["k0"][i], A["s0"][i], A["tec0"][i], ref)
     return keep
+
+
+def fitter_lam2max():
+    """The largest lambda^2 (m^2) of the data, for reporting RMs as rotation angles."""
+    return float((299792458.0 / np.min(G["S"]["info"].nu)) ** 2)
+
+
+def fr_appliedsolve_report(tm, aps, kap, stec, u, columns, lam2):
+    """Log the size of the term fr_appliedsolve adds per direction (reference: the first core
+    station, or the first antenna), as RM and as the rotation per hand at the lowest frequency."""
+    names = G["S"]["info"].names
+    ref = next((a for a in u if names[a].startswith("CS")), u[0])
+    k0, s0, tec0 = aps[0], aps[1], aps[2]
+    print(f"applied solve {tm['fr_appliedsolve']}: TEC of {int(np.sum(np.any(np.isfinite(tec0), 0)))} antennas, "
+          f"kappa and slant TEC {'recomputed with spinifex towards its direction' if aps[3] is not None else 'from the file'}"
+          f"; added RM per direction relative to {names[ref]} (rms / max over intervals and antennas, and the "
+          f"rotation per hand at the lowest frequency):")
+    for d in range(len(kap)):
+        v = np.array([applied_solve_rm(kap[d][i], stec[d][i], k0[i], s0[i], tec0[i], ref)[u]
+                      for i in range(len(tec0))])
+        lab = columns[d] if len(kap) > 1 else "direction"
+        print(f"  {lab}: {np.sqrt(np.mean(v ** 2)):.2e} / {np.max(np.abs(v)):.2e} rad/m^2 = "
+              f"{np.sqrt(np.mean(v ** 2)) * lam2:.3f} / {np.max(np.abs(v)) * lam2:.3f} rad")
 
 
 # fr with tec3=auto: half width of the kappa factor window of the 2-D profile (2 prior widths)
@@ -2567,7 +2671,7 @@ def fr_profile_interval(i):
         fitter.set_fr(fitter.eta_from_kappa(kap), cen)
 
     Pw = kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgrid[kwin], k0,
-                       cgrid, j0)
+                       cgrid, j0, local=tm["profile_fits"] == "local")
     if cgrid is None:
         return i, Pw
     P = np.full((len(c3_grid(tm)), len(fgrid)), np.nan)
@@ -3806,10 +3910,45 @@ def clock_split(results, times, tec, phase, delay, weight, rm, parset_text, t_st
             print("  rotation measure per TECU of the split (rad/m^2): " + ", ".join(lab))
     fn = c["h5parm"] + ".split.h5"
     write_h5parm_terms(fn, info.names, info.pos, u, [f"[{c['modelcolumn']}]"], [info.pdir], times,
-                       {k: v[:, u] for k, v in val.items()}, ok.astype(float), parset_text)
+                       {k: v[:, u] for k, v in val.items()}, ok.astype(float), parset_text,
+                       kappa=kappa_record())
     np.savez(c["h5parm"] + ".split.npz", times=times, ant=np.array(info.names), ref=ref0, **out)
     print(f"clock split: wrote {fn} ({', '.join(k + '000' for k in val)}; {time.time() - t_start:.0f} s); the phase "
           "solutions are unchanged")
+
+
+def kappa_record():
+    """
+    The kappa of a fr=tied solve for the table sol000/treemf_kappa of <h5parm>.terms.h5 and
+    <h5parm>.split.h5 (h5out._write_kappa_table): per solution interval the factor on the spinifex
+    kappa (the fitted factor of fr_kappa=auto times fr_kappafactor), and the kappa source. None
+    without fr=tied.
+    """
+    tm = G["c"]["treemf"]
+    if tm["fr"] != "tied" or G.get("fr_kfac") is None:
+        return None
+    src = tm["fr_kappa"] if isinstance(tm["fr_kappa"], str) else f"{tm['fr_kappa']:g}"
+    return dict(time=interval_times(), factor=np.asarray(G["fr_kfac"], float) * tm["fr_kappafactor"],
+                source=src, auto=tm["fr_kappaauto"])
+
+
+def write_terms(c, info, times, dnames, dirs, tec, phase, delay, rm, weight, c3, parset_text):
+    """
+    The terms of the phase of a tied Faraday rotation solve, as solved, to <h5parm>.terms.h5:
+    tec000, phase000 (offset), delay000, rotationmeasure000 and, with a third-order term,
+    tec3rd000 (LoSoTo's definition, phase = -1e21 tec3rd / nu^3). tec, phase, delay, rm, weight:
+    (ntime, nused, ndir); c3 (ntime) in Hz^2.
+    """
+    val = dict(tec=tec, phase=phase, delay=delay, rotationmeasure=rm)
+    if np.any(c3 != 0):
+        val["tec3rd"] = K_TEC * tec * np.asarray(c3)[:, None, None] / 1e21
+    fn = c["h5parm"] + ".terms.h5"
+    write_h5parm_terms(fn, info.names, info.pos, info.used, dnames, dirs, times, val, weight, parset_text,
+                       kappa=kappa_record())
+    circ = list(info.corr_type) in ([5, 6, 7, 8], [5, 8])
+    print(f"terms of the phase: wrote {fn} ({', '.join(k + '000' for k in val)})"
+          + ("; circular data: apply the h5parm itself, not this rotationmeasure000 (DP3 rotates "
+             "the linear basis)" if circ else ""))
 
 
 def centres_from_h5(fn):
@@ -3957,6 +4096,9 @@ def write_dd(c, S, results, kv, t_start, c3info=None, frinfo=None):
     if layout == "rotationmeasure":
         add_rotationmeasure(c["h5parm"], info.names, u, dnames, times, float(info.nu.mean()),
                             rm[:n][:, u], weight[:n][:, u], parset_text)
+    if tm["fr"] == "tied":
+        write_terms(c, info, times, dnames, S["dirs"], tec[:n][:, u], phase[:n][:, u], delay[:n][:, u],
+                    rm[:n][:, u], weight[:n][:, u], c3, parset_text)
     if fr:
         extra = {} if frinfo is None else {k: np.asarray(v) for k, v in frinfo.items()}
         np.savez(c["h5parm"] + ".fr.npz", times=times, ant=np.array([info.names[a] for a in u]),
@@ -4027,6 +4169,9 @@ def write_fr(c, S, results, times, tec, phase, delay, weight, rm, parset_text, f
         wt = np.broadcast_to(wv[:, None, :, None, None], ph.shape).astype(np.float32)
         write_h5parm_phase(c["h5parm"], info.names, info.pos, u, dname, [info.pdir], times, info.nu,
                            ph, wt, parset_text, pols=diagonal_pols(info.corr_type))
+    if tm["fr"] == "tied":
+        write_terms(c, info, times, dname, [info.pdir], tv[..., None], ov[..., None], dv[..., None],
+                    rv[..., None], wv[..., None], c3, parset_text)
     extra = {} if frinfo is None else {k: np.asarray(v) for k, v in frinfo.items()}
     np.savez(c["h5parm"] + ".fr.npz", times=times, ant=np.array([info.names[a] for a in u]),
              tec=tv, offset=ov, delay=dv, rm=rv, weight=wv, c3=c3 / 1e12, mode=tm["fr"], output=out,
@@ -4164,6 +4309,10 @@ def main(argv=None):
                 f"term 2 {tm['fr_term2']}" if tm["fr"] == "tied" else "") + ")"
              if tm["fr"] != "none" else ""))
     nint, nsub, nant = S["nint"], S["nsub"], S["nant"]
+    # compiled before the worker processes are forked, so that they inherit it
+    t_nb = time.time()
+    print("refinement: " + (f"compiled (numba, {time.time() - t_nb:.1f} s)" if refine_compiled() else
+                            "numpy (numba not available or TREEMF_NUMBA=0)"), flush=True)
     if tm["bandpass"] == "measure":
         G["bp"] = measure_bandpass(t_start)
     elif tm["bandpass"] != "none":

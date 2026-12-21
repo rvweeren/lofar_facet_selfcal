@@ -724,6 +724,24 @@ def check_treemf_fr(args, mslist):
                             'the tied passes)')
         if args['treemf_fr_slowblock'] <= 0 or args['treemf_fr_npass'] < 1:
             raise Exception('--treemf-fr-slowblock should be > 0 and --treemf-fr-npass >= 1')
+        slowsigma = str(args.get('treemf_fr_slowsigma', 'auto')).strip().lower()
+        if slowsigma not in ('auto', 'none'):
+            try:
+                ok = float(slowsigma) > 0
+            except ValueError:
+                ok = False
+            if not ok:
+                raise Exception("--treemf-fr-slowsigma should be 'auto', 'none' or a number > 0 (rad/m^2), got "
+                                + str(args.get('treemf_fr_slowsigma')))
+        appsolve = args.get('treemf_fr_applied_solve')
+        if appsolve is not None and str(appsolve).strip().lower() not in ('', 'none'):
+            if not os.path.isfile(str(appsolve).strip()):
+                raise Exception('--treemf-fr-applied-solve: ' + str(appsolve) + ' does not exist')
+            if (fr_applied_value(args.get('treemf_fr_applied')) not in (None, 'none')
+                    or str(args['treemf_fr_term2']).strip().lower() != 'none'):
+                raise Exception('--treemf-fr-applied-solve needs --treemf-fr-applied none and --treemf-fr-term2 none: '
+                                'the applied rotation and the spinifex term are part of the earlier correction, '
+                                'whose difference to each direction --treemf-fr-applied-solve adds')
         applied = fr_applied_value(args.get('treemf_fr_applied'))
         if isinstance(applied, list):
             for h5 in applied:

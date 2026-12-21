@@ -589,6 +589,13 @@ class TestFacetselfcalOptions(unittest.TestCase):
         free = self.keys(treemf_command("DP3 msin=x.ms", fs_args(treemf_fr="free")))
         self.assertNotIn("ddecal.treemf.fr_kappa", free)
         self.assertNotIn("ddecal.treemf.fr_applied", free)
+        self.assertNotIn("ddecal.treemf.fr_slowsigma", free)
+        # --treemf-fr-slowsigma: 'auto' unless given, passed as given
+        self.assertEqual(k["ddecal.treemf.fr_slowsigma"], "auto")
+        given = self.keys(treemf_command("DP3 msin=x.ms", fs_args(treemf_fr_slowsigma="0.001",
+                                                                   treemf_fr_term2="none")))
+        self.assertEqual(given["ddecal.treemf.fr_slowsigma"], "0.001")
+        self.assertEqual(given["ddecal.treemf.fr_term2"], "none")
 
     def test_fr_per_solve(self):
         """--treemf-fr and --treemf-model per --soltype-list entry."""
@@ -640,11 +647,16 @@ class TestFacetselfcalOptions(unittest.TestCase):
                dict(treemf_fr_kappa="banana"),
                dict(treemf_fr_kappa="auto", treemf_fr_npass=1),
                dict(treemf_fr_applied="missing_rm.h5"),
-               dict(treemf_fr_rmmax=0.0)]
+               dict(treemf_fr_rmmax=0.0),
+               dict(treemf_fr_slowsigma="0"),
+               dict(treemf_fr_slowsigma="-0.01"),
+               dict(treemf_fr_slowsigma="wide")]
         for kw in bad:
             with self.assertRaises(Exception, msg=str(kw)):
                 check_treemf_fr(fs_args(**kw), [])
         check_treemf_fr(fs_args(treemf_fr_kappa="0.09"), [])
+        for v in ("auto", "none", "None", "0.001"):
+            check_treemf_fr(fs_args(treemf_fr_slowsigma=v, treemf_fr_term2="none"), [])
         check_treemf_fr(fs_args(DDE=True), [])
 
     def test_dde_circular_needs_beam_off(self):
@@ -673,6 +685,297 @@ class TestFacetselfcalOptions(unittest.TestCase):
             for args, ms in ((dict(base), mss["circ"]), (dict(base, docircular=True), mss["lin"])):
                 with self.assertRaises(Exception):
                     check_dde_circular_beam(args, [ms])
+
+
+class TestAppliedSolve(unittest.TestCase):
+    """fr_appliedsolve: a tied solve on data corrected by an earlier tied solve towards another
+    direction (applied_solve_rm, read_applied_solve, the checks)."""
+
+    def sky(self, seed=3, nant=9):
+        rng = np.random.default_rng(seed)
+        s0 = 10 + rng.normal(0, 0.3, nant)            # absolute slant TEC towards the earlier direction
+        sd = s0 + rng.normal(0, 0.05, nant)           # ... and towards direction d
+        k0 = 0.1 * (1 + rng.normal(0, 0.01, nant))    # kappa per station
+        kd = k0 * (1 + 0.03 + rng.normal(0, 0.002, nant))
+        return s0, sd, k0, kd
+
+    def test_residual_rotation_is_reproduced(self):
+        """kappa_d TEC_res + applied_solve_rm = the true residual rotation (the RM of each station is
+        kappa STEC), for any reference of the earlier TEC and of this solve."""
+        from submods.treemf.faraday import applied_solve_rm
+        s0, sd, k0, kd = self.sky()
+        for r0, ref in [(0, 0), (2, 5), (7, 1)]:
+            tec0 = s0 - s0[r0]                                    # the earlier solve's TEC (its reference r0)
+            applied = k0 * s0 - k0[r0] * s0[r0]                   # what it applied (its tie, relative to r0)
+            true = kd * sd - kd[ref] * sd[ref]                    # rotation of direction d (relative to ref)
+            resid = (true - applied) - (true - applied)[ref]      # left in the data, relative to ref
+            tec_res = (sd - sd[ref]) - (s0 - s0[ref])
+            model = kd * tec_res + applied_solve_rm(kd, sd, k0, s0, tec0, ref)
+            np.testing.assert_allclose(model, resid, atol=1e-12)
+            # without the term the tie misses (kappa_d - kappa_0) TEC_0 + the term-2 difference
+            self.assertGreater(np.max(np.abs(kd * tec_res - resid)), 1e-3)
+
+    def test_same_direction_adds_nothing(self):
+        from submods.treemf.faraday import applied_solve_rm
+        s0, _, k0, _ = self.sky()
+        np.testing.assert_allclose(applied_solve_rm(k0, s0, k0, s0, s0 - s0[4], 1), 0, atol=1e-13)
+
+    def write_npz(self, fn, names, t, tec, w):
+        ti = np.array([t[0] + 2, t[-1] - 2])
+        np.savez(fn, times=t, ant=np.array(names), tec=tec, weight=w, mode="tied",
+                 kappa=np.array([[0.1, 0.2], [0.3, 0.4]]), stec=np.array([[5.0, 6.0], [7.0, 8.0]]),
+                 interval_time=ti, kappa_factor=np.array([1.0, 2.0]))
+
+    def test_read_npz(self):
+        from submods.treemf.faraday import read_applied_solve
+        t = 5e9 + 4.0 * np.arange(8)
+        tec = np.vstack([np.arange(8.0), 10 + np.arange(8.0)]).T
+        w = np.ones_like(tec)
+        w[1, 0] = 0
+        tec[1, 0] = 99.0                                          # weight 0: interpolated over
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, "s.h5.fr.npz")
+            self.write_npz(fn, ["A", "B"], t, tec, w)
+            tmid = np.array([t[0] + 2, t[-1] - 2])
+            k0, s0, tec0, direction = read_applied_solve(fn, ["B", "X", "A"], t, 4, tmid, log=lambda *a: None)
+        self.assertIsNone(direction)
+        np.testing.assert_allclose(tec0[:, 2], [1.5, 5.5])        # A: slots 0-3 (99 replaced by 1), 4-7
+        np.testing.assert_allclose(tec0[:, 0], [11.5, 15.5])
+        self.assertTrue(np.all(np.isnan(tec0[:, 1])))
+        np.testing.assert_allclose(k0[:, 2], [0.1, 0.6])          # kappa times the kappa factor
+        np.testing.assert_allclose(s0[:, 0], [6.0, 8.0])
+
+    def test_read_split_h5(self):
+        import h5py
+        from submods.treemf.faraday import read_applied_solve
+        t = 5e9 + 4.0 * np.arange(6)
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, "s.h5.split.h5")
+            with h5py.File(fn, "w") as f:
+                ss = f.create_group("sol000")
+                src = np.zeros(1, dtype=[("name", "S128"), ("dir", "<f4", (2,))])
+                src[0] = (b"[MODEL_DATA]", (2.15, 0.84))
+                ss.create_dataset("source", data=src)
+                st = ss.create_group("tec000")
+                v = np.vstack([np.arange(6.0), -np.arange(6.0)])  # (ant, time)
+                st.create_dataset("val", data=v).attrs["AXES"] = np.bytes_("ant,time")
+                st.create_dataset("weight", data=np.ones_like(v))
+                st.create_dataset("time", data=t)
+                st.create_dataset("ant", data=np.array([b"A", b"B"]))
+            k0, s0, tec0, direction = read_applied_solve(fn, ["A", "B"], t, 3, np.array([t[1], t[4]]))
+        self.assertIsNone(k0)
+        self.assertIsNone(s0)
+        np.testing.assert_allclose(direction, (2.15, 0.84), rtol=1e-6)
+        np.testing.assert_allclose(tec0, [[1.0, -1.0], [4.0, -4.0]])
+
+    def test_kappa_factor_table(self):
+        """The kappa factor of the earlier solve from sol000/treemf_kappa of a .terms.h5 (nearest
+        interval), factor 1 without the table or with kappa not from spinifex."""
+        import h5py
+        from submods.treemf.faraday import applied_solve_kappa_factor
+        from submods.treemf.h5out import read_kappa_table, write_h5parm_terms
+        t = 5e9 + 8.0 * np.arange(6)
+        tec = np.zeros((6, 2))
+        ti = t[1::2]                                              # interval centres of the earlier solve
+
+        def write(fn, kappa):
+            write_h5parm_terms(fn, ["A", "B"], np.zeros((2, 3)), [0, 1], ["[M]"], [(0.1, 0.2)], t,
+                               dict(tec=tec), np.ones_like(tec), "", kappa=kappa)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, "s.h5.terms.h5")
+            write(fn, dict(time=ti, factor=np.array([0.9, 1.0, 1.1]), source="spinifex", auto=True))
+            with h5py.File(fn, "r") as f:
+                self.assertEqual([k for k, v in f["sol000"].items() if isinstance(v, h5py.Group)], ["tec000"])
+            rec = read_kappa_table(fn)
+            self.assertTrue(rec["auto"])
+            self.assertEqual(rec["source"], "spinifex")
+            msgs = []
+            f = applied_solve_kappa_factor(fn, np.array([t[0], t[3], t[5] + 1]), msgs.append)
+            np.testing.assert_allclose(f, [0.9, 1.0, 1.1])        # nearest interval of the earlier solve
+            self.assertIn("fitted", msgs[-1])
+            msgs = []
+            f = applied_solve_kappa_factor(fn, np.array([t[0] - 100.0]), msgs.append)
+            np.testing.assert_allclose(f, [0.9])
+            self.assertIn("outside the time range", msgs[0])
+            # no table (older files): factor 1
+            fn2 = os.path.join(tmp, "old.h5.terms.h5")
+            write(fn2, None)
+            self.assertIsNone(read_kappa_table(fn2))
+            msgs = []
+            np.testing.assert_allclose(applied_solve_kappa_factor(fn2, ti, msgs.append), 1.0)
+            self.assertIn("no kappa table", msgs[0])
+            # kappa from a file: factor 1 with a warning
+            fn3 = os.path.join(tmp, "file.h5.terms.h5")
+            write(fn3, dict(time=ti, factor=np.full(3, 1.3), source="kappa.npz", auto=False))
+            msgs = []
+            np.testing.assert_allclose(applied_solve_kappa_factor(fn3, ti, msgs.append), 1.0)
+            self.assertIn("WARNING", msgs[0])
+
+    def test_solver_and_facetselfcal_checks(self):
+        from submods.input_checks import check_treemf_fr
+        from submods.treemf.DP3_Python_treeMF import TREEMF_DEFAULTS, configure_fr
+        from submods.treemf.command import treemf_command
+        with tempfile.TemporaryDirectory() as tmp:
+            fn = os.path.join(tmp, "s.h5.fr.npz")
+            self.write_npz(fn, ["A"], np.arange(4.0), np.zeros((4, 1)), np.ones((4, 1)))
+            tm = dict(TREEMF_DEFAULTS, fr="tied", kind="tec", fr_appliedsolve=fn, fr_term2="none")
+            configure_fr(tm, 2)
+            self.assertEqual(tm["fr_appliedsolve"], fn)
+            for bad in (dict(fr_term2="spinifex"), dict(fr_applied="spinifex"),
+                        dict(fr_appliedsolve=fn + ".missing")):
+                tm = dict(TREEMF_DEFAULTS, fr="tied", kind="tec", fr_appliedsolve=fn, fr_term2="none")
+                tm.update(bad)
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    configure_fr(tm, 2)
+            # facetselfcal: the key is passed (absolute path) for tied solves only
+            a = fs_args(treemf_fr_applied_solve=fn, treemf_fr_term2="none", treemf_fr_applied="none")
+            cmd = treemf_command("DP3 msin=x.ms", a)
+            keys = dict(x.split("=", 1) for x in cmd.split() if x.startswith("ddecal.treemf."))
+            self.assertEqual(keys["ddecal.treemf.fr_appliedsolve"], fn)
+            self.assertIn("fr_appliedsolve", TREEMF_DEFAULTS)
+            free = treemf_command("DP3 msin=x.ms", dict(a, treemf_fr="free"))
+            self.assertNotIn("fr_appliedsolve", free)
+            check_treemf_fr(a, [])
+            for bad in (dict(treemf_fr_term2="spinifex"), dict(treemf_fr_applied="spinifex"),
+                        dict(treemf_fr_applied_solve=fn + ".missing")):
+                with self.assertRaises(Exception, msg=str(bad)):
+                    check_treemf_fr(dict(a, **bad), [])
+
+
+class TestTermsH5(unittest.TestCase):
+    """<h5parm>.terms.h5 of a tied solve: the solved terms as separate soltabs, which add up to the
+    per-channel phases of the h5parm, and which fr_appliedsolve of a later solve reads."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        from test_treemf_readahead import make_ms
+        cls.tmp = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.ms = os.path.join(cls.tmp, "terms.ms")
+        make_ms(cls.ms)
+
+    def solve(self, tag, columns, extra=()):
+        import contextlib
+        import io
+        h5 = os.path.join(self.tmp, f"{tag}.h5")
+        args = [f"msin={self.ms}", "msin.datacolumn=DATA", "steps=[ddecal]", "ddecal.type=ddecal",
+                "ddecal.mode=tec+phase+delay", f"ddecal.modeldatacolumns=[{','.join(columns)}]",
+                "ddecal.solint=4", f"ddecal.solutions_per_direction=[{','.join(['1'] * len(columns))}]",
+                "ddecal.nchan=1", "ddecal.treemf.tecmax=0.5", "ddecal.treemf.fr=tied",
+                "ddecal.treemf.fr_kappa=0.1", "ddecal.treemf.fr_term2=none", f"ddecal.h5parm={h5}",
+                "numthreads=2"] + list(extra)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                drv.main(args)
+        finally:
+            drv.G.clear()
+        return h5, out.getvalue()
+
+    @staticmethod
+    def soltab(f, name, order):
+        """values and weights of a soltab with the axes in the given order (missing axes added)."""
+        st = f["sol000/" + name]
+        axes = st["val"].attrs["AXES"]
+        axes = (axes.decode() if isinstance(axes, bytes) else str(axes)).split(",")
+        v, w = st["val"][()], st["weight"][()]
+        for ax in order:
+            if ax not in axes:
+                v, w = v[..., None], w[..., None]
+                axes.append(ax)
+        idx = [axes.index(ax) for ax in order]
+        return np.transpose(v, idx), np.transpose(w, idx)
+
+    def check_terms(self, h5, ndir, c3=0.0):
+        import h5py
+        from submods.treemf.msio import MsInfo
+        nu = MsInfo(self.ms).nu
+        with h5py.File(h5 + ".terms.h5", "r") as f:
+            # soltabs as DP3, LoSoTo and h5_merger see them: the groups of the solset
+            names = sorted(k for k, v in f["sol000"].items() if isinstance(v, h5py.Group))
+            # the kappa table is a dataset next to antenna and source, so none of them takes it as a soltab
+            self.assertEqual(sorted(k for k, v in f["sol000"].items() if isinstance(v, h5py.Dataset)),
+                             ["antenna", "source", "treemf_kappa"])
+            self.assertEqual(names, sorted(["tec000", "phase000", "delay000", "rotationmeasure000"]
+                                           + (["tec3rd000"] if c3 else [])))
+            t = {k[:-3]: self.soltab(f, k, ("time", "ant", "dir")) for k in names}
+            self.assertEqual(f["sol000/tec000/val"].attrs["AXES"], b"time,ant,dir")
+            self.assertEqual(len(f["sol000/source"]), ndir)
+        with h5py.File(h5, "r") as f:
+            ph, _ = self.soltab(f, "phase000", ("time", "freq", "ant", "dir"))
+            rm, wrm = self.soltab(f, "rotationmeasure000", ("time", "ant", "dir"))
+        tec, w = t["tec"]
+        self.assertEqual(tec.shape[2], ndir)
+        self.assertGreater(np.sum(w > 0), 0)
+        for k, (_, wk) in t.items():
+            np.testing.assert_array_equal(wk, w, err_msg=k)
+        np.testing.assert_array_equal(wrm, w)
+        np.testing.assert_allclose(t["rotationmeasure"][0], rm, rtol=0, atol=1e-12)
+        nn = nu[None, :, None, None]
+        total = (-K_TEC * tec[:, None] / nn + t["phase"][0][:, None]
+                 + 2 * np.pi * t["delay"][0][:, None] * nn)
+        if c3:
+            tec3rd = t["tec3rd"][0]
+            np.testing.assert_allclose(tec3rd, K_TEC * tec * c3 * 1e12 / 1e21, rtol=1e-12, atol=1e-15)
+            total += -1e21 * tec3rd[:, None] / nn ** 3
+        diff = np.angle(np.exp(1j * (total - ph)))
+        ok = np.broadcast_to(w[:, None] > 0, diff.shape)
+        self.assertLess(np.abs(diff[ok]).max(), 1e-4)
+        self.assertGreater(np.abs(t["tec"][0][w > 0]).max(), 1e-3)  # not all zero
+
+    def test_direction_independent_with_third_order_term(self):
+        h5, log = self.solve("di", ["MODEL_A"], ["ddecal.treemf.model=tec+phase+delay", "ddecal.treemf.tec3=10",
+                                                 "ddecal.treemf.fr_kappafactor=1.2"])
+        self.assertIn("terms of the phase: wrote", log)
+        self.check_terms(h5, 1, c3=10.0)
+        # the kappa table: one factor per solution interval at the interval centres of the .fr.npz
+        from submods.treemf.h5out import read_kappa_table
+        rec = read_kappa_table(h5 + ".terms.h5")
+        z = np.load(h5 + ".fr.npz")
+        np.testing.assert_allclose(rec["time"], z["interval_time"])
+        np.testing.assert_allclose(rec["factor"], 1.2)
+        self.assertEqual(rec["source"], "0.1")
+        self.assertFalse(rec["auto"])
+        # kappa from a number, not spinifex: factor 1 with a warning (its .fr.npz has the kappa it used)
+        from submods.treemf.faraday import applied_solve_kappa_factor
+        msgs = []
+        np.testing.assert_allclose(applied_solve_kappa_factor(h5 + ".terms.h5", z["interval_time"], msgs.append), 1.0)
+        self.assertIn("not from spinifex", msgs[0])
+        # read as fr_appliedsolve: the same TEC as from the .fr.npz
+        from submods.treemf.faraday import read_applied_solve
+        from submods.treemf.msio import MsInfo
+        info = MsInfo(self.ms)
+        st = info.t0 + np.arange(info.nslot) * info.dt
+        tmid = st[2::4]
+        a = read_applied_solve(h5 + ".terms.h5", info.names, st, 4, tmid, log=lambda *x: None)
+        self.assertIsNone(a[0])
+        np.testing.assert_allclose(a[3], info.pdir, rtol=1e-6)
+        from submods.treemf.faraday import interval_means
+        z = np.load(h5 + ".fr.npz")
+        names = [str(n) for n in z["ant"]]
+        for j, n in enumerate(names):
+            v = np.where(z["weight"][:, j] > 0, z["tec"][:, j], np.nan)
+            want = interval_means(st, z["times"], v, 4)[:len(tmid)]
+            np.testing.assert_allclose(a[2][:, info.names.index(n)], want, rtol=0, atol=1e-9, err_msg=n)
+        # without slant TEC in the .fr.npz (fr_kappa a number, fr_term2 none) it is refused
+        with self.assertRaisesRegex(ValueError, "no slant TEC"):
+            read_applied_solve(h5 + ".fr.npz", info.names, st, 4, tmid)
+
+    def test_several_directions(self):
+        h5, log = self.solve("dd", ["MODEL_A", "MODEL_B"], ["ddecal.treemf.model=tec+phase"])
+        self.check_terms(h5, 2)
+        from submods.treemf.faraday import read_applied_solve
+        from submods.treemf.msio import MsInfo
+        info = MsInfo(self.ms)
+        st = info.t0 + np.arange(info.nslot) * info.dt
+        with self.assertRaisesRegex(ValueError, "one direction"):
+            read_applied_solve(h5 + ".terms.h5", info.names, st, 4, st[2::4])
+
+    def test_no_terms_without_tie(self):
+        h5, log = self.solve("free", ["MODEL_A"], ["ddecal.treemf.model=tec+phase", "ddecal.treemf.fr=free"])
+        self.assertFalse(os.path.exists(h5 + ".terms.h5"))
 
 
 if __name__ == "__main__":

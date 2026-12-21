@@ -528,12 +528,20 @@ def read_slots(info, s0, s1, datacolumn, modelcolumn, weightcolumn, uvlmin=0.0, 
         data, flag, wspec = raw["data"], raw["flag"], raw["wspec"]
         if not raw["models"]:
             model = None
+        elif multi and fr:
+            # the joint Faraday rotation fit converts the columns one at a time (_slots_fr_multi)
+            model = [mr["model"] for mr in raw["models"]]
+            raw["models"] = None
         elif multi:
             model = np.stack([mr["model"] for mr in raw["models"]])
         else:
             model = raw["models"][0]["model"]
         ip = corr_pair(info)
         bad = flag.any(axis=2) | ~np.isfinite(data).all(axis=2)
+        if fr and multi:
+            del raw
+            return _slots_fr_multi(info, rows, s0, a1, a2, uvw, data, model, wspec, bad, uvlmin,
+                                   uvlmax, uvmmin, uvmmax, out)
         if fr:
             return _slots_fr(info, rows, s0, s1, a1, a2, uvw, data, model, wspec, bad, multi, uvlmin,
                              uvlmax, uvmmin, uvmmax, out)
@@ -612,6 +620,40 @@ def _keep_mask(info, uvw, a1, a2, bad, uvlmin, uvlmax, uvmmin, uvmmax):
     keep = ~bad & (uvl >= uvlmin) & (uvl <= uvlmax)
     keep &= ((bl >= uvmmin) & (bl <= uvmmax) & (a1 != a2))[:, None]
     return keep
+
+
+def _slots_fr_multi(info, rows, s0, a1, a2, uvw, data, models, wspec, bad, uvlmin, uvlmax, uvmmin,
+                    uvmmax, out):
+    """
+    _slots_fr for a list of model columns (several directions), the same numbers with less memory:
+    each column is converted to RR and LL on its own and written into the slots' arrays, and
+    dropped from `models` (a list, emptied here) when done, instead of all columns at once with
+    their full-size intermediate arrays.
+    """
+    ctp = info.corr_type
+    for mod in models:
+        bad |= ~np.isfinite(mod).all(axis=2)
+    keep = _keep_mask(info, uvw, a1, a2, bad, uvlmin, uvlmax, uvmmin, uvmmax)
+    wR, wL = circular_weights(wspec, ctp)
+    swR, swL = np.sqrt(np.where(keep, wR, 0.0)), np.sqrt(np.where(keep, wL, 0.0))
+    w = swR ** 2 + swL ** 2
+    dR, dL = circular(np.where(keep[..., None], data, 0.0), ctp)
+    d = np.stack([dR * swR, dL * swL])
+    del dR, dL
+    slot = info.slot[rows]
+    sel = {int(s): np.flatnonzero((slot == s) & (a1 != a2)) for s in np.unique(slot)}
+    ndir, nch = len(models), keep.shape[1]
+    ms = {s: np.empty((ndir, 2, len(r), nch), complex) for s, r in sel.items()}
+    for k in range(ndir):
+        mR, mL = circular(np.where(keep[..., None], np.nan_to_num(models[k]), 0.0), ctp)
+        models[k] = None
+        for h, x in enumerate((mR * swR, mL * swL)):
+            for s, r in sel.items():
+                ms[s][k, h] = x[r]
+        del mR, mL
+    for s, r in sel.items():
+        out[s - s0] = dict(a1=a1[r], a2=a2[r], d=d[:, r], m=ms[s], w=w[r])
+    return out
 
 
 def _slots_fr(info, rows, s0, s1, a1, a2, uvw, data, model, wspec, bad, multi, uvlmin, uvlmax,

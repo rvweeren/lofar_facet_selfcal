@@ -311,6 +311,10 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
             new += "ddecal.treemf.fr_kappasigma=" + str(args.get("treemf_fr_kappasigma", 0.1)) + " "
             new += "ddecal.treemf.fr_slowblock=" + str(args.get("treemf_fr_slowblock", 30.0)) + " "
             new += "ddecal.treemf.fr_term2=" + str(args.get("treemf_fr_term2", "spinifex")) + " "
+            new += "ddecal.treemf.fr_slowsigma=" + str(args.get("treemf_fr_slowsigma", "auto")).strip() + " "
+            appsolve = args.get("treemf_fr_applied_solve")
+            if appsolve is not None and str(appsolve).strip().lower() not in ("", "none"):
+                new += "ddecal.treemf.fr_appliedsolve=" + os.path.abspath(str(appsolve).strip()) + " "
             new += "ddecal.treemf.fr_npass=" + str(args.get("treemf_fr_npass", 3)) + " "
             new += ("ddecal.treemf.fr_ionexdir="
                     + os.path.abspath(str(args.get("treemf_fr_ionexdir", "IONEXdata"))) + "/ ")

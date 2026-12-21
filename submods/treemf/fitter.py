@@ -17,6 +17,8 @@ Ported from the DP3 delay-fitter investigation (harness.FftFitter, tecfit.vm_ref
 """
 from collections import OrderedDict
 
+import os
+
 import numpy as np
 
 K_TEC = 8.44797245e9
@@ -77,6 +79,32 @@ def gains(params, x, p=1, eps3=0.0):
 NEWTON_AT, NEWTON_MAX, NEWTON_TOL = 0.05, 0.2, 3e-6
 
 
+# The compiled refinement (refine_nb, with numba), or False: numba not installed, switched off
+# with the environment variable TREEMF_NUMBA=0, or a failure of the compiled code (warned once).
+_REFINE_NB = None
+
+
+def refine_compiled():
+    """The compiled refinement kernel (refine_nb.refine_rows), or False when it is not used.
+    Compiles it on the first call (or loads it from numba's cache)."""
+    global _REFINE_NB
+    if _REFINE_NB is None:
+        _REFINE_NB = False
+        if os.environ.get("TREEMF_NUMBA", "1") != "0":
+            try:
+                from submods.treemf.refine_nb import refine_rows
+                J = np.ones((4, 2))
+                refine_rows(J, np.zeros(4), np.ones(4), np.zeros((1, 2)), np.arange(2),
+                            np.zeros(2), np.zeros(2), 2, NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
+                _REFINE_NB = refine_rows
+            except ImportError:
+                pass
+            except Exception as e:  # numba present but the kernel does not compile or run
+                print(f"WARNING: treeMF compiled refinement not used ({type(e).__name__}: {e}); "
+                      "using the numpy loop", flush=True)
+    return _REFINE_NB
+
+
 def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     """
     Gauss-Newton on sum w (1 - cos(y - J p)) in its sin/cos (IRLS) form, with Newton steps near
@@ -103,7 +131,11 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     -------
     numpy.ndarray
         The refined rows (k, n).
+
+    With numba the iteration runs compiled (refine_nb; the numbers agree with the numpy loop to
+    rounding), else in numpy (_refine_numpy).
     """
+    global _REFINE_NB
     P = np.array(P0, float, ndmin=2)
     k, n = P.shape
     fr = np.ones(n, bool) if free is None else np.asarray(free, bool)
@@ -111,6 +143,27 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     if pen is not None:
         m = min(n, len(pen[0]))
         pm[:m], pp[:m] = pen[0][:m], pen[1][:m]
+    kern = refine_compiled() if fr.any() else False
+    if kern:
+        Q = P.copy()
+        try:
+            flag = kern(np.ascontiguousarray(J, float), np.ascontiguousarray(y, float),
+                        np.ascontiguousarray(w, float), Q, np.flatnonzero(fr), pm[fr], pp[fr],
+                        int(iters), NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
+        except Exception as e:
+            _REFINE_NB = False
+            print(f"WARNING: treeMF compiled refinement failed ({type(e).__name__}: {e}); using the "
+                  "numpy loop", flush=True)
+        else:
+            for r in np.flatnonzero(flag):  # an exactly singular system: least squares (numpy loop)
+                Q[r] = _refine_numpy(J, y, w, P[r:r + 1], fr, pm, pp, pen is not None, iters)[0]
+            return Q
+    return _refine_numpy(J, y, w, P, fr, pm, pp, pen is not None, iters)
+
+
+def _refine_numpy(J, y, w, P, fr, pm, pp, has_pen, iters):
+    """refine_batch's iteration in numpy, on all rows of P (k, n) at once; P is changed."""
+    k, n = P.shape
     Jf, pm, pp = np.ascontiguousarray(J[:, fr]), pm[fr], pp[fr]
     nf = Jf.shape[1]
     JT = np.ascontiguousarray(J.T)
@@ -124,7 +177,7 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
         g = (w * np.sin(r)) @ Jf
         cr = np.cos(r)
         H = ((w * np.maximum(cr, 0.05)) @ JJ).reshape(len(act), nf, nf)
-        if pen is not None:
+        if has_pen:
             g -= pp * (Pa[:, fr] - pm)
             H += D
         try:
@@ -663,6 +716,33 @@ class FftFitter:
                 best[1] += b0
         return best
 
+    def refine_local(self, z, a=None, prior=None, p0=None):
+        """
+        Best (a, b, c) near p0 for a coherent sum z: the refinement of fit from p0 alone, without
+        the grid search; None without data. For profiles along a parameter that moves the optimum
+        little from one grid value to the next (C3, the kappa factor), continued from the
+        solution at the neighbouring value.
+        """
+        if p0 is None:
+            return self.fit(z, a, prior)
+        if not np.any(np.abs(z) > 0):
+            return None
+        cs, b0 = self.shift(a), self.offset_of(a)
+        if cs:
+            z = z * np.exp(-1j * cs * self.x)
+        if b0:
+            z = z * np.exp(-1j * b0)
+        pen = None
+        if prior is not None:
+            pen = prior.penalty(a)
+            pen[0][2] -= cs
+        start = [float(p0[0]), float(p0[1]) - b0, float(p0[2]) - cs]
+        best = best_local(design(self.x, self.p, self.eps3), np.angle(z), np.abs(z), start, pen,
+                          self.free, self.a_bound, self.c_bound)
+        best[2] += cs
+        best[1] += b0
+        return best
+
     def gains(self, params, ants=None):
         """Unit-modulus gains (nrow, nblk) of parameter rows (a, b, c); ants (the antenna of each
         row) is not used."""
@@ -673,6 +753,21 @@ class FftFitter:
         params = np.atleast_2d(params)
         return (params[:, 0] / self.scale, params[:, 1],
                 params[:, 2] / (2 * np.pi * self.nu[0]))
+
+
+def best_local(J, y, w, start, pen, free, a_bound, c_bound):
+    """The refinement of one start row kept within the bounds (bound_refine): the candidate of
+    lowest cost, or the start row when no candidate is left."""
+    refined = refine_batch(J, y, w, [start], pen, free)
+    best, bc = np.array(start, float), np.inf
+    for p in bound_refine(J, y, w, [start], refined, pen, free, a_bound, c_bound):
+        cost = -np.sum(w * np.cos(y - J @ p))
+        if pen is not None:
+            m = min(len(p), len(pen[0]))
+            cost += 0.5 * np.sum(pen[1][:m] * (p[:m] - pen[0][:m]) ** 2)
+        if cost < bc:
+            best, bc = np.array(p, float), cost
+    return best
 
 
 def _coh(K, D, z, rows=None):

@@ -48,7 +48,8 @@ and offset are re-referenced in the same way.
 import numpy as np
 
 from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
-from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, converge, isolate,
+from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, build_nodes_collapsed,
+                                   converge, isolate,
                                    noise_var_scaled, treemf)
 
 
@@ -492,11 +493,19 @@ class DDSolve:
         if self.use_hook is not None:
             self.use_hook(d, self)
 
-    def build(self, d, nfree_d):
-        """Node problem of direction d against the residual of the others."""
+    def build(self, d, nfree_d, rows=False, absw=False):
+        """Node problem of direction d against the residual of the others. rows: with the terms
+        per (slot, antenna) of every node (build_nodes; for the whole-array objective), else
+        only their sums per partner node (build_nodes_collapsed; enough for the fits; absw: with
+        the sums of |Y| for the slow-RM update)."""
         r_d = [None if r is None else r + mv for r, mv in zip(self.resid, self.mvis[d])]
-        prob = build_nodes(_dir_slots(self.slots, d, r_d), self.nant, self.solint, self.nsubs[d],
-                           self.fd[d], self.group_of, self.blocks)
+        sl_d = _dir_slots(self.slots, d, r_d)
+        if rows:
+            prob = build_nodes(sl_d, self.nant, self.solint, self.nsubs[d], self.fd[d],
+                               self.group_of, self.blocks)
+        else:
+            prob = build_nodes_collapsed(sl_d, self.nant, self.solint, self.nsubs[d], self.fd[d],
+                                         self.group_of, self.blocks, absw)
         for nd in prob["nodes"]:
             if 0 < nd["nblk"] < nfree_d:
                 nd["sens"] = 0.0  # data in fewer channel blocks than free parameters
@@ -661,7 +670,7 @@ def c3_profile_bright(s, grid, j0):
     d0 = s.order[0]
     fitter, sig2 = s.fitter, s.sig2
     c30 = fitter.c3
-    prob = s.build(d0, s.nfree)
+    prob = s.build(d0, s.nfree, rows=True)
     prior = s.make_prior(d0, sig2, False)
     ref_nodes = s.ref_nodes_of(prob)
     s.use(d0)

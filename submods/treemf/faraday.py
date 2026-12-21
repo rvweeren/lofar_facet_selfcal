@@ -29,8 +29,8 @@ from collections import OrderedDict
 
 import numpy as np
 from submods.treemf.fitter import (C_LIGHT, K_TEC, FftFitter, TecKernel, _coh, _synth, basis,
-                                   bound_refine, fit_rows, fit_store, grid_kernel, refine_batch,
-                                   soft_weights, top_rows)
+                                   best_local, bound_refine, fit_rows, fit_store, grid_kernel,
+                                   refine_batch, soft_weights, top_rows)
 
 KAPPA_PER_NT = -2.62e-6  # RM (rad/m^2) per slant TECU and nT of B parallel (spinifex sign)
 
@@ -53,9 +53,19 @@ def rm_grid_fit(uR, uL, lam2, rmax=0.5, step=0.002, r0=None, halfwidth=0.05, pre
             _RM_KERNELS[key] = (rs_, np.exp(-1j * rs_[:, None] * lam2[None, :]))
         rs, E = _RM_KERNELS[key]
     else:
-        rs = r0 + np.arange(-halfwidth, halfwidth + step / 2, 2 * step)
-        E = np.exp(-1j * rs[:, None] * lam2[None, :])
-    J = np.real(E @ (uR + np.conj(uL)))  # Re(E uR + conj(E) uL)
+        # the window around r0: the kernel of the offsets (cached) on the sums turned by r0
+        key = ("win", halfwidth, step, lam2.tobytes())
+        if key not in _RM_KERNELS:
+            if len(_RM_KERNELS) > 16:
+                _RM_KERNELS.clear()
+            ds_ = np.arange(-halfwidth, halfwidth + step / 2, 2 * step)
+            _RM_KERNELS[key] = (ds_, np.exp(-1j * ds_[:, None] * lam2[None, :]))
+        ds, E = _RM_KERNELS[key]
+        rs = r0 + ds
+        e0 = np.exp(-1j * r0 * lam2)
+        J = np.real(E @ (uR * e0 + np.conj(uL * np.conj(e0))))
+    if r0 is None:
+        J = np.real(E @ (uR + np.conj(uL)))  # Re(E uR + conj(E) uL)
     if prec > 0:
         J = J - 0.5 * prec * rs ** 2
     r = float(rs[np.argmax(J)])
@@ -361,6 +371,35 @@ class FrFitter(FftFitter):
             p, rm = np.array([q[0], q[1] + b0, q[2] + cs]), q[3]
         return np.append(p, rm)
 
+    def refine_local(self, z, a=None, prior=None, p0=None):
+        """
+        Best (a, b, c, r) near p0 for coherent sums z (2, nblk), without the grid searches (as
+        FftFitter.refine_local); mode 'tied': r = 0, mode 'free': r refined with (a, b, c).
+        None without data.
+        """
+        if p0 is None:
+            return self.fit(z, a, prior)
+        if not np.any(np.abs(z) > 0):
+            return None
+        tied = self.mode == "tied"
+        zR, zL, th, cs, b0 = self._demod(z, a, 0.0)
+        J = self._design(a, not tied)
+        y = np.concatenate([np.angle(zR), np.angle(zL)])
+        w = np.concatenate([np.abs(zR), np.abs(zL)])
+        pen = None
+        if prior is not None:
+            pen = prior.penalty(a)
+            pen[0][2] -= cs
+        start = [float(p0[0]), float(p0[1]) - b0, float(p0[2]) - cs]
+        if tied:
+            q = best_local(J, y, w, start, pen, self.free, self.a_bound, self.c_bound)
+            return np.array([q[0], q[1] + b0, q[2] + cs, 0.0])
+        r0 = float(p0[3]) if len(p0) > 3 else 0.0
+        q = refine(J, y, w, start + [r0], pen, tuple(self.free) + (True,))
+        if not (abs(q[0]) <= self.a_bound and abs(q[2]) <= self.c_bound and abs(q[3]) <= 2 * self.rmmax):
+            q = np.array(start + [r0])
+        return np.array([q[0], q[1] + b0, q[2] + cs, q[3]])
+
     def _rows(self, params, ants):
         P = np.atleast_2d(np.asarray(params, float))
         if P.shape[1] < 4:
@@ -536,7 +575,7 @@ def joint_rm_step(uR, uL, W, s, ref, lam2, rmax=0.5, step=0.002, prec=0.0):
 
 
 def kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgrid, k0, cgrid=None,
-                  j0=0):
+                  j0=0, local=False):
     """
     Log likelihood of one interval over the grid of the kappa factor f (fr_kappa=auto), or over
     C3 and f (2-D, with cgrid): hard sweeps (with the priors) at each grid value, continued from
@@ -555,6 +594,9 @@ def kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgri
         Grid index the continuation along f starts from.
     cgrid : numpy.ndarray or None
         C3 grid (Hz^2): along C3 at fgrid[k0] (up from j0, then down), then along f at each C3.
+    local : bool
+        The sweeps refine each node from its solution at the neighbouring grid value without the
+        grid search (solver.converge with local).
 
     Returns
     -------
@@ -572,12 +614,12 @@ def kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgri
         for j in cseq:
             fitter.set_c3(cg[j])
             set_terms(fgrid[k0])
-            pc, _ = converge(prob, pc, ref_set, fitter, prior)
+            pc, _ = converge(prob, pc, ref_set, fitter, prior, local=local)
             for fseq in (range(k0, len(fgrid)), range(k0 - 1, -1, -1)):
                 pf = pc
                 for k in fseq:
                     set_terms(fgrid[k])
-                    pf, _ = converge(prob, pf, ref_set, fitter, prior)
+                    pf, _ = converge(prob, pf, ref_set, fitter, prior, local=local)
                     prof[j, k] = array_objective(prob, pf, fitter, None, ref_nodes) / sig2
     fitter.set_c3(c30)
     set_terms(fgrid[k0])
@@ -701,6 +743,155 @@ def spinifex_kappa(positions, used, times, radec, ionex_dir="./IONEXdata/", pref
         with np.errstate(divide="ignore", invalid="ignore"):
             stec[:, a] = r / kap[:, a]
     return kap, stec, rmv
+
+
+def applied_solve_rm(kap_d, stec_d, k0, s0, tec0, ref):
+    """
+    RM (rad/m^2 per antenna, relative to ref) that a tie on data corrected by an earlier tied solve
+    must add to kappa_d * TEC (the residual TEC it fits) to give the residual rotation in direction
+    d. The earlier solve, towards its own direction 0, applied kappa_0 TEC_0 + term 2_0 (+ its slow
+    RM); the rotation of direction d with the same TEC_0 is kappa_d TEC_0 + term 2_d. So the tie
+    misses (kappa_d - kappa_0) TEC_0 + term 2_d - term 2_0, with term 2 = (kappa_p - kappa_ref) STEC_ref
+    of each direction:
+
+        (kap_d - k0) (tec0 - tec0[ref]) + (kap_d - kap_d[ref]) stec_d[ref] - (k0 - k0[ref]) s0[ref]
+
+    kap_d, stec_d: kappa (rad/m^2 per TECU) and slant TEC (TECU) towards direction d; k0, s0: those
+    of the earlier solve towards its direction; tec0: its TEC (TECU; any reference, it is
+    re-referenced to ref here). All per antenna; NaN counts as 0.
+    """
+    kap_d, stec_d, k0, s0, tec0 = (np.nan_to_num(np.asarray(v, float)) for v in (kap_d, stec_d, k0, s0, tec0))
+    return ((kap_d - k0) * (tec0 - tec0[ref]) + (kap_d - kap_d[ref]) * stec_d[ref]
+            - (k0 - k0[ref]) * s0[ref])
+
+
+def interval_means(slot_times, ts, v, solint):
+    """v on times ts (NaN: no value) interpolated to slot_times (MJD s) and averaged over each
+    solution interval of solint slots; NaN when v has no value at all."""
+    ok = np.isfinite(v)
+    if not ok.any():
+        return np.full(-(-len(slot_times) // solint), np.nan)
+    x = np.interp(slot_times, ts[ok], v[ok])
+    return np.array([x[i:i + solint].mean() for i in range(0, len(slot_times), solint)])
+
+
+def applied_solve_kappa_factor(fn, tmid, log=print):
+    """
+    For an fr_appliedsolve .terms.h5 or .split.h5, whose kappa is recomputed with spinifex: the
+    factor of the earlier solve on the spinifex kappa (the fitted factor of fr_kappa=auto times
+    fr_kappafactor) at this solve's interval centres tmid (nearest interval of the earlier solve),
+    from its table sol000/treemf_kappa. Factor 1 for a file without the table (older files) and
+    for an earlier solve whose kappa did not come from spinifex (with a warning; its .fr.npz holds
+    the kappa it used).
+    """
+    from submods.treemf.h5out import read_kappa_table
+    ones = np.ones(len(tmid))
+    rec = read_kappa_table(fn)
+    if rec is None:
+        log(f"{fn}: no kappa table (sol000/treemf_kappa): kappa factor 1 assumed, which is right if "
+            f"the earlier solve used fr_kappa=spinifex without a factor")
+        return ones
+    if rec["source"] != "spinifex":
+        log(f"WARNING: {fn}: the earlier solve took kappa from {rec['source']}, not from spinifex: the "
+            f"spinifex kappa recomputed towards its direction is not the kappa it applied; give its "
+            f".fr.npz instead")
+        return ones
+    if len(rec["time"]) == 0:
+        return ones
+    tmid = np.asarray(tmid, float)
+    idx = np.abs(tmid[:, None] - rec["time"][None, :]).argmin(axis=1)
+    f = rec["factor"][idx]
+    step = np.median(np.diff(rec["time"])) if len(rec["time"]) > 1 else 0.0
+    outside = (tmid < rec["time"][0] - step) | (tmid > rec["time"][-1] + step)
+    if outside.any():
+        log(f"WARNING: {fn}: {int(outside.sum())} of {len(tmid)} intervals lie outside the time range of "
+            f"the earlier solve's kappa table; the nearest factor is used")
+    log(f"{fn}: kappa factor of the earlier solve ({'fitted, ' if rec['auto'] else ''}from "
+        f"sol000/treemf_kappa): median {np.median(f):.3f}, range {f.min():.3f}-{f.max():.3f}")
+    return f
+
+
+def read_applied_solve(fn, names, slot_times, solint, tmid, log=print):
+    """
+    An earlier direction-independent tied solve whose corrections are in the data, for
+    applied_solve_rm, on the solution intervals of this solve (nint = len(tmid), solint slots each).
+
+    - An h5parm with a tec000 soltab (time, ant[, dir]) and one source direction, such as the
+      <h5parm>.terms.h5 of a tied treemf solve or the <h5parm>.split.h5 of a solve with
+      clocksplit: its TEC, averaged over the slot_times of
+      each interval; kappa and slant TEC are not in it and come back as None, to be recomputed
+      with spinifex towards the returned direction.
+    - The <h5parm>.fr.npz of a fr=tied solve: its TEC (per time slot), kappa (times the solve's
+      kappa factor) and slant TEC, at the interval centres tmid; no direction needed.
+
+    Solutions with weight 0 are left out and interpolated over. Returns (k0, s0, tec0, direction):
+    k0, s0, tec0 (nint, nant) in the antenna order of names (NaN for antennas the earlier solve
+    does not have, with a warning; k0 and s0 None for an h5parm), direction (ra, dec) in rad or None.
+    """
+    nint = len(tmid)
+    k0 = s0 = direction = None
+    if fn.endswith(".npz"):
+        z = np.load(fn)
+        if "mode" in z.files and str(z["mode"]) != "tied":
+            raise ValueError(f"{fn}: needs the .fr.npz of a fr=tied solve, got mode {z['mode']}")
+        for k in ("times", "ant", "tec", "weight", "kappa", "stec", "interval_time"):
+            if k not in z.files:
+                raise ValueError(f"{fn}: no '{k}' (needs the .fr.npz of a fr=tied solve)")
+        kap, stec, tec, w = z["kappa"], z["stec"], z["tec"], z["weight"]
+        if kap.ndim != 2 or tec.ndim != 2:
+            raise ValueError(f"{fn}: needs a solve with one direction")
+        if stec.ndim != 2:
+            raise ValueError(f"{fn}: no slant TEC (the earlier solve had no spinifex term 2); give its "
+                             f".terms.h5, for which kappa and slant TEC are recomputed with spinifex")
+        if "kappa_factor" in z.files and len(z["kappa_factor"]) == len(kap):
+            kap = kap * np.asarray(z["kappa_factor"], float)[:, None]
+        hn = [str(n) for n in z["ant"]]
+        ti, ts = np.asarray(z["interval_time"], float), np.asarray(z["times"], float)
+        tec = np.where(w > 0, tec, np.nan)
+        k0, s0 = (np.full((nint, len(names)), np.nan) for _ in range(2))
+    else:
+        import h5py
+        with h5py.File(fn, "r") as f:
+            ss = f[sorted(f.keys())[0]]
+            if "tec000" not in ss:
+                raise ValueError(f"{fn}: no tec000 soltab (give the .terms.h5 or .fr.npz of a tied treemf "
+                                 f"solve, or the .split.h5 of a solve with clocksplit)")
+            st = ss["tec000"]
+            axes = st["val"].attrs["AXES"]
+            axes = (axes.decode() if isinstance(axes, bytes) else str(axes)).split(",")
+            v = st["val"][()]
+            w = st["weight"][()] if "weight" in st else np.ones_like(v)
+            if "dir" in axes:
+                if v.shape[axes.index("dir")] != 1:
+                    raise ValueError(f"{fn}: needs a solve with one direction")
+            for ax in [x for x in axes if x not in ("time", "ant")]:
+                v, w = np.take(v, 0, axis=axes.index(ax)), np.take(w, 0, axis=axes.index(ax))
+                axes.remove(ax)
+            v = np.moveaxis(v, [axes.index("time"), axes.index("ant")], [0, 1])
+            w = np.moveaxis(w, [axes.index("time"), axes.index("ant")], [0, 1])
+            tec = np.where(w > 0, v, np.nan)
+            ts = np.asarray(st["time"][()], float)
+            hn = [n.decode() if isinstance(n, bytes) else str(n) for n in st["ant"][()]]
+            src = ss["source"][()]
+            if len(src) != 1:
+                raise ValueError(f"{fn}: needs a solve with one direction, the source table has {len(src)}")
+            direction = tuple(float(x) for x in np.asarray(src[0]["dir"]).ravel()[:2])
+    tec0 = np.full((nint, len(names)), np.nan)
+    missing = [n for n in names if n not in hn]
+    if missing:
+        log(f"WARNING: {fn}: {len(missing)} antennas not in the earlier solve ({', '.join(missing[:5])}"
+            f"{', ...' if len(missing) > 5 else ''}); its correction there taken as 0")
+    for a, n in enumerate(names):
+        if n not in hn:
+            continue
+        j = hn.index(n)
+        tec0[:, a] = interval_means(slot_times, ts, tec[:, j], solint)[:nint]
+        if k0 is not None:
+            if np.all(np.isfinite(kap[:, j])):
+                k0[:, a] = np.interp(tmid, ti, kap[:, j])
+            if np.all(np.isfinite(stec[:, j])):
+                s0[:, a] = np.interp(tmid, ti, stec[:, j])
+    return k0, s0, tec0, direction
 
 
 def read_applied_rm(h5parms, names, times, log=print):

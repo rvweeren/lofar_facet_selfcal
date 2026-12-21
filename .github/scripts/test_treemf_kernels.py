@@ -155,3 +155,65 @@ class DefaultGrid(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompiledRefinement(unittest.TestCase):
+    """fitter.refine_batch with the compiled kernel (refine_nb, numba) against the numpy loop."""
+
+    @classmethod
+    def setUpClass(cls):
+        fm._REFINE_NB = None
+        if not fm.refine_compiled():
+            raise unittest.SkipTest("numba not available")
+
+    def problems(self, npar=3):
+        rng = np.random.default_rng(5)
+        nu = np.linspace(14.4e6, 30.2e6, 324)
+        x = nu / nu[0]
+        J = np.column_stack([np.concatenate([1 / x + 0.3 / x ** 2, 1 / x - 0.3 / x ** 2]),
+                             np.ones(2 * len(x)), np.concatenate([x, x])])
+        if npar == 4:
+            lam2 = (2.998e8 / nu) ** 2
+            J = np.column_stack([J, np.concatenate([lam2, -lam2])])
+        for snr in (0.3, 1.0, 5.0):
+            for _ in range(12):
+                p = np.r_[rng.uniform(-100, 100), rng.uniform(-3, 3), rng.uniform(-20, 20),
+                          rng.uniform(-0.01, 0.01)][:npar]
+                z = snr * np.exp(1j * (J @ p)) + (rng.standard_normal(len(J))
+                                                  + 1j * rng.standard_normal(len(J))) / np.sqrt(2)
+                starts = p + rng.normal(0, 0.2, (3, npar))
+                yield J, np.angle(z), np.abs(z), starts, p
+
+    def numpy_result(self, J, y, w, P0, pen, free):
+        n = J.shape[1]
+        fr = np.ones(n, bool) if free is None else np.asarray(free, bool)
+        pm, pp = np.zeros(n), np.zeros(n)
+        if pen is not None:
+            m = min(n, len(pen[0]))
+            pm[:m], pp[:m] = pen[0][:m], pen[1][:m]
+        return fm._refine_numpy(J, y, w, np.array(P0, float, ndmin=2), fr, pm, pp, pen is not None, 50)
+
+    def test_same_as_numpy_loop(self):
+        worst = 0.0
+        for npar, frees in ((3, [None, (True, True, False), (True, False, False), (False, True, True)]),
+                            (4, [None, (True, True, False, True)])):
+            for J, y, w, starts, p in self.problems(npar):
+                for free in frees:
+                    for pen in (None, (p[:3] + 1.0, np.array([1e-3, 0.0, 1e-2]))):
+                        a = fm.refine_batch(J, y, w, starts, pen, free)
+                        b = self.numpy_result(J, y, w, starts, pen, free)
+                        worst = max(worst, float(np.max(np.abs(a - b))))
+        self.assertLess(worst, 1e-8)
+
+    def test_singular_system_uses_least_squares(self):
+        J = np.column_stack([np.ones(6), np.ones(6), np.linspace(1, 2, 6)])  # two equal columns
+        y, w = np.linspace(-0.3, 0.4, 6), np.ones(6)
+        a = fm.refine_batch(J, y, w, [[0.1, 0.0, 0.2]], None, (True, True, False))
+        b = self.numpy_result(J, y, w, [[0.1, 0.0, 0.2]], None, (True, True, False))
+        np.testing.assert_allclose(a, b, atol=1e-12)
+
+    def test_switched_off(self):
+        J, y, w, starts, p = next(self.problems())
+        with mock.patch.object(fm, "_REFINE_NB", False):
+            a = fm.refine_batch(J, y, w, starts)
+        np.testing.assert_array_equal(a, self.numpy_result(J, y, w, starts, None, None))
