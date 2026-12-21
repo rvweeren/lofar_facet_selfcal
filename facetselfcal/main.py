@@ -375,6 +375,7 @@ from submods.flagging import (aoflagger_column, clip_DATA,
 # Modules
 from facetselfcal.plotting.plot_single_solution import plot_single_solution
 from facetselfcal.plotting.plot_treemf import plot_treemf_solutions
+from submods.losoto_runner import losoto_command
 from submods.losoto_helpers import create_losoto_delayparset, create_losoto_fastphaseparset, create_losoto_FRparset, create_losoto_FRparsetplotfit, create_losoto_tecandphaseparset, create_losoto_rotationparset, tecandphaseplotter, create_losoto_tecparset, create_losoto_flag_apgridparset, create_losoto_bandpassparset, create_losoto_mediumsmoothparset, create_losoto_flag_ap_only
 from submods.treemf.command import facet_dirs, treemf_command, treemf_fr_of, treemfphasediff_command
 
@@ -2861,16 +2862,6 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                          propagate_weights=True, add_cs=True,
                          compact_axes=args['reduce_h5size'])
 
-        # lossless compression of the merged solutions and of the solve outputs merged into them,
-        # while the files are still in the page cache (only files in h5_solutions/, not user input)
-        if args['compress_h5']:
-            h5_dir = os.path.abspath('h5_solutions') + os.sep
-            h5_written = [parmdbmergename, parmdbmergename_pc,
-                          parmdbmergename.replace('selfcalcycle', 'addCS_selfcalcycle'),
-                          parmdbmergename_pc.replace('selfcalcycle', 'addCS_selfcalcycle')]
-            h5_written += [h5 for h5 in parmdbmergelist[msnumber] if os.path.abspath(h5).startswith(h5_dir)]
-            compress_h5parms(h5_written)
-
         if False:
             # testing only to check if merged H5 file is correct and makes a good image
             applycal(ms, parmdbmergename, msincol='DATA', msoutcol='CORRECTED_DATA', dysco=args['dysco'])
@@ -2900,8 +2891,20 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                                                            onechannel=merged_onechannel, onetime=merged_onetime,
                                                            markersize=compute_markersize(parmdbmergename),
                                                            skip_solution_plotting=args["skip_solution_plotting"])
-            run('losoto ' + parmdbmergename + ' ' + losotoparset)
+            run(losoto_command() + ' ' + parmdbmergename + ' ' + losotoparset)
         force_close(parmdbmergename)
+
+        # lossless compression of the merged solutions and of the solve outputs merged into them,
+        # after the merged-solution plot (losoto reads the uncompressed file quickly, also versions
+        # without the fast soltab read, see submods/losoto_runner.py) and while the files are still
+        # in the page cache (only files in h5_solutions/, not user input)
+        if args['compress_h5']:
+            h5_dir = os.path.abspath('h5_solutions') + os.sep
+            h5_written = [parmdbmergename, parmdbmergename_pc,
+                          parmdbmergename.replace('selfcalcycle', 'addCS_selfcalcycle'),
+                          parmdbmergename_pc.replace('selfcalcycle', 'addCS_selfcalcycle')]
+            h5_written += [h5 for h5 in parmdbmergelist[msnumber] if os.path.abspath(h5).startswith(h5_dir)]
+            compress_h5parms(h5_written)
         _refresh_html_overview()  # show the merged solution plot
 
         ## --- start STACK code ---
@@ -3986,10 +3989,10 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         frcopy = os.path.join(os.path.dirname(parmdb), 'FRcopy' + os.path.basename(parmdb))
         shutil.copy(parmdb, frcopy)
         losoto_parsetFR = create_losoto_FRparset(ms, refant=findrefant_core(parmdb, telescope=telescope), outplotname=outplotname,dejump=dejumpFR,skip_solution_plotting=args["skip_solution_plotting"])
-        run('losoto ' + frcopy + ' ' + losoto_parsetFR)
+        run(losoto_command() + ' ' + frcopy + ' ' + losoto_parsetFR)
         rotationmeasure_to_phase(frcopy, parmdb, dejump=dejumpFR)
         if not args["skip_solution_plotting"]:
-            run('losoto ' + parmdb + ' ' + create_losoto_FRparsetplotfit(ms, refant=findrefant_core(parmdb, telescope=telescope),
+            run(losoto_command() + ' ' + parmdb + ' ' + create_losoto_FRparsetplotfit(ms, refant=findrefant_core(parmdb, telescope=telescope),
                                                                      outplotname=outplotname))
         force_close(parmdb)
 
@@ -4128,8 +4131,8 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
                                                       flagphases=flagslowphases, onetime=ntimesH5(parmdb)==1)
   
             shutil.copy(parmdb, parmdb + '.allresetsolbackup_gridflagging')
-            terminal_print('losoto ' + parmdb + ' ' + losotoparset)
-            run('losoto ' + parmdb + ' ' + losotoparset, log=True)
+            terminal_print(losoto_command() + ' ' + parmdb + ' ' + losotoparset)
+            run(losoto_command() + ' ' + parmdb + ' ' + losotoparset, log=True)
 
         # make a backup of the parmdb before resetting all solutions
         shutil.copy(parmdb, parmdb + '.allresetsolbackup')
@@ -4147,7 +4150,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             losotoparset_rotation = create_losoto_rotationparset(ms, onechannel=onechannel, outplotname=outplotname + 'ROT',
                                                                  refant=findrefant_core(parmdb, telescope=telescope))  # phase matrix plot
             force_close(parmdb)
-            cmdlosoto = 'losoto ' + parmdb + ' ' + losotoparset_rotation
+            cmdlosoto = losoto_command() + ' ' + parmdb + ' ' + losotoparset_rotation
             if onechannel and (ntimesH5(parmdb) == 1): 
                 single_solution_plot = True
             else:
@@ -4159,7 +4162,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             losotoparset_phase = create_losoto_fastphaseparset(ms, onechannel=onechannel, onepol=onepol,
                                                                outplotname=outplotname,
                                                                refant=findrefant_core(parmdb, telescope=telescope), onetime=ntimesH5(parmdb)==1,markersize=compute_markersize(parmdb))  # phase matrix plot
-            cmdlosoto = 'losoto ' + parmdb + ' ' + losotoparset_phase
+            cmdlosoto = losoto_command() + ' ' + parmdb + ' ' + losotoparset_phase
             force_close(parmdb)
 
             # cannot plot if only one time AND one frequency channel
@@ -4174,7 +4177,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
             losotoparset_phase = create_losoto_fastphaseparset(ms, onechannel=onechannel, onepol=onepol,
                                                                outplotname=outplotname,
                                                                refant=findrefant_core(parmdb, telescope=telescope), onetime=ntimesH5(parmdb)==1,markersize=compute_markersize(parmdb))  # phase matrix plot
-            cmdlosoto = 'losoto ' + parmdb + ' ' + losotoparset_phase
+            cmdlosoto = losoto_command() + ' ' + parmdb + ' ' + losotoparset_phase
             force_close(parmdb)
             if onechannel and (ntimesH5(parmdb) == 1): 
                 single_solution_plot = True
@@ -4197,7 +4200,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         losotoparset_tec = create_losoto_tecparset(ms, outplotname=outplotname,
                                                    refant=findrefant_core(parmdb, telescope=telescope),
                                                    markersize=compute_markersize(parmdb))
-        cmdlosoto = 'losoto ' + parmdb + ' ' + losotoparset_tec
+        cmdlosoto = losoto_command() + ' ' + parmdb + ' ' + losotoparset_tec
         terminal_print('LoSoTo command:', cmdlosoto)
         logger.info(cmdlosoto)
         run(cmdlosoto)
@@ -4231,7 +4234,7 @@ def runDPPPbase(ms, solint, nchan, parmdb, soltype, uvmin=1.,
         # MAKE losoto command
         if flagging:
             shutil.copy(parmdb, parmdb + '.backup')
-        cmdlosoto = 'losoto ' + parmdb + ' ' + losotoparset
+        cmdlosoto = losoto_command() + ' ' + parmdb + ' ' + losotoparset
         if onechannel and (ntimesH5(parmdb) == 1):
             single_solution_plot = not args["skip_solution_plotting"]
         else:
@@ -7708,7 +7711,7 @@ def main():
         if args['bandpass'] and args['bandpass_stop'] == 0: 
             terminal_print('Stopping as requested via --bandpass and compute bandpass')
             for parmdb_id, parmdb in enumerate(create_mergeparmdbname(mslist, i, skymodelsolve=True)):
-                run('losoto ' + parmdb + ' ' + create_losoto_bandpassparset('a&p', mslist[parmdb_id], parmdb, skip_solution_plotting=args["skip_solution_plotting"]))
+                run(losoto_command() + ' ' + parmdb + ' ' + create_losoto_bandpassparset('a&p', mslist[parmdb_id], parmdb, skip_solution_plotting=args["skip_solution_plotting"]))
                 set_weights_h5_to_one(parmdb)
                 if os.path.isfile(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_')):
                     # remove existing bandpass file
@@ -7791,7 +7794,7 @@ def main():
         if args['bandpass'] and i >=args['bandpass_stop']: 
             terminal_print('Stopping as requested via --bandpass and compute bandpass')
             for parmdb_id, parmdb in enumerate(create_mergeparmdbname(mslist, i, skymodelsolve=True)):
-                run('losoto ' + parmdb + ' ' + create_losoto_bandpassparset('a&p', mslist[parmdb_id], parmdb, skip_solution_plotting=args["skip_solution_plotting"]))
+                run(losoto_command() + ' ' + parmdb + ' ' + create_losoto_bandpassparset('a&p', mslist[parmdb_id], parmdb, skip_solution_plotting=args["skip_solution_plotting"]))
                 set_weights_h5_to_one(parmdb)
                 if os.path.isfile(parmdb.replace('h5_solutions/merged_', 'h5_solutions/bandpass_')):
                     # remove existing bandpass file

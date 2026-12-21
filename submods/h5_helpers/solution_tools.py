@@ -12,6 +12,7 @@ from losoto import h5parm  # type: ignore # noqa: E402
 
 from ..image_utils import findrms  # noqa: E402
 from ..losoto_helpers import create_losoto_mediumsmoothparset  # noqa: E402
+from ..losoto_runner import losoto_command  # noqa: E402
 from ..runtime_utils import get_logger, run, terminal_print  # noqa: E402
 from .h5_info import (amplitude_leakage_paramdb, check_soltabs,  # noqa: E402
                       fulljonesparmdb, ntimesH5, number_freqchan_h5)
@@ -154,7 +155,7 @@ def smoothsols(parmdb, ms, longbaseline, includesphase=True, skip_plotting: bool
     str
         Generated smoothing parset path.
     """
-    losoto = 'losoto'
+    losoto = losoto_command()
 
     cmdlosoto = losoto + ' ' + parmdb + ' '
     noise = findamplitudenoise(parmdb)

@@ -147,6 +147,11 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_auto_niter.py
 
+      - name: Test the losoto command with the fast soltab cache read
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_losoto_runner.py
+
       - name: Test WSClean -in-memory decision
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \

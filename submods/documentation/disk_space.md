@@ -91,9 +91,9 @@ the time.
 
 ### When
 
-- **Right after the merge of each cycle:** the merged solution files (also the `addCS_` versions
-  of phased-up data) and the solve outputs in `h5_solutions/` that went into them. The files are
-  then still in the page cache, so they are read from memory.
+- **After the merge of each cycle and the plot of the merged solutions:** the merged solution
+  files (also the `addCS_` versions of phased-up data) and the solve outputs in `h5_solutions/`
+  that went into them. The files are then still in the page cache, so they are read from memory.
 - **At the end of each cycle:** a sweep over `h5_solutions/` compresses every other uncompressed
   `.h5` file of at least 1 MB.
 
@@ -130,6 +130,12 @@ Notes:
 - pytables sees a compressed dataset as a chunked array (`CArray`), with the same values.
 - Decompression costs readers a little time, in proportion to the file size. This is small
   compared with the applycal step itself.
+- losoto versions without LoSoTo PR #203 fill their solution-table cache one row (first axis) at
+  a time, which decompresses every chunk once per row it spans: on large multi-direction files
+  this takes hours. facetselfcal checks once per run how the installed losoto reads the cache; if
+  it reads row by row, facetselfcal runs losoto through `submods/losoto_runner.py`, which reads
+  each array in one call (the same values, the plots are identical). The merged solutions are
+  plotted before they are compressed.
 - DP3 cannot write compressed files. When DDECal writes to an existing compressed file, it
   replaces it with a new uncompressed one, and the next sweep compresses it again.
 - To get an uncompressed copy, for example for a program that cannot read the compressed file,

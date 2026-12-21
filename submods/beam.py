@@ -12,6 +12,7 @@ from losoto import h5parm  # type: ignore
 from submods.dysco_settings import dp3_dysco_args
 from submods.h5_helpers.h5_info import check_phaseup, findrefant_core, force_close
 from submods.losoto_helpers import create_losoto_beamcorparset, losotolofarbeam
+from submods.losoto_runner import losoto_command
 from submods.ms_columns import mscolexist, remove_column_ms
 from submods.ms_fixes import fix_uvw
 from submods.ms_info import check_phaseup_station
@@ -245,7 +246,7 @@ def beamcor_and_lin2circ(ms, args, msout='.', dysco=True, beam=True, lin2circ=Fa
     # should be there unless a very old DP3 version has been used
     usedppp = beam_keywords(ms, args)
 
-    losoto = 'losoto'
+    losoto = losoto_command()
     # taql = 'taql'
     H5name = create_beamcortemplate(ms)
     phasedup = check_phaseup(H5name)  # in case no beamcor is done we still need this
