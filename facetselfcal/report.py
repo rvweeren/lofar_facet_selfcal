@@ -99,7 +99,7 @@ _DDPSFGRID_SUGGESTION_RE = re.compile(
 # NITER_CHECK_MARKER and the message in niter_check (submods/auto_niter.py)
 NITER_CHECK_MARKER = "niter check:"
 _NITER_CHECK_RE = re.compile(
-    r"^niter check:\s*cycle (\d+), used (\d+), iterations (\d+|-), reason ([a-z ]+), "
+    r"^niter check:\s*cycle (\d+), used (\d+), iterations (\d+|-), reason ([a-z -]+), "
     r"ratio ([0-9.]+|-), suggested (\d+|-)(?:, next (\d+|-))?(, reset)?"
 )
 # per-cycle diagnostics written by submods/auto_niter.py
@@ -6304,7 +6304,7 @@ def _niter_cycle_cell(record):
         detail += "; niter was reset to its starting value at the restart (CLEAN settings changed)"
     if record.get("next") is not None:
         detail += "; --auto-niter: next niter {}".format(record["next"])
-    if reason not in ("niter", "nmiter"):
+    if reason not in ("niter", "nmiter", "auto-mask-nmiter"):
         if record.get("reset"):
             return '<span title="{0}">{1}<br><span class="niter-limit">reset</span></span>'.format(
                 _escape(detail), _escape(text))
@@ -7774,8 +7774,8 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         if niter_checks:
             timeline_note += (
                 " Niter is the number of CLEAN iterations of the image of the cycle and the "
-                "-niter limit, read from the WSClean log; a marked cell shows that niter or nmiter "
-                "stopped CLEAN before the final threshold, with the niter that would have been "
+                "-niter limit, read from the WSClean log; a marked cell shows that niter, nmiter or WSClean's "
+                "-auto-mask-nmiter stopped CLEAN before the final threshold, with the niter that would have been "
                 "needed (with --auto-niter: \u2192 the niter of the next image, kept when it was not raised, "
                 "reset when a restart changed the CLEAN settings). Details are on the Imaging page, under "
                 "Deconvolution depth."
@@ -8018,7 +8018,7 @@ def _deconvolution_depth_content(run_root, site_dir):
         for index, image in enumerate(entry.get("images", [])):
             reason = image.get("reason", "-")
             stopped = _escape(reason)
-            if reason in ("niter", "nmiter"):
+            if reason in ("niter", "nmiter", "auto-mask-nmiter"):
                 stopped = '<span class="niter-limit">{}</span>'.format(stopped)
             niter, iterations = image.get("niter"), image.get("iterations")
             iter_text = "-" if iterations is None else "{} / {}".format(iterations, niter)
@@ -8090,7 +8090,8 @@ def _deconvolution_depth_content(run_root, site_dir):
     )
     note = (
         '<p>How deep WSClean cleaned the selfcal image of each cycle, read from its log. CLEAN stops at '
-        'the final threshold (-auto-threshold &times; the noise WSClean estimated), at niter, or at nmiter. '
+        'the final threshold (-auto-threshold &times; the noise WSClean estimated), at niter, at nmiter, or at '
+        'auto-mask-nmiter (WSClean\'s limit on the major cycles after the auto-mask threshold, default 2). '
         'When niter stopped it more than 1.15&times; above the final threshold, the needed niter is '
         'extrapolated from the earlier major cycles with a power law, iterations &prop; '
         'threshold<sup>&minus;&beta;</sup>, with &beta; the slope of the line in the chart (Fit slope). '

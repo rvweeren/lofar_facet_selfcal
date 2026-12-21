@@ -2,7 +2,9 @@
 
 After each imaging cycle, the WSClean log of the selfcal image (written by ``run(...,
 logfile=...)`` in ``makeimage``) is read to find out why CLEAN stopped: at the final threshold, at
-the iteration limit (``-niter``) or at the major-iteration limit (``-nmiter``). When niter was the
+the iteration limit (``-niter``), at the major-iteration limit (``-nmiter``) or at WSClean's limit on the
+major iterations after the auto-mask threshold (``-auto-mask-nmiter``, default 2, not set by
+facetselfcal). When niter was the
 limit, the number of iterations needed to reach the final threshold is estimated from the
 iterations and thresholds of the earlier major cycles of the same run, with a power law
 n ~ T**(-beta) in two stages: down to the auto-mask threshold (T_am, ``-auto-mask`` times the noise)
@@ -195,7 +197,8 @@ def parse_wsclean_log(text):
         sub-images that stopped at niter without iterating: their residual peaks), ``iter_start``,
         ``iter_end``, ``last_peak``, ``stopped_peak``, ``sigma``, values in Jy); ``events`` (the
         order of the stopping messages: 'final', 'minor', 'niter', 'automask_continue',
-        'subimages_continue', 'subimages_finished', 'subimages_niter', 'max_minor', 'max_major');
+        'subimages_continue', 'subimages_finished', 'subimages_niter', 'max_minor', 'max_major',
+        'automask_nmiter');
         ``n_major``; ``sigma`` (last noise estimate, Jy); ``times`` (inversion, prediction,
         deconvolution in seconds) or None.
     """
@@ -286,6 +289,11 @@ def parse_wsclean_log(text):
         if 'Auto-masking threshold reached; continuing' in line:
             events.append('automask_continue')
             continue
+        # -auto-mask-nmiter: 'Performed 2 major iterations after reaching the auto-mask threshold. The
+        # stopping criterion is 2: not continuing deconvolution.'
+        if 'major iterations after reaching the auto-mask threshold' in line:
+            events.append('automask_nmiter')
+            continue
         if 'Maximum number of minor deconvolution iterations was reached' in line:
             events.append('max_minor')
             continue
@@ -354,7 +362,7 @@ def diagnose(parsed, settings=None):
     -------
     dict
         Diagnostics (JSON-serialisable): ``niter``, ``nmiter``, ``iterations``, ``reason`` ('threshold',
-        'niter', 'nmiter' or 'unknown'), ``n_major``, ``sigma``, ``auto_threshold``, ``t_end``,
+        'niter', 'nmiter', 'auto-mask-nmiter' or 'unknown'), ``n_major``, ``sigma``, ``auto_threshold``, ``t_end``,
         ``t_last``, ``ratio``, ``t_automask`` (auto-mask threshold, or None), ``beta_unmasked`` /
         ``beta_masked`` (used per stage) with ``beta_unmasked_fit`` / ``beta_masked_fit`` (fitted, or
         None), ``beta`` / ``beta_fit`` / ``n_fit_points`` (of the stage where CLEAN stopped),
@@ -374,7 +382,7 @@ def diagnose(parsed, settings=None):
     # last stopping message; the sub-image "maximum number of iterations" messages of parallel
     # deconvolution are not reliable (also printed by sub-images below their threshold) and are left
     # out; "sub-images finished, but nr. of iterations reached at least once" is reliable
-    significant = {'final', 'minor', 'automask_continue', 'subimages_continue', 'max_minor'}
+    significant = {'final', 'minor', 'automask_continue', 'subimages_continue', 'max_minor', 'automask_nmiter'}
     if not parallel:
         significant.add('niter')
     last_event = next((e for e in reversed(events) if e in significant), None)
@@ -384,6 +392,8 @@ def diagnose(parsed, settings=None):
         reason = 'niter'
     elif last_event == 'final':
         reason = 'threshold'
+    elif last_event == 'automask_nmiter':
+        reason = 'auto-mask-nmiter'
     elif nmiter and parsed['n_major'] >= nmiter:
         reason = 'nmiter'
     else:
@@ -544,7 +554,7 @@ def check_image(imageout):
     return dict(base, **diag)
 
 
-_REASON_RANK = {'niter': 0, 'nmiter': 1, 'unknown': 2, 'no log': 3, 'threshold': 4}
+_REASON_RANK = {'niter': 0, 'nmiter': 1, 'auto-mask-nmiter': 1, 'unknown': 2, 'no log': 3, 'threshold': 4}
 
 
 def _summary(images):
@@ -723,6 +733,7 @@ def decide_next(entry, prev_entry, niter_cap):
         reason = image.get('reason')
         if reason != 'niter':
             kept.append({'threshold': 'final threshold reached', 'nmiter': 'nmiter was the limit',
+                         'auto-mask-nmiter': 'WSClean -auto-mask-nmiter was the limit',
                          'no log': 'no WSClean log'}.get(reason, 'stop reason %s' % reason))
             continue
         if not image.get('suggested'):

@@ -29,6 +29,7 @@ The stop reason is one of:
 | `threshold` | CLEAN reached the final threshold: niter was large enough. |
 | `niter` | niter stopped CLEAN. The ratio is the residual peak at the stop over the final threshold. |
 | `nmiter` | The major-cycle limit stopped CLEAN. A higher niter does not help; consider a larger `--nmiter`. |
+| `auto-mask-nmiter` | WSClean stopped CLEAN after a fixed number of major cycles below the auto-mask threshold (`-auto-mask-nmiter`, WSClean default 2; facetselfcal does not set it). The ratio shows how far the residual peak was above the final threshold. A higher niter does not help; niter is not changed. |
 | `unknown`, `no log` | The output could not be read. niter is not changed. |
 
 With parallel deconvolution, each sub-image has its own iteration count and niter limits each of

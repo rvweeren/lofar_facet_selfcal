@@ -219,6 +219,42 @@ class ParserTests(unittest.TestCase):
             ' == Deconvolving (2) ==', '0%....10%....100%\r == Deconvolving (2) =='))
         self.assertEqual(diagnose(parse_wsclean_log(text))['iterations'], 15000)
 
+    def test_automask_nmiter_stop(self):
+        # WSClean stops a fixed number of major cycles after the auto-mask threshold (-auto-mask-nmiter)
+        body = """\
+ == Deconvolving (1) ==
+Estimated standard deviation of background noise: 1 mJy
+Starting multi-scale cleaning. Start peak=50 mJy, major iteration threshold=12.5 mJy
+Iteration 200, scale 0 px : 13 mJy at 10,10
+Minor loop finished, continuing cleaning after inversion/prediction round.
+ == Deconvolving (2) ==
+Estimated standard deviation of background noise: 1 mJy
+Starting multi-scale cleaning. Start peak=12.4 mJy, major iteration threshold=3.1 mJy
+Iteration 900, scale 0 px : 2.5 mJy at 10,10
+Auto-masking threshold reached; continuing next major iteration with deeper threshold and mask.
+ == Deconvolving (3) ==
+Estimated standard deviation of background noise: 1 mJy
+Starting multi-scale cleaning. Start peak=2.4 mJy, major iteration threshold=1.2 mJy
+Iteration 2400, scale 0 px : 1.3 mJy at 10,10
+Minor loop finished, continuing cleaning after inversion/prediction round.
+ == Deconvolving (4) ==
+Estimated standard deviation of background noise: 1 mJy
+Starting multi-scale cleaning. Start peak=1.25 mJy, major iteration threshold=0.9 mJy
+Iteration 3100, scale 0 px : 0.95 mJy at 10,10
+Minor loop finished, continuing cleaning after inversion/prediction round.
+Performed 2 major iterations after reaching the auto-mask threshold. The stopping criterion is 2: not continuing deconvolution.
+4 major iterations were performed.
+"""
+        parsed = parse_wsclean_log(log(body))
+        self.assertEqual(parsed['events'][-1], 'automask_nmiter')
+        d = diagnose(parsed)
+        self.assertEqual(d['reason'], 'auto-mask-nmiter')
+        self.assertIsNone(d['suggested'])
+        self.assertGreater(d['ratio'], 1.0)
+        entry = {'niter': 15000, 'images': [d]}
+        self.assertEqual(auto_niter.decide_next(entry, None, 150000),
+                         (15000, 'WSClean -auto-mask-nmiter was the limit'))
+
     def test_unknown_format(self):
         d = diagnose(parse_wsclean_log('nothing useful here\n'), command_settings('wsclean -niter 1000'))
         self.assertEqual(d['reason'], 'unknown')
