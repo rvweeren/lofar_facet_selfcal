@@ -26,6 +26,8 @@ import tables
 from casacore.tables import table  # type: ignore
 
 from facetselfcal.report_mirror import clear_mirror_subdirectory
+from submods.applied_beam import (field_direction, read_applied_beam, same_applied_beam, separation_arcsec,
+                                  write_applied_beam)
 from submods.applycal import applycal_dp3_steps
 from submods.calibrator_models import setjy_dp3
 from submods.flagging import aoflagger_column
@@ -1035,6 +1037,22 @@ def stage_polcheck(info, args, pre_h5):
     return results
 
 
+def warn_phase_centre_off_pointing(ms, tolerance_arcsec=1.):
+    """
+    Warn if the phase centre of a target MS is not the pointing (FIELD DELAY_DIR).
+
+    The parallactic angle correction and the applied-beam keywords of the target stage are for the phase
+    centre, and facetselfcal fills in missing applied-beam keywords of meerkatcal output at the pointing.
+    In archive MeerKAT data the two are the same.
+    """
+    sep = separation_arcsec(field_direction(ms, 'PHASE_DIR'), field_direction(ms, 'DELAY_DIR'))
+    if sep > tolerance_arcsec:
+        msg = (f'WARNING: {ms}: the phase centre is {sep:.1f} arcsec from the pointing (DELAY_DIR); the parallactic '
+               'angle correction and the applied-beam keywords are for the phase centre')
+        terminal_print(msg)
+        get_logger().warning(msg)
+
+
 def stage_targets(info, args, h5chain):
     """
     Apply the solutions to every target scan with ionospheric Faraday rotation (towards the target) and
@@ -1087,15 +1105,20 @@ def stage_targets(info, args, h5chain):
             freqstep = freq_factor(nchan, args['meerkatcal_nchan'])
             nread = nchan_divisible(nchan, freqstep)
             timestep = time_factor(view, args['meerkatcal_timeres'])
-            steps = swapsteps + pfsteps + ['ac%d' % i for i in range(nac)] + ['pa', 'avg']
+            steps = swapsteps + pfsteps + ['ac%d' % i for i in range(nac)] + ['pa', 'sb', 'avg']
             if os.path.isdir(out):
                 shutil.rmtree(out)
             dysco = dysco_args() if args['meerkatcal_target_exactweights'] else dysco_args_target()
+            warn_phase_centre_off_pointing(view)
+            # sb: the applied-beam keywords (full beam at the phase centre, the direction of the parallactic
+            # angle correction; setbeam without a direction takes the phase centre), so that a full-Jones
+            # beam model (MEERKAT_HOLOGRAPHY) does not apply the parallactic rotation again
             cmd = (f'DP3 numthreads={nthreads()} msin={view} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM '
                    + (f'msin.nchan={nread} ' if nread != nchan else '')
                    + f'msout={out} ' + dysco + 'msout.uvwcompression=False msout.antennacompression=False '
                    'msout.scalarflags=False ' + swapargs + pfargs + acargs
                    + 'pa.type=PythonDPPP pa.python.module=parang pa.python.class=ParAng pa.mode=correct pa.receptorangle=0 '
+                   + 'sb.type=setbeam sb.beammode=full '
                    + f'avg.type=averager avg.timestep={timestep} avg.freqstep={freqstep} '
                    + 'steps=[' + ','.join(steps) + ']')
             terminal_print('Target DP3 run:', cmd)
@@ -1156,11 +1179,15 @@ def concat_target(name, scanms):
     # the chains are the same except for per-scan tables (--meerkatcal-weightgain), named with scanNNN
     applied = [items[0] if len(set(items)) == 1 else re.sub(r'scan\d+', 'scanNNN', items[0])
                for items in zip(*chains)] if len({len(c) for c in chains}) == 1 else chains[0]
+    beam = read_applied_beam(scanms[0], 'DATA')
     with table(scanms, ack=False) as t:
         t.copy(final, deep=True)
     with table(final, ack=False, readonly=False) as t:
         t.putkeyword('MEERKATCAL_APPLIED', ','.join(applied))
         t.putkeyword('MEERKATCAL_FRAME', 'sky')
+    # the applied-beam keywords of the scans (one phase centre for all scans of a field)
+    if beam is not None and not same_applied_beam(read_applied_beam(final, 'DATA'), beam):
+        write_applied_beam(final, 'DATA', beam['mode'], beam['direction'])
     for ms in scanms:
         shutil.rmtree(ms, ignore_errors=True)
         if os.path.isfile(ms + '.done'):

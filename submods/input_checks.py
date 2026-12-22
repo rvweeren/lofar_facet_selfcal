@@ -23,7 +23,10 @@ from submods.solints import per_solve_value
 from submods.smearing import compute_distance_to_pointingcenter
 from submods.solints import format_nchan, format_solint, remove_bad_endrounding, tweak_solints
 from submods.split_irregular_timeaxis import time_baseline_grid
-from submods.telescopes import telescope_of
+from submods.applied_beam import (describe_applied_beam, field_direction, read_applied_beam, separation_arcsec,
+                                  write_applied_beam)
+from submods.telescopes import (meerkat_holography_available, meerkatcal_applied, meerkatcal_parang_applied,
+                                telescope_of)
 from submods.treemf.command import treemf_fr_any
 
 # facetselfcal package directory (holds flagging_strategies/ and data/), same as datapath in main.py
@@ -1146,6 +1149,91 @@ def check_polalign(args, mslist):
                  'the observation, or add MSs of other observations.')
 
 
+def check_meerkat_holography_beam(args, mslist, test_wsclean=True):
+    """
+    Checks for --meerkat-beam-model holography, and the applied-beam keywords of the MeerKAT MSs.
+
+    The holography beam contains the parallactic rotation of the feeds. EveryBeam takes the beam that is
+    already applied to the data from the applied-beam keywords of the imaged column
+    (submods/applied_beam.py). For every MeerKAT MS:
+
+    - keywords on DATA: used as they are;
+    - --meerkatcal output (parallactic angle corrected) without keywords: mode Full at the pointing centre
+      (FIELD DELAY_DIR, which a phase shift leaves unchanged) is written on DATA;
+    - any other MS without keywords: refused, its frame (corrected or not) is not known.
+
+    Parameters
+    ----------
+    args : dict
+        Parsed facetselfcal options.
+    mslist : list of str
+        Measurement Sets.
+    test_wsclean : bool, optional
+        Test that WSClean can apply the holography beam (False for unit tests). Default True.
+    """
+    def fail(msg):
+        terminal_print(msg)
+        raise Exception(msg)
+
+    if args.get('meerkat_beam_model', 'polynomial') != 'holography':
+        return
+    meerkat = [ms for ms in mslist if telescope_of(ms) == 'MeerKAT']
+    if not meerkat:
+        terminal_print('--meerkat-beam-model holography: no MeerKAT Measurement Sets, the option has no effect')
+        return
+    aperture_arrays = sorted({telescope_of(ms) for ms in mslist} & {'LOFAR', 'MWA'})
+    if aperture_arrays:
+        fail('--meerkat-beam-model holography cannot be combined with ' + ' and '.join(aperture_arrays)
+             + ' data: WSClean would pass the MeerKAT beam model to their element beam')
+    if args['makeimage_fullpol'] and not args['disable_primary_beam']:
+        msg = ('--makeimage-fullpol with --meerkat-beam-model holography: full-polarisation images made with '
+               'facets (--DDE) are corrected with the holography beam; images made without facets (a run '
+               'without --DDE, and with --DDE the images before the facet layout exists) are not, because '
+               'the image-plane correction of WSClean (-apply-primary-beam) is only right for Stokes I with '
+               'this beam')
+        terminal_print('WARNING: ' + msg)
+        get_logger().warning(msg)
+    if test_wsclean and not args['disable_primary_beam']:
+        ok, error = meerkat_holography_available(meerkat[0])
+        if not ok:
+            fail('--meerkat-beam-model holography: WSClean cannot apply the MeerKAT holography beam (' + error
+                 + '). It needs a WSClean newer than 3.8 and an EveryBeam with the MEERKAT_HOLOGRAPHY model '
+                 'and its beam file.')
+
+    for ms in meerkat:
+        keywords = read_applied_beam(ms, 'DATA')
+        if keywords is not None:
+            terminal_print(ms + ': ' + describe_applied_beam(keywords))
+            get_logger().info('Holography beam, ' + ms + ': ' + describe_applied_beam(keywords))
+            continue
+        if meerkatcal_applied(ms):
+            if not meerkatcal_parang_applied(ms):
+                fail(ms + ': --meerkatcal output that is not corrected for the parallactic angle '
+                     '(MEERKATCAL_APPLIED without parang, or MEERKATCAL_FRAME not sky); set the applied-beam '
+                     'keywords on the DATA column before using --meerkat-beam-model holography')
+            pointing = field_direction(ms, 'DELAY_DIR')
+            reference = field_direction(ms, 'REFERENCE_DIR')
+            if separation_arcsec(pointing, reference) > 1.:
+                msg = (ms + ': FIELD DELAY_DIR and REFERENCE_DIR differ, the applied-beam keywords are written '
+                       'at DELAY_DIR (the pointing)')
+                terminal_print('WARNING: ' + msg)
+                get_logger().warning(msg)
+            write_applied_beam(ms, 'DATA', 'Full', pointing)
+            keywords = read_applied_beam(ms, 'DATA')
+            msg = (ms + ': --meerkatcal output without applied-beam keywords (parallactic angle corrected), '
+                   'written: ' + describe_applied_beam(keywords))
+            terminal_print(msg)
+            get_logger().info(msg)
+            continue
+        fail(ms + ': MeerKAT data without applied-beam keywords (LOFAR_APPLIED_BEAM_MODE on the DATA column). '
+             'The holography beam contains the parallactic rotation, so it needs to know whether the data are '
+             'corrected for the parallactic angle. Corrected data: '
+             'DP3 msin=' + ms + ' msout=. steps=[sb] sb.type=setbeam sb.beammode=full '
+             'sb.direction=[<ra>,<dec>] (the direction of the correction, normally the pointing centre). '
+             'Uncorrected data: python3 -c "from casacore.tables import table; '
+             "table('" + ms + "', readonly=False).putcolkeyword('DATA', 'LOFAR_APPLIED_BEAM_MODE', 'None')\"")
+
+
 def check_per_solve_uvcuts(args):
     """
     Checks of the per-solve uv-cuts (--uvmin, --uvmax given as a list, one entry per --soltype-list
@@ -1200,6 +1288,7 @@ def inputchecker(args, mslist):
     check_blcal_options(args, telescopes)
     check_wrnnls_ddpsfgrid(args)
     check_polalign(args, mslist)
+    check_meerkat_holography_beam(args, mslist)
 
     if args['remove_outside_center_box'] is not None:
          # carry out checks to see if args['remove_outside_center_box'] is correctly set by user

@@ -19,7 +19,7 @@ FIXED_ARITY = {
     '-taper-gaussian': 1, '-taper-tukey': 1, '-taper-inner-tukey': 1, '-local-rms-window': 1,
     '-multiscale-scale-bias': 1, '-multiscale-max-scales': 1, '-multiscale-scales': 1,
     '-wgridder-accuracy': 1, '-parallel-gridding': 1, '-parallel-reordering': 1, '-baseline-averaging': 1,
-    '-facet-beam-update': 1, '-model-storage-manager': 1, '-channel-division-frequencies': 1,
+    '-facet-beam-update': 1, '-beam-model': 1, '-model-storage-manager': 1, '-channel-division-frequencies': 1,
     '-intervals-out': 1, '-interval': 2, '-channel-range': 2, '-field': 1, '-spws': 1,
     '-casa-mask': 1, '-save-source-list': 0, '-multiscale': 0, '-join-channels': 0,
     '-no-update-model-required': 0, '-update-model-required': 0, '-make-psf': 0, '-make-psf-only': 0,
