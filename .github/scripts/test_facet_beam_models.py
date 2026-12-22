@@ -102,6 +102,18 @@ class FacetBeamModels(unittest.TestCase):
         self.assertTrue(fbm.same_facet_layout(fbm.facet_polygons(self.old_reg), fbm.facet_polygons(other)))
         self.assertFalse(fbm.same_facet_layout(fbm.facet_polygons(self.old_reg), fbm.facet_polygons(self.new_reg)))
 
+    def test_same_layout_up_to_rounding(self):
+        # the same facets drawn again (e.g. from an h5parm at a restart): corners move by rounding
+        polys = fbm.facet_polygons(self.old_reg)
+        moved = [p + 0.1 / 3600 * (-1.0) ** np.arange(p.size).reshape(p.shape) for p in polys]
+        self.assertTrue(fbm.same_facet_layout(polys, moved))
+        far = [p.copy() for p in polys]
+        far[1][2, 1] += 3 / 3600  # one corner of one facet, 3 arcsec
+        self.assertFalse(fbm.same_facet_layout(polys, far))
+        # 0.36 arcsec apart across RA = 0
+        a, b = np.array([[359.99995, 0.0], [1, 0], [1, 1]]), np.array([[0.00005, 0.0], [1, 0], [1, 1]])
+        self.assertTrue(fbm.same_facet_layout([a], [b]))
+
     def test_rescale_to_predict_facets(self):
         outbase = os.path.join(self.dir, 'facetbeam_img_003')
         out, message = fbm.rescale_fpb_models(self.base, self.base, self.old_reg, self.new_reg, outbase)

@@ -28,7 +28,9 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 _POLYGON = re.compile(r'polygon\s*\(([^)]*)\)', re.IGNORECASE)
-_SAME_VERTEX_DEG = 1e-7  # vertices of the same facet agree to this (degrees)
+# vertices of the same facet agree to this (degrees): facets drawn again from an h5parm move by
+# rounding, up to about 0.1 arcsec
+_SAME_VERTEX_DEG = 1 / 3600.0
 _SAME_RATIO = 1e-3  # model/fpb of pixels of one image facet agree to this (relative)
 
 
@@ -66,7 +68,11 @@ def facet_polygons(regionfile):
 
 
 def _same_polygon(a, b):
-    return a.shape == b.shape and np.allclose(a, b, rtol=0.0, atol=_SAME_VERTEX_DEG)
+    if a.shape != b.shape:
+        return False
+    dra = (a[:, 0] - b[:, 0] + 180.0) % 360.0 - 180.0
+    dist = np.hypot(dra * np.cos(np.radians(a[:, 1])), a[:, 1] - b[:, 1])
+    return bool(np.all(dist <= _SAME_VERTEX_DEG))
 
 
 def same_facet_layout(polygons_a, polygons_b):
