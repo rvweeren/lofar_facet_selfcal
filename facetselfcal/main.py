@@ -90,6 +90,7 @@ from facetselfcal.report_server import ReportServer
 from submods.dysco_settings import dp3_dysco_args, set_dysco_databitrate
 from submods.fits_compression import compress_fits_images
 from submods.ds9facetgenerator import label_facet_regions
+from submods.facet_beam_models import layout_record, record_facet_layout, rescale_fpb_models
 from submods.h5_helpers.h5_compression import compress_h5_directory, compress_h5parms
 from submods.fair_log.config import add_config_to_h5, add_version_to_h5
 from submods.h5_helpers.flagging import (flag_bad_amps, flaghighamps,
@@ -4404,6 +4405,25 @@ def label_facets_for_wsclean(facetregionfile, h5list, ms):
     logger.info(message)
 
 
+def facet_beam_model_base(modelbase, imagebase, facetregionfile, outbase):
+    """
+    WSClean -name to predict from with -apply-facet-beam and the facets of facetregionfile.
+
+    The -model-fpb images of an image are normalised per facet of that image. When the image was
+    made with other facets (directions added, removed or moved since, or a restart with other
+    directions), this writes -model-fpb images rescaled to the beams of the predict facets as
+    <outbase>[-NNNN]-model-fpb.fits (see facet_beam_models.rescale_fpb_models) and returns outbase;
+    otherwise, or when the facets of the image were not recorded, it returns modelbase.
+    """
+    record = layout_record(imagebase)
+    if not os.path.isfile(record):
+        return modelbase
+    out, message = rescale_fpb_models(modelbase, imagebase, record, facetregionfile, outbase)
+    terminal_print(message)
+    logger.info(message)
+    return modelbase if out is None else out
+
+
 def _predict_ms_groups(mslist, maxms):
     """
     Split the MSs of a WSClean predict into groups of at most ``maxms`` MSs.
@@ -5029,6 +5049,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
     #  --- DDE-NO-FACET-LOOP CORRUPT-predict, so everything ends up in MODEL_DATA and is corrupted
     # for example for --remove-outside-center option with --DDE
     if onlypredict and facetregionfile is not None and predict and squarebox is not None:
+        predict_name = imageout if squarebox == 'keepall' else 'fits_images/box_' + os.path.basename(imageout)
         # do the masking
         for model in model_images(imageout):
             if squarebox != 'keepall':
@@ -5091,11 +5112,15 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         if args['modelstoragemanager'] is not None:
             cmd += '-model-storage-manager ' + modelstoragemanagerwsclean + ' '
 
+        if DDE_predict == 'WSCLEAN' and beam_supported and not disable_primarybeam_predict:
+            # -model-fpb of an image made with other facets: rescale to the facets of this predict
+            predict_name = facet_beam_model_base(
+                predict_name, imageout, facetregionfile,
+                predict_name if squarebox != 'keepall' else
+                os.path.join(os.path.dirname(imageout), 'facetbeam_' + os.path.basename(imageout)))
+
         cmd += wrnnls.wsclean_shift_for_model(imageout, mslist, args.get('image_shift'))
-        if squarebox != 'keepall':
-            cmd += '-name fits_images/box_' + os.path.basename(imageout) + ' '
-        else:
-            cmd += '-name ' + imageout + ' '
+        cmd += '-name ' + predict_name + ' '
 
         if DDE_predict == 'WSCLEAN':
             # one h5parm per MS, so each group of MSs gets its own h5parms
@@ -5107,9 +5132,9 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
                 terminal_print(label + ': ', cmdgroup)
                 logger.info(label + ': ' + cmdgroup)
                 _run_predict_command(cmdgroup)
-        # remove box_ model files to save space
-        if squarebox != 'keepall':
-            for model in model_images('fits_images/box_' + os.path.basename(imageout)):
+        # remove box_ model files and rescaled -model-fpb copies to save space
+        if predict_name != imageout:
+            for model in model_images(predict_name):
                 Path(model).unlink(missing_ok=True)
         return
         #  --- NO-FACET-LOOP end DDE CORRUPT-predict only ---
@@ -5130,6 +5155,11 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
         predictbase = imageout
         if DDE_predict == 'WSCLEAN' and not idg and not facet_beam:
             predictbase = sky_unit_models(imageout)
+        elif DDE_predict == 'WSCLEAN' and facet_beam:
+            # -model-fpb of an image made with other facets: rescale to the facets of this predict
+            predictbase = facet_beam_model_base(
+                imageout, imageout, facetregionfile,
+                os.path.join(os.path.dirname(imageout), 'facetbeam_' + os.path.basename(imageout)))
         # Every facet predict reads and reorders the same MSs; only the model region and the output
         # column differ. Reorder once (-save-reordered) and let the next facets reuse those files
         # (-reuse-reordered); the last facet lets WSClean remove them. This needs -facet-regions:
@@ -5229,7 +5259,7 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
             if reuse_reorder:  # WSClean keeps the files when a predict fails or is interrupted
                 shutil.rmtree(reorder_tmpdir, ignore_errors=True)
 
-        if predictbase != imageout:  # remove the sky-unit copies of the -model-pb images
+        if predictbase != imageout:  # remove the sky-unit or rescaled copies of the model images
             for model in glob.glob(predictbase + '-*model*.fits'):
                 Path(model).unlink(missing_ok=True)
         return modeldatacolumns_list
@@ -5462,6 +5492,10 @@ def makeimage(mslist, imageout, pixsize, imsize, channelsout, niter=100000, robu
 
         if dirtypsfonly:  # dirty images and PSFs for WR-NNLS-CLEAN fit, nothing else to do
             return None
+
+        # the facets of a facet-beam image, for predicts with other facets (facet_beam_model_base)
+        record_facet_layout(imageout, facetregionfile if ('-facet-regions ' in cmd and '-apply-facet-beam ' in cmd)
+                            else None)
 
         clean_up_images(imageout)
 
