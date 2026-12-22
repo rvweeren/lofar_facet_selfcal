@@ -24,6 +24,8 @@ import warnings
 import numpy as np
 from casacore.tables import table
 
+from submods.treemf.solver import bulk_kernels
+
 C_LIGHT = 299792458.0
 
 
@@ -628,11 +630,15 @@ def _slots_fr_multi(info, rows, s0, a1, a2, uvw, data, models, wspec, bad, uvlmi
     _slots_fr for a list of model columns (several directions), the same numbers with less memory:
     each column is converted to RR and LL on its own and written into the slots' arrays, and
     dropped from `models` (a list, emptied here) when done, instead of all columns at once with
-    their full-size intermediate arrays.
+    their full-size intermediate arrays. m is stored in the precision of the columns (complex64).
     """
     ctp = info.corr_type
+    kern = bulk_kernels() if all(mod.dtype == np.complex64 for mod in models) else None
     for mod in models:
-        bad |= ~np.isfinite(mod).all(axis=2)
+        if kern:
+            kern.flag_nonfinite(np.ascontiguousarray(mod), bad)
+        else:
+            bad |= ~np.isfinite(mod).all(axis=2)
     keep = _keep_mask(info, uvw, a1, a2, bad, uvlmin, uvlmax, uvmmin, uvmmax)
     wR, wL = circular_weights(wspec, ctp)
     swR, swL = np.sqrt(np.where(keep, wR, 0.0)), np.sqrt(np.where(keep, wL, 0.0))
@@ -643,8 +649,17 @@ def _slots_fr_multi(info, rows, s0, a1, a2, uvw, data, models, wspec, bad, uvlmi
     slot = info.slot[rows]
     sel = {int(s): np.flatnonzero((slot == s) & (a1 != a2)) for s in np.unique(slot)}
     ndir, nch = len(models), keep.shape[1]
-    ms = {s: np.empty((ndir, 2, len(r), nch), complex) for s, r in sel.items()}
+    # complex64 for complex64 columns (float32 weights), the precision the products come in
+    dt = np.result_type(swR.dtype, np.complex64, *(mod.dtype for mod in models))
+    ms = {s: np.empty((ndir, 2, len(r), nch), dt) for s, r in sel.items()}
+    compiled = kern and list(ctp) == [9, 10, 11, 12] and swR.dtype == np.float32
     for k in range(ndir):
+        if compiled:
+            mod = np.ascontiguousarray(models[k])
+            for s, r in sel.items():
+                kern.convert_linear(mod, keep, swR, swL, r, ms[s][k])
+            models[k] = mod = None
+            continue
         mR, mL = circular(np.where(keep[..., None], np.nan_to_num(models[k]), 0.0), ctp)
         models[k] = None
         for h, x in enumerate((mR * swR, mL * swL)):

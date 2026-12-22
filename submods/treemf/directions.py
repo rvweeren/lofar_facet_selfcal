@@ -49,8 +49,8 @@ import numpy as np
 
 from submods.treemf.fitter import NEWTON_AT, NEWTON_MAX, NEWTON_TOL
 from submods.treemf.solver import (_gains, _z, array_objective, build_nodes, build_nodes_collapsed,
-                                   converge, isolate,
-                                   noise_var_scaled, treemf)
+                                   build_nodes_compiled, bulk_kernels, collapsed_layout, converge,
+                                   isolate, noise_var_scaled, treemf, wide)
 
 
 def _npol(sl):
@@ -60,11 +60,28 @@ def _npol(sl):
 
 def model_power(slots, ndir):
     """Model power sum |m_d|^2 per direction (sqrt(w)-scaled)."""
-    pw = np.zeros(ndir)
+    return model_powers(slots, ndir)[0]
+
+
+def model_powers(slots, ndir):
+    """The model power sum |m_d|^2 (sqrt(w)-scaled) per direction, and per slot (None without data)
+    the power per baseline summed over the directions."""
+    pw, per_bl = np.zeros(ndir), []
+    kern = bulk_kernels()
     for sl in slots:
-        if sl is not None:
-            pw += np.sum(np.abs(sl["m"]) ** 2, axis=tuple(range(1, sl["m"].ndim)))
-    return pw
+        if sl is None:
+            per_bl.append(None)
+            continue
+        m = sl["m"]
+        if kern:
+            pb = np.zeros(m.shape[-2])
+            kern.model_powers(np.ascontiguousarray(m if m.ndim == 4 else m[:, None]), pw, pb)
+        else:
+            m2 = np.abs(wide(m, m.ndim == 4)) ** 2
+            pw += np.sum(m2, axis=tuple(range(1, m.ndim)))
+            pb = np.sum(m2, axis=tuple(ax for ax in range(m.ndim) if ax != m.ndim - 2))
+        per_bl.append(pb)
+    return pw, per_bl
 
 
 def noise_var_resid(slots, resid):
@@ -77,7 +94,7 @@ def noise_var_resid(slots, resid):
         ok = sl["w"] > 0
         npol = _npol(sl)
         pr += np.sum(np.abs(r[..., ok]) ** 2) / npol
-        pm += np.sum(np.abs(sl["m"][..., ok]) ** 2) / npol
+        pm += np.sum(np.abs(wide(sl["m"][..., ok], sl["m"].ndim == 4)) ** 2) / npol
         n += ok.sum()
     if n == 0:
         return 1.0
@@ -90,25 +107,28 @@ def _dir_slots(slots, d, resid):
             for sl, r in zip(slots, resid)]
 
 
+def _copies(arrays):
+    return [None if x is None else x.copy() for x in arrays]
+
+
 def _ants(prob):
     return [nd["ant"] for nd in prob["nodes"]]
 
 
 def _channel_gains(fitter, params, prob, nu):
-    """Per-channel unit gains (solint * nant, nchan) of each (slot, antenna), or
-    (solint * nant, 2, nchan) with the RR/LL axis."""
-    g = np.exp(1j * fitter.phase(params, nu, _ants(prob)))
-    return g[prob["node_of"].ravel()]
+    """Per-channel unit gains (nnode, nchan) of each node, or (nnode, 2, nchan) with the RR/LL
+    axis."""
+    return np.ascontiguousarray(np.exp(1j * fitter.phase(params, nu, _ants(prob))))
 
 
-def _model_vis(slots, d, gflat, nant):
-    """Model visibilities of direction d per slot: g_p conj(g_q) m_d."""
+def _model_vis(slots, d, g, node_of):
+    """Model visibilities of direction d per slot: g_p conj(g_q) m_d, g the gains per node."""
     out = []
     for t, sl in enumerate(slots):
         if sl is None:
             out.append(None)
             continue
-        g1, g2 = gflat[t * nant + sl["a1"]], gflat[t * nant + sl["a2"]]
+        g1, g2 = g[node_of[t, sl["a1"]]], g[node_of[t, sl["a2"]]]
         if g1.ndim == 3:  # (nbl, 2, nchan) -> (2, nbl, nchan) as the data
             g1, g2 = np.moveaxis(g1, 1, 0), np.moveaxis(g2, 1, 0)
         out.append(g1 * np.conj(g2) * sl["m"][d])
@@ -457,28 +477,36 @@ def _sweep(prob, params, ref, fitter, prior):
 
 class DDSolve:
     """
-    State of the several-direction solve of one interval: the parameters, node problems and model
-    visibilities per direction, the residual of all directions, and the shared delay and offset.
+    State of the several-direction solve of one interval: the parameters, node problems and channel
+    gains per direction, the residual of all directions, and the shared delay and offset. The model
+    visibilities of a direction (each the size of the data) are not kept: they are formed from its
+    gains where they are needed. With the compiled kernels (solver.bulk_kernels) the residual is
+    updated in place.
     solve_dd runs it; the C3 profiles (c3_profile_bright, c3_profile_all) continue from its
-    solution. Parameters as solve_dd.
+    solution. Parameters as solve_dd; power: model_power of the slots, if known.
     """
 
     def __init__(self, slots, ndir, nant, solint, nsubs, factors, group_of, blocks, nu, fitter,
                  fitter_sh, ref, make_prior, delayshare=True, offsetshare=False, nsweep=30, T0=3.0,
-                 delay_mu=None, delay_sig=None, use=None, pass_start=None):
+                 delay_mu=None, delay_sig=None, use=None, pass_start=None, power=None):
         self.slots, self.ndir, self.nant, self.solint, self.nsubs = slots, ndir, nant, solint, nsubs
         self.group_of, self.blocks, self.nu = group_of, blocks, nu
         self.fitter, self.fitter_sh, self.ref, self.make_prior = fitter, fitter_sh, ref, make_prior
         self.delayshare, self.offsetshare = delayshare, offsetshare
         self.nsweep, self.T0, self.delay_mu, self.delay_sig = nsweep, T0, delay_mu, delay_sig
         self.shared = bool((delayshare or offsetshare) and fitter_sh is not None and ndir > 1)
-        self.power = model_power(slots, ndir)
+        self.power = model_power(slots, ndir) if power is None else power
         self.order = [int(d) for d in np.argsort(-self.power) if self.power[d] > 0]
         self.nfree = sum(fitter.free)
         self.nfree_sh = sum(fitter_sh.free) if fitter_sh is not None else self.nfree
-        zero = [None if sl is None else np.zeros_like(sl["d"]) for sl in slots]
-        self.mvis = [zero] * ndir  # model visibilities per direction (zero until solved)
-        self.resid = [None if sl is None else sl["d"].copy() for sl in slots]  # D - sum of solved models
+        self.gch = [None] * ndir  # channel gains per node of each direction (None until solved)
+        self.layouts = [None] * ndir  # solver.collapsed_layout of each direction, at its first build
+        # the compiled kernels, for slots with the RR/LL axis
+        pol = any(sl is not None and sl["d"].ndim == 3 for sl in slots)
+        self.kern = bulk_kernels() if pol else None
+        # D - sum of solved models (compiled kernels: C-contiguous complex128)
+        self.resid = [None if sl is None else np.array(sl["d"], complex, order="C") if self.kern
+                      else sl["d"].copy() for sl in slots]
         self.params = [None] * ndir
         self.probs = [None] * ndir
         self.fd = [np.minimum(factors, nsubs[d]) for d in range(ndir)]
@@ -498,14 +526,22 @@ class DDSolve:
         per (slot, antenna) of every node (build_nodes; for the whole-array objective), else
         only their sums per partner node (build_nodes_collapsed; enough for the fits; absw: with
         the sums of |Y| for the slow-RM update)."""
-        r_d = [None if r is None else r + mv for r, mv in zip(self.resid, self.mvis[d])]
-        sl_d = _dir_slots(self.slots, d, r_d)
-        if rows:
-            prob = build_nodes(sl_d, self.nant, self.solint, self.nsubs[d], self.fd[d],
-                               self.group_of, self.blocks)
+        args = (self.nant, self.solint, self.nsubs[d], self.fd[d], self.group_of, self.blocks)
+        lay = self.layouts[d]
+        if lay is None and not rows:
+            lay = self.layouts[d] = collapsed_layout(_dir_slots(self.slots, d, self.resid), *args)
+        if self.kern and not rows and lay["unique"] and len(self.blocks) == len(self.nu):
+            prob = build_nodes_compiled(self.kern, self.slots, d, self.resid, self.gch[d], lay, absw)
         else:
-            prob = build_nodes_collapsed(sl_d, self.nant, self.solint, self.nsubs[d], self.fd[d],
-                                         self.group_of, self.blocks, absw)
+            r_d = [None if r is None else r + mv for r, mv in zip(self.resid, self._mvis(d))]
+            sl_d = _dir_slots(self.slots, d, r_d)
+            if rows:
+                for sl in sl_d:
+                    if sl is not None:
+                        sl["m"] = wide(sl["m"], sl["d"].ndim == 3)
+                prob = build_nodes(sl_d, *args)
+            else:
+                prob = build_nodes_collapsed(sl_d, *args, absw, lay)
         for nd in prob["nodes"]:
             if 0 < nd["nblk"] < nfree_d:
                 nd["sens"] = 0.0  # data in fewer channel blocks than free parameters
@@ -513,14 +549,31 @@ class DDSolve:
         return prob
 
     def update(self, d, prob, par):
-        """New parameters of direction d: its model visibilities and the residual."""
+        """New parameters of direction d: its channel gains and the residual."""
         self.use(d)
-        g = _channel_gains(self.fitter, par, prob, self.nu)
-        new = _model_vis(self.slots, d, g, self.nant)
-        self.resid = [None if r is None else r + mo - mn
-                      for r, mo, mn in zip(self.resid, self.mvis[d], new)]
-        self.mvis[d] = new
+        g, node_of = _channel_gains(self.fitter, par, prob, self.nu), prob["node_of"]
+        old = self.gch[d]
+        if self.kern:
+            for t, (sl, r) in enumerate(zip(self.slots, self.resid)):
+                if r is not None:
+                    self.kern.update_resid(r, np.ascontiguousarray(sl["m"][d]), g if old is None else old,
+                                           old is not None, g, node_of[t, sl["a1"]],
+                                           node_of[t, sl["a2"]])
+        else:
+            new = _model_vis(self.slots, d, g, node_of)
+            self.resid = [None if r is None else r + mo - mn
+                          for r, mo, mn in zip(self.resid, self._mvis(d), new)]
+        self.gch[d] = g
+        for nd in prob["nodes"]:  # the sums are not used after the fit: only the nodes are kept
+            for k in ("Yc", "Ya", "Y", "M2", "pidx"):
+                nd.pop(k, None)
         self.params[d], self.probs[d] = par, prob
+
+    def _mvis(self, d):
+        """Model visibilities of direction d per slot (zeros until it is solved)."""
+        if self.gch[d] is None:
+            return [None if sl is None else np.zeros_like(sl["d"]) for sl in self.slots]
+        return _model_vis(self.slots, d, self.gch[d], self.probs[d]["node_of"])
 
     def ref_nodes_of(self, prob):
         return sorted(set(prob["node_of"][:, self.ref]))
@@ -550,8 +603,8 @@ class DDSolve:
         """
         fitter, fitter_sh = self.fitter, self.fitter_sh
         if sig2 is None:
-            sig2 = noise_var_scaled(self.slots, [None if r is None else sl["d"] - r
-                                                 for sl, r in zip(self.slots, self.resid)])
+            sig2 = noise_var_scaled(self.slots, (None if r is None else sl["d"] - r
+                                                 for sl, r in zip(self.slots, self.resid)))
         self.sig2 = sig2
         self.sig2s.append(sig2)
         if self.pass_start is not None:
@@ -629,12 +682,15 @@ class DDSolve:
         return tot / sig2
 
     def snapshot(self):
-        return (list(self.params), list(self.probs), list(self.mvis), list(self.resid),
+        """The state of the solve, for restore (any number of times); the residual is copied, as
+        update changes it in place."""
+        return (list(self.params), list(self.probs), list(self.gch), _copies(self.resid),
                 self.tau.copy(), self.boff.copy(), self.sig2, len(self.sig2s), len(self.changes))
 
     def restore(self, snap):
-        (params, probs, mvis, resid, tau, boff, sig2, ns, nc) = snap
-        self.params, self.probs, self.mvis, self.resid = list(params), list(probs), list(mvis), list(resid)
+        (params, probs, gch, resid, tau, boff, sig2, ns, nc) = snap
+        self.params, self.probs, self.gch = list(params), list(probs), list(gch)
+        self.resid = _copies(resid)
         self.tau, self.boff, self.sig2 = tau.copy(), boff.copy(), sig2
         del self.sig2s[ns:]
         del self.changes[nc:]

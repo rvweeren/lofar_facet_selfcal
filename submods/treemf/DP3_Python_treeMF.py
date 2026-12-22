@@ -605,7 +605,7 @@ the window) warm-started runs per interval and update.
 """
 import os
 
-for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
     os.environ[_v] = "1"
 
 import multiprocessing as mp  # noqa: E402
@@ -624,7 +624,8 @@ from submods.treemf import parset as ps  # noqa: E402
 from submods.treemf import timeaxis as ta  # noqa: E402
 from submods.treemf.delaytrack import (BlockStack, check_bound, interval_maps, peak_margin,  # noqa: E402
                                        to_intervals, viterbi)
-from submods.treemf.directions import DDSolve, c3_profile_all, c3_profile_bright  # noqa: E402
+from submods.treemf.directions import (DDSolve, c3_profile_all, c3_profile_bright,  # noqa: E402
+                                       model_powers)
 from submods.treemf.faraday import FrFitter, applied_solve_rm, joint_rm_step, slow_rm_blocks  # noqa: E402
 from submods.treemf.feed import CAP_FRACTION, CAP_MAX, SlotFeed, interval_bytes  # noqa: E402
 from submods.treemf.fitter import C_LIGHT, K_TEC, FftFitter, refine_compiled  # noqa: E402
@@ -642,8 +643,9 @@ except ImportError:  # e.g. facetselfcal not importable inside the DP3 Python st
             return len(os.sched_getaffinity(0)) or 1
         except (AttributeError, OSError):
             return os.cpu_count() or 1
+from submods.treemf.pipeline import JobList, PassPipeline  # noqa: E402
 from submods.treemf.prior import Prior, geometric_tec_sigma, geometry  # noqa: E402
-from submods.treemf.solver import (_empty_gains, _gains, _z, array_objective,  # noqa: E402
+from submods.treemf.solver import (_empty_gains, _gains, _z, array_objective, bulk_kernels,  # noqa: E402
                                    build_nodes, converge, isolate, node_snr, noise_var, noise_var_scaled,
                                    phasediff_amplitude, treemf)
 
@@ -711,6 +713,14 @@ G = {}
 # them), so they are in memory once, however many workers run.
 MEM_BYTES_PER_ANT = 15e6
 MEM_BYTES_PER_VIS = 160
+# The same for several directions (directions.DDSolve), bytes per visibility: per hand (1, or 2 with
+# the RR/LL axis) MEM_BYTES_PER_VIS once (data, residual, sums of one direction, temporary arrays)
+# and MEM_DIR_FR or MEM_DIR per direction for the converted model (joint Faraday rotation fit: the
+# columns converted one at a time; other fits: all at once); MEM_DIR_READ per direction for the raw
+# columns where the process reads them itself. The shared terms (delay, offset) hold the sums of
+# all directions at the same time: at most MEM_SUMS_PER_VIS per hand and direction, less where a
+# solution covers several slots.
+MEM_DIR_FR, MEM_DIR, MEM_DIR_READ, MEM_SUMS_PER_VIS = 10, 40, 72, 32
 # fraction of the memory available on the node that the worker processes may use together
 MEM_FRACTION = 0.8
 # from this expected memory per process on, every job runs in a new worker process: a process
@@ -782,22 +792,73 @@ def estimated_memory():
     """worker_memory's estimate from the largest interval (bytes)."""
     c, S = G["c"], G["S"]
     tm = c["treemf"]
-    npol = 2 if tm.get("fr", "none") != "none" else 1
+    fr = tm.get("fr", "none") != "none"
+    npol = 2 if fr else 1
     ndir = max(1, c.get("ndir", 1))
     per_ant = 0.0 if G.get("feed_active") else MEM_BYTES_PER_ANT
-    est = ndir * npol * (per_ant * S.get("nant", 1) + MEM_BYTES_PER_VIS * S.get("interval_vis", 0))
+    vis = npol * MEM_BYTES_PER_VIS
+    if ndir > 1:
+        vis += npol * ndir * (MEM_DIR_FR if fr else MEM_DIR)
+        if not G.get("feed_active"):
+            vis += ndir * MEM_DIR_READ
+        if tm.get("delayshare_used") or tm.get("offsetshare_used"):
+            vis += npol * MEM_SUMS_PER_VIS * sum(min(1.0, n / S["solint"]) for n in c["nsubs"])
+    est = npol * ndir * per_ant * S.get("nant", 1) + vis * S.get("interval_vis", 0)
     return int(est)
+
+
+def physical_cores():
+    """Physical cores this process may use (CPU affinity; hyperthreads of a core counted once), at
+    most the CPU quota of its cgroups."""
+    try:
+        cpus = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        cpus = range(os.cpu_count() or 1)
+    cores = set()
+    for k in cpus:
+        try:
+            with open(f"/sys/devices/system/cpu/cpu{k}/topology/thread_siblings_list") as f:
+                cores.add(f.read().strip())
+        except OSError:
+            cores.add(k)
+    n = len(cores)
+    try:
+        from submods.wsclean_memory import _cgroup_dirs
+        dirs = [d for d, version in _cgroup_dirs() if version == 2]
+    except ImportError:
+        dirs = []
+    for d in dirs:
+        try:
+            with open(os.path.join(d, "cpu.max")) as f:
+                quota, period = f.read().split()[:2]
+            if quota != "max":
+                n = min(n, int(np.ceil(int(quota) / int(period))))
+        except (OSError, ValueError):
+            pass
+    return max(1, n)
+
+
+def max_processes():
+    """The most worker processes at a time: numthreads, and for several directions at most the
+    physical cores. Those workers go through GBs of visibilities all the time, and the memory
+    bandwidth of a node is used up before its cores are: a second process per core adds nothing."""
+    c = G["c"]
+    if c.get("ndir", 1) <= 1:
+        return c["nproc"]
+    if "cores" not in G:
+        G["cores"] = physical_cores()
+    return max(1, min(c["nproc"], G["cores"]))
 
 
 def pool_size(njobs, label):
     """
-    Number of worker processes for njobs jobs: numthreads, at most njobs, and at most as many
+    Number of worker processes for njobs jobs: max_processes, at most njobs, and at most as many
     as fit in MEM_FRACTION of the memory available on the node (MemAvailable, the job's cgroup
     or SLURM limit, treemf.maxmem) at worker_memory(label) each; at least 1. Returns (number of
     processes, expected bytes per process).
     """
     c = G["c"]
-    want = max(1, min(c["nproc"], njobs))
+    want = max(1, min(max_processes(), njobs))
     per, how = worker_memory(label)
     if want == 1:
         return 1, per
@@ -826,10 +887,35 @@ def _job_peak(base):
     process a worker keeps after the main process wrote to them or freed them (copy on write); the
     memory available on the node, re-read before every start, covers those. (The block sums of the
     delay track, which the main process writes throughout the pass, are shared memory: not copied,
-    and not mapped by the workers.)
+    and not mapped by the workers.) Nor is the shared memory this process maps itself: the ring of
+    the read-ahead is counted once, with the read-ahead (SlotFeed.memory; _ring_done).
     """
+    return max(0, max(G.get("ring_peak", 0), _peak_without_shared()) - base)
+
+
+def _peak_without_shared():
+    """Peak resident memory of this process (since _ring_done, if that was called) minus the
+    shared memory it maps now (bytes)."""
     import resource
-    return max(0, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - base)
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - _own_rss("RssShmem")
+
+
+def _ring_done(feed, i):
+    """
+    Worker: interval i of the read-ahead is converted. Its ring pages count in the peak resident
+    memory of this process, and may be unmapped before the job ends (SlotFeed.free, once the whole
+    pass is converted): then nothing tells at the end how much of the peak they were. So the peak
+    up to here is noted without them (G['ring_peak']), this process drops them (SlotFeed.done), and
+    the kernel's peak counter starts again. Where it cannot be reset the peak of the job includes
+    the ring: too large, which is safe.
+    """
+    G["ring_peak"] = max(G.get("ring_peak", 0), _peak_without_shared())
+    feed.done(i)
+    try:
+        with open("/proc/self/clear_refs", "w") as f:
+            f.write("5")
+    except OSError:
+        pass
 
 
 # resident memory of a pool worker before its first job (the pages of the main process it maps)
@@ -859,19 +945,21 @@ def _run_job(fun, idx, job, q):
 
 def _proc_own(pid, base):
     """Own memory of the running worker pid (bytes): its resident memory above base, what it
-    mapped of the main process when it was forked (_fork_base; as _job_peak); 0 if it has ended.
+    mapped of the main process when it was forked (_fork_base), without the shared memory (the ring
+    of the read-ahead; as _job_peak); 0 if it has ended.
     From /proc/<pid>/status, which is cheap to read (the private memory in
     /proc/<pid>/smaps_rollup takes about 0.1 s for a process of several GB, too slow for every
     running process before every start)."""
-    return max(0, _proc_rss(pid) - base)
+    return max(0, _proc_rss(pid) - base - _proc_rss(pid, "RssShmem"))
 
 
-def _proc_rss(pid):
-    """Resident memory of process pid in bytes (0 if it has ended)."""
+def _proc_rss(pid, field="VmRSS"):
+    """Resident memory (or another field of /proc/<pid>/status) of process pid in bytes (0 if it
+    has ended)."""
     try:
         with open(f"/proc/{pid}/status") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
+                if line.startswith(field + ":"):
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError):
         pass
@@ -933,14 +1021,18 @@ def read_interval(i, modelcolumn, **kw):
         cols = list(modelcolumn) if isinstance(modelcolumn, (list, tuple)) else [modelcolumn]
         raw = feed.take(i, c["datacolumn"], cols, c["weightcolumn"],
                         raw_reduced(kw.get("pdiff"), kw.get("fr", False)))
-    return read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], modelcolumn,
-                      c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], raw=raw,
-                      **kw)
+    try:
+        return read_slots(info, s0, min(s0 + solint, info.nslot), c["datacolumn"], modelcolumn,
+                          c["weightcolumn"], c["uvlmin"], c["uvlmax"], c["uvmmin"], c["uvmmax"], raw=raw,
+                          **kw)
+    finally:
+        if raw is not None:
+            _ring_done(feed, i)
 
 
-def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=None):
+def _scheduled_map(fun, jobs, label, nmax, expected, ordered):
     """
-    parallel_map for jobs of MEM_FRESH_BYTES or more: every job in its own forked process, at
+    parallel_map for jobs (pipeline.JobList) of MEM_FRESH_BYTES or more: every job in its own forked process, at
     most nmax at a time. The memory of a job is its own memory (_proc_own while it runs, _job_peak
     when it has finished), not the pages of this process that it shares after the fork; the growth
     of this process during the pool (e.g. the block sums of the delay track) counts once. A job is started only when (1) the
@@ -955,9 +1047,9 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
     stopped and run again later,
     with fewer jobs at a time. A job killed by the system (out of memory) is run again once, with
     fewer jobs at a time; a second kill is an error.
-    With a read-ahead (feed, a SlotFeed; needs: the solution intervals each job reads) a job is
-    started when its intervals have been read; the memory of the readers and of the read-ahead
-    counts as that of the running jobs.
+    With a read-ahead a job is started when its intervals have been read; the memory of the readers
+    and of the read-ahead counts as that of the running jobs. `jobs` decides which job can start
+    (several passes in one pool: pipeline.PassPipeline, whose results are yielded as they finish).
     """
     import queue
     c = G["c"]
@@ -969,36 +1061,37 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
     avail0, _ = _available_memory(maxmem)
     budget = None if avail0 is None else MEM_FRACTION * avail0  # for all running jobs together
     reserve = None if avail0 is None else (1 - MEM_FRACTION) * avail0
-    pending = list(range(len(jobs)))[::-1]  # pop() takes the first job
     running, order, done, killed, base = {}, [], {}, {}, {}
     own0 = _own_rss()
-    nout, most, limit = 0, 0, nmax
+    nout, most, limit, npassed = 0, 0, nmax, 0
+
+    def fits(extra):
+        """Whether `extra` bytes fit next to the running jobs."""
+        rss = [_proc_own(p.pid, base[i]) for i, p in running.items()]
+        # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
+        # memory of the running jobs; the memory available now covers other programs
+        if sum(max(expected, r) for r in rss) + extra + max(0, _own_rss() - own0) + jobs.feed_memory() > budget:
+            return False
+        avail, _ = _available_memory(maxmem)
+        growth = sum(max(0, expected - r) for r in rss)
+        return avail is None or avail - growth - extra >= reserve
+
     try:
-        if feed is not None:
-            feed.start(q, ctx)
-        while pending or running:
-            while pending and len(running) < limit:
-                if feed is not None and not feed.ready(needs[pending[-1]]):
+        jobs.start(q, ctx)
+        while jobs.left() or running:
+            jobs.open_feeds(lambda extra: budget is None or fits(extra))
+            while len(running) < limit:
+                idx = jobs.next()
+                if idx is None or (running and budget is not None and not fits(expected)):
                     break
-                if running and budget is not None:
-                    rss = [_proc_own(p.pid, base[i]) for i, p in running.items()]
-                    # the budget covers fixed limits (--max-memory-GB, SLURM), which do not see the
-                    # memory of the running jobs; the memory available now covers other programs
-                    if sum(max(expected, r) for r in rss) + expected + max(0, _own_rss() - own0) + (
-                            0 if feed is None else feed.memory()) > budget:
-                        break
-                    avail, _ = _available_memory(maxmem)
-                    growth = sum(max(0, expected - r) for r in rss)
-                    if avail is not None and avail - growth - expected < reserve:
-                        break
-                idx = pending.pop()
-                p = ctx.Process(target=_run_job, args=(fun, idx, jobs[idx], q))
+                job = jobs.take(idx)
+                p = ctx.Process(target=_run_job, args=(fun, idx, job, q))
                 base[idx] = _fork_base()
                 p.start()
                 running[idx] = p
                 order.append(idx)
                 most = max(most, len(running))
-            if feed is not None and feed.dead() and G.get("feed_active"):
+            if G.get("feed_active") and jobs.dead():
                 # the worker processes read the MS themselves from here on: their memory is that
                 # of a run without the read-ahead
                 G["feed_active"] = False
@@ -1006,8 +1099,9 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
             try:
                 msg = q.get(timeout=1.0)
             except queue.Empty:
-                if feed is not None:
-                    feed.check()
+                jobs.check()
+                if not running and jobs.stuck():
+                    raise RuntimeError(f"treeMF ({label}): jobs left that wait for a block that is not released")
                 for idx, p in list(running.items()):
                     if p.exitcode is None or p.exitcode == 0:
                         continue  # running, or finished with its result still on the way
@@ -1015,7 +1109,7 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                     order.remove(idx)
                     if p.exitcode == -9 and not killed.get(idx):
                         killed[idx] = True
-                        pending.append(idx)
+                        jobs.again(idx)
                         limit = max(1, len(running))
                         print(f"WARNING: memory ({label}): a process was killed by the system (out of "
                               f"memory); its job runs again later, at most {limit} at a time", flush=True)
@@ -1032,20 +1126,16 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                         p = running.pop(idx)
                         p.terminate()
                         p.join()
-                        pending.append(idx)
+                        jobs.again(idx)
                         limit = max(1, len(running))
                         print(f"WARNING: memory ({label}): {avail / 1e9:.1f} GB left; stopped a job to run it "
                               f"again later, at most {limit} at a time", flush=True)
                 continue
             if isinstance(msg[0], str):  # from the read-ahead
-                if msg[0] == "feed":
-                    feed.delivered(msg[1], msg[2])
-                else:
-                    feed.fail(msg[1])
+                jobs.feed_message(msg)
                 continue
             idx, ok, res, rss = msg
-            if feed is not None:
-                feed.release(needs[idx])
+            jobs.finished(idx)
             p = running.pop(idx)
             order.remove(idx)
             p.join()
@@ -1053,6 +1143,8 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
                 raise RuntimeError(f"treeMF worker ({label}, job {idx}) failed:\n{res}")
             peaks[key] = max(peaks.get(key, 0), rss)
             expected = int(1.1 * peaks[key])
+            if jobs.passes_done > npassed:  # a fewer-at-a-time limit holds for one pass
+                npassed, limit = jobs.passes_done, nmax
             if ordered:
                 done[idx] = res
                 while nout in done:
@@ -1064,8 +1156,7 @@ def _scheduled_map(fun, jobs, label, nmax, expected, ordered, feed=None, needs=N
         for p in running.values():
             p.terminate()
             p.join()
-        if feed is not None:
-            feed.close()
+        jobs.close()
         q.close()
     grown = _own_rss() - own0
     print(f"memory ({label}): peak {peaks.get(key, 0) / 1e9:.2f} GB per process (its own memory), at most "
@@ -1100,11 +1191,11 @@ def parallel_map(fun, jobs, label, ordered=False, chunksize=1, intervals=None):
         return
     close_ms()  # the worker and reader processes open the MS themselves
     if fresh:
-        nmax = max(1, min(G["c"]["nproc"], len(chunks)))
+        nmax = max(1, min(max_processes(), len(chunks)))
         G["feed"] = feed
         try:
-            for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], chunks, label, nmax, per,
-                                      ordered, feed, needs):
+            for out in _scheduled_map(lambda chunk: [fun(j) for j in chunk], JobList(chunks, feed, needs),
+                                      label, nmax, per, ordered):
                 yield from out
         finally:
             G["feed"] = None
@@ -1117,6 +1208,27 @@ def parallel_map(fun, jobs, label, ordered=False, chunksize=1, intervals=None):
             key = label.split(" (")[0]  # the same for every pass ("profiles (update 2)")
             peak[key] = max(peak.get(key, 0), rss)
             yield res
+
+
+def pipeline_map(fun, npass, intervals, block_of, label):
+    """
+    npass passes over the solution intervals in one pool, pipelined per block
+    (pipeline.PassPipeline; every job in its own process, as the memory allows: _scheduled_map).
+    Returns (pipe, results): pipe.open_block(p, b, state) releases pass p of block b, and the
+    generator results yields fun((feed, p, interval, state)) as the jobs finish; the blocks whose
+    last result it has just yielded can be released for the next pass before it is resumed. None
+    for jobs that are small enough for a pool of processes that solve several intervals each.
+    """
+    needs = [[i] for i in intervals]
+    pipe = PassPipeline(npass, intervals, block_of, lambda: make_feed(needs, label))
+    fed = pipe.feeds[0] is not None
+    G["feed_active"] = fed
+    if not fed and worker_memory(label)[0] < MEM_FRESH_BYTES:
+        return None
+    _, per = pool_size(len(intervals), label)
+    close_ms()  # the worker and reader processes open the MS themselves
+    nmax = max(1, min(max_processes(), npass * len(intervals)))
+    return pipe, _scheduled_map(fun, pipe, label, nmax, per, False)
 
 
 def as_bool(v):
@@ -1950,11 +2062,10 @@ def dd_problem(i, prev):
     for a in range(nant - 1, -1, -1):
         first[group_of[a]] = a
     sens_ant = np.zeros(nant)
-    for sl in slots:
+    power, power_bl = model_powers(slots, ndir)
+    for sl, m2 in zip(slots, power_bl):
         if sl is None:
             continue
-        m = sl["m"]
-        m2 = np.sum(np.abs(m) ** 2, axis=tuple(ax for ax in range(m.ndim) if ax != m.ndim - 2))
         g1, g2 = group_of[sl["a1"]], group_of[sl["a2"]]
         keep = g1 != g2
         for g, v in zip(np.concatenate([g1[keep], g2[keep]]), np.concatenate([m2[keep], m2[keep]])):
@@ -2002,7 +2113,7 @@ def dd_problem(i, prev):
                    fitter, fitter_sh, ref, make_prior, delayshare=dshare,
                    offsetshare=fitter_sh is not None and tm["offsetshare_used"], nsweep=tm["nsweep"],
                    T0=tm["T0"], delay_mu=dmu, delay_sig=dsig, use=terms.use if fr else None,
-                   pass_start=terms.pass_start if fr else None)
+                   pass_start=terms.pass_start if fr else None, power=power)
     s.fr_terms = terms
     return s
 
@@ -2826,6 +2937,169 @@ def fr_profile_update(results, block_of, brefs, Sb, t_start, p):
     return Sb, info
 
 
+def fr_slow_blocks():
+    """Slow-RM block of every interval (fr_slowblock minutes; a last block of less than half a
+    block joins the one before it), and the number of blocks."""
+    S, tm = G["S"], G["c"]["treemf"]
+    block_of = np.floor(np.arange(S["nint"]) * S["solint"] * S["info"].dt / (60 * tm["fr_slowblock"])).astype(int)
+    nblock = int(block_of.max()) + 1
+    if nblock > 1 and 2 * np.sum(block_of == nblock - 1) < np.sum(block_of == nblock - 2):
+        block_of[block_of == nblock - 1] = nblock - 2
+        nblock -= 1
+    return block_of, nblock
+
+
+def fr_block_start(results, members):
+    """Start value of the slow RM (nant) of the block with the intervals `members`, from the
+    results of the free pass (see fr_run)."""
+    S, tm = G["S"], G["c"]["treemf"]
+    nant = S["nant"]
+    Sb = np.zeros(nant)
+    refs = {i: results[i]["ref"] for i in members}
+    mem = [i for i in members if refs[i] >= 0]
+    if not mem:
+        return Sb
+    vals, cnt = np.unique([refs[i] for i in mem], return_counts=True)
+    ref = int(vals[np.argmax(cnt)])
+    s0, w0 = [], []
+    for i in mem:
+        if refs[i] != ref:
+            continue
+        r = results[i]
+        # several directions: the brightest one of the interval
+        d0 = int(r["order"][0]) if r["rm"].ndim == 3 else None
+        rm_i, tec_i, w_i = ((r["rm"], r["tec"], r["weight"]) if d0 is None else
+                            (r["rm"][..., d0], r["tec"][..., d0], r["weight"][..., d0]))
+        d0 = d0 or 0
+        s0.append(rm_i - np.nan_to_num(G["fr_kappa"][d0][i])[None, :] * tec_i
+                  - fr_keep(i, ref, d0)[None, :])
+        w0.append(w_i > 0)
+    s0, w0 = np.concatenate(s0), np.concatenate(w0)
+    for a in range(nant):
+        if a != ref and w0[:, a].any():
+            v = s0[w0[:, a], a]
+            Sb[a] = np.median(v)
+            if tm["fr_slowsigma"] is not None:
+                # shrink to term 2 by the prior and the uncertainty of the median (its scatter;
+                # the values of the sub-solutions of an interval are not independent)
+                nind = max(1, len(v) // max(1, S["nsub"]))
+                sm2 = (1.2533 * 1.4826 * np.median(np.abs(v - Sb[a]))) ** 2 / nind
+                Sb[a] *= tm["fr_slowsigma"] ** 2 / (tm["fr_slowsigma"] ** 2 + sm2)
+    return Sb
+
+
+def fr_slow_update(results, members, block_of, S_cur):
+    """
+    The slow RM per block after a tied pass, from the residual sums of the intervals `members`
+    (faraday.slow_rm_blocks, which adds them in time order), solved with S_cur (nblock, nant).
+    The blocks without an interval in `members` keep S_cur. Returns the slow RM and the reference
+    per block (-1: none).
+    """
+    S, tm = G["S"], G["c"]["treemf"]
+    nint, fitter = S["nint"], S["fitter"]
+    refs, sums, sig2s = np.full(nint, -1), [None] * nint, [1.0] * nint
+    for i in members:
+        refs[i], sums[i] = results[i]["ref"], results[i]["sums"]
+        sig2s[i] = float(np.mean(np.atleast_1d(results[i].get("sig2", 1.0))))
+    prec = 0.0 if tm["fr_slowsigma"] is None else tm["fr_slowsigma"] ** -2
+    return slow_rm_blocks(sums, block_of, refs, S["nant"], fitter.lam2, fitter.rmmax, fitter.rmstep,
+                          S_cur=S_cur, prec=prec, sig2=sig2s)
+
+
+def fr_update_report(p, Sb, S_old, t_start):
+    """Print the size of slow-RM update p; returns the largest change of the RR-LL phase (rad)."""
+    dS = np.abs(Sb - S_old)
+    dph = 2 * float(np.max(G["S"]["fitter"].lam2)) * float(dS.max())
+    print(f"  slow RM update {p}: change rms {np.sqrt(np.mean(dS ** 2)):.4f}, max {dS.max():.4f} rad/m^2 "
+          f"({dph:.3f} rad RR-LL phase at the lowest frequency) ({time.time() - t_start:.0f} s)",
+          flush=True)
+    return dph
+
+
+def fr_pipelined(nblock):
+    """
+    Whether the slow-RM blocks can go through the passes of fr=tied independently: several blocks,
+    and nothing between the passes that needs all of them: no profiles (fr_kappa=auto, tec3=auto),
+    no convergence test (fr_tol=0), no propagation between intervals and no warm start.
+    """
+    c = G["c"]
+    tm = c["treemf"]
+    return (nblock > 1 and tm["fr_tol"] <= 0 and not tm["fr_kappaauto"] and tm["tec3"] != "auto"
+            and not tm["propagate"] and not (tm["fr_warmstart"] and c["ndir"] == 1))
+
+
+def fr_pass_job(job):
+    """Worker of fr_run_pipelined: solve an interval with the state of its pass and block (set in
+    this process only). Returns (pass, interval, result)."""
+    feed, p, i, (mode, slow) = job
+    nint, nant = G["S"]["nint"], G["S"]["nant"]
+    G["feed"], G["fr_mode"], G["fr_p0"] = feed, mode, None
+    G["fr_S"] = None if slow is None else np.broadcast_to(slow, (nint, nant))
+    G["fr_kfac"] = None if slow is None else np.ones(nint)
+    (_, r), = solve_chunk([i])
+    return p, i, r
+
+
+def fr_run_pipelined(t_start, block_of, nblock):
+    """
+    The free pass and the fr_npass tied passes of fr_run with the slow-RM blocks independent of
+    each other (pipeline.PassPipeline): the slow RM of a block and the next pass over its intervals
+    follow as soon as its intervals have finished a pass. Every value is computed from the same
+    numbers in the same order as pass by pass. Returns the results of the last pass and the slow RM
+    (nblock, nant) of every tied pass, or None when the intervals are too small for one process
+    each (pipeline_map).
+    """
+    S = G["S"]
+    nint, nant, npass = S["nint"], S["nant"], G["c"]["treemf"]["fr_npass"]
+    out = pipeline_map(fr_pass_job, npass + 1, range(nint), block_of, "solve")
+    if out is None:
+        return None
+    pipe, finished = out
+    for b in range(nblock):
+        pipe.open_block(0, b, ("free", None))
+    labels = ["intervals (free RM)"] + [f"intervals (tied, pass {p})" for p in range(1, npass + 1)]
+    members = [np.flatnonzero(block_of == b) for b in range(nblock)]
+    results = [{} for _ in labels]
+    ndone, bdone = np.zeros(npass + 1, int), np.zeros((npass + 1, nblock), int)
+    hist = [np.zeros((nblock, nant)) for _ in range(npass)]  # hist[p - 1]: slow RM of tied pass p
+    for p, i, r in finished:
+        b = block_of[i]
+        results[p][i] = r
+        ndone[p] += 1
+        bdone[p, b] += 1
+        if ndone[p] % max(1, nint // 10) == 0 or ndone[p] == nint:
+            print(f"  {ndone[p]}/{nint} {labels[p]} done ({time.time() - t_start:.0f} s)", flush=True)
+        if p == npass:
+            continue
+        if bdone[p, b] == len(members[b]):
+            if p == 0:
+                hist[0][b] = fr_block_start(results[0], members[b])
+            else:
+                hist[p][b] = fr_slow_update(results[p], members[b], block_of, hist[p - 1])[0][b]
+            pipe.open_block(p + 1, b, ("tied", hist[p][b].copy()))
+            for k in members[b]:
+                del results[p][k]
+        if p > 0 and ndone[p] == nint:
+            fr_update_report(p, hist[p], hist[p - 1], t_start)
+    G["fr_mode"], G["fr_S"], G["fr_kfac"] = "tied", hist[-1][block_of], np.ones(nint)
+    return results[npass], hist
+
+
+def fr_tied_info(frinfo, hist, block_of, nblock, p, pinfo):
+    """Print the summary of the tied passes and add the slow RM and the kappa factors to frinfo."""
+    tm = G["c"]["treemf"]
+    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {p} tied passes; "
+          f"term 2 {tm['fr_term2']}, applied RM "
+          f"{tm['fr_applied'] if isinstance(tm['fr_applied'], str) else 'from h5parm'}")
+    frinfo.update(slow_rm_blocks=np.array(hist), slow_block_of=block_of, slow_rm=G["fr_S"],
+                  kappa_factor=G["fr_kfac"])
+    if pinfo:
+        frinfo["kappa_factor_blocks"] = np.array([q["kappa_factor"] for q in pinfo])
+        for k in ("profile", "kappa_profile", "c3_track"):
+            if k in pinfo[-1]:
+                frinfo[k] = pinfo[-1][k]
+
+
 def fr_run(t_start, frinfo):
     """
     Joint Faraday rotation fit over all intervals: one pass with a free RM per node; for fr=tied
@@ -2833,53 +3107,28 @@ def fr_run(t_start, frinfo):
     with several directions from the brightest direction of each interval; one slow RM for all
     directions) and fr_npass tied passes, the slow RM updated between them from the residual sums
     (faraday.slow_rm_blocks). The results are those of the last pass, with the slow RM it used.
+    With several slow-RM blocks and nothing that couples them, the blocks go through the passes
+    independently (fr_run_pipelined), with the same results.
     """
     c, S = G["c"], G["S"]
     tm, nint, nant = c["treemf"], S["nint"], S["nant"]
     ints = list(range(nint))
     G["fr_mode"], G["fr_S"] = "free", None
     tied = tm["fr"] == "tied"
+    if tied:
+        block_of, nblock = fr_slow_blocks()
+        if fr_pipelined(nblock):
+            out = fr_run_pipelined(t_start, block_of, nblock)
+            if out is not None:
+                results, hist = out
+                fr_tied_info(frinfo, hist, block_of, nblock, tm["fr_npass"], [])
+                return results
     results = run_intervals(ints, t_start, "intervals (free RM)" if tied else "intervals")
     if not tied:
         return results
-    block_of = np.floor(np.arange(nint) * S["solint"] * S["info"].dt / (60 * tm["fr_slowblock"])).astype(int)
-    nblock = int(block_of.max()) + 1
-    if nblock > 1 and 2 * np.sum(block_of == nblock - 1) < np.sum(block_of == nblock - 2):
-        # a last block of less than half a block joins the one before it
-        block_of[block_of == nblock - 1] = nblock - 2
-        nblock -= 1
-    refs = np.array([results[i]["ref"] for i in ints])
     Sb = np.zeros((nblock, nant))
     for b in range(nblock):
-        mem = [i for i in np.flatnonzero(block_of == b) if refs[i] >= 0]
-        if not mem:
-            continue
-        vals, cnt = np.unique(refs[mem], return_counts=True)
-        ref = int(vals[np.argmax(cnt)])
-        s0, w0 = [], []
-        for i in mem:
-            if refs[i] != ref:
-                continue
-            r = results[i]
-            # several directions: the brightest one of the interval
-            d0 = int(r["order"][0]) if r["rm"].ndim == 3 else None
-            rm_i, tec_i, w_i = ((r["rm"], r["tec"], r["weight"]) if d0 is None else
-                                (r["rm"][..., d0], r["tec"][..., d0], r["weight"][..., d0]))
-            d0 = d0 or 0
-            s0.append(rm_i - np.nan_to_num(G["fr_kappa"][d0][i])[None, :] * tec_i
-                      - fr_keep(i, ref, d0)[None, :])
-            w0.append(w_i > 0)
-        s0, w0 = np.concatenate(s0), np.concatenate(w0)
-        for a in range(nant):
-            if a != ref and w0[:, a].any():
-                v = s0[w0[:, a], a]
-                Sb[b, a] = np.median(v)
-                if tm["fr_slowsigma"] is not None:
-                    # shrink to term 2 by the prior and the uncertainty of the median (its scatter;
-                    # the values of the sub-solutions of an interval are not independent)
-                    nind = max(1, len(v) // max(1, S["nsub"]))
-                    sm2 = (1.2533 * 1.4826 * np.median(np.abs(v - Sb[b, a]))) ** 2 / nind
-                    Sb[b, a] *= tm["fr_slowsigma"] ** 2 / (tm["fr_slowsigma"] ** 2 + sm2)
+        Sb[b] = fr_block_start(results, np.flatnonzero(block_of == b))
     G["fr_S"] = Sb[block_of]
     hist = [Sb.copy()]
     G["fr_mode"] = "tied"
@@ -2888,7 +3137,6 @@ def fr_run(t_start, frinfo):
                               tm["fr_kappastep"])
     profiled = tm["fr_kappaauto"] or tm["tec3"] == "auto"
     pinfo = []
-    fitter = S["fitter"]
     warm = tm["fr_warmstart"] and c["ndir"] == 1
     for p in range(1, tm["fr_npass"] + 1):
         G["fr_p0"] = [results[i].get("params") for i in ints] if warm else None
@@ -2896,17 +3144,8 @@ def fr_run(t_start, frinfo):
         G["fr_p0"] = None
         if p == tm["fr_npass"]:
             break
-        refs = np.array([results[i]["ref"] for i in ints])
-        prec = 0.0 if tm["fr_slowsigma"] is None else tm["fr_slowsigma"] ** -2
-        sig2s = [float(np.mean(np.atleast_1d(results[i].get("sig2", 1.0)))) for i in ints]
-        Sb, bref = slow_rm_blocks([results[i]["sums"] for i in ints], block_of, refs, nant,
-                                  fitter.lam2, fitter.rmmax, fitter.rmstep, S_cur=hist[-1], prec=prec,
-                                  sig2=sig2s)
-        dS = np.abs(Sb - hist[-1])
-        dph = 2 * float(np.max(fitter.lam2)) * float(dS.max())
-        print(f"  slow RM update {p}: change rms {np.sqrt(np.mean(dS ** 2)):.4f}, max {dS.max():.4f} rad/m^2 "
-              f"({dph:.3f} rad RR-LL phase at the lowest frequency) ({time.time() - t_start:.0f} s)",
-              flush=True)
+        Sb, bref = fr_slow_update(results, ints, block_of, hist[-1])
+        dph = fr_update_report(p, Sb, hist[-1], t_start)
         conv = tm["fr_tol"] > 0 and dph < tm["fr_tol"]
         if profiled:
             kfac_old = G["fr_kfac"].copy()
@@ -2929,16 +3168,7 @@ def fr_run(t_start, frinfo):
             break
         hist.append(Sb.copy())
         G["fr_S"] = Sb[block_of]
-    print(f"fr=tied: {nblock} slow-RM blocks of {tm['fr_slowblock']:g} min, {p} tied passes; "
-          f"term 2 {tm['fr_term2']}, applied RM "
-          f"{tm['fr_applied'] if isinstance(tm['fr_applied'], str) else 'from h5parm'}")
-    frinfo.update(slow_rm_blocks=np.array(hist), slow_block_of=block_of, slow_rm=G["fr_S"],
-                  kappa_factor=G["fr_kfac"])
-    if pinfo:
-        frinfo["kappa_factor_blocks"] = np.array([q["kappa_factor"] for q in pinfo])
-        for k in ("profile", "kappa_profile", "c3_track"):
-            if k in pinfo[-1]:
-                frinfo[k] = pinfo[-1][k]
+    fr_tied_info(frinfo, hist, block_of, nblock, p, pinfo)
     return results
 
 
@@ -4313,6 +4543,9 @@ def main(argv=None):
     t_nb = time.time()
     print("refinement: " + (f"compiled (numba, {time.time() - t_nb:.1f} s)" if refine_compiled() else
                             "numpy (numba not available or TREEMF_NUMBA=0)"), flush=True)
+    t_nb = time.time()
+    print("sums over the visibilities: " + (f"compiled (numba, {time.time() - t_nb:.1f} s)" if bulk_kernels()
+                                            else "numpy (numba not available or TREEMF_NUMBA=0)"), flush=True)
     if tm["bandpass"] == "measure":
         G["bp"] = measure_bandpass(t_start)
     elif tm["bandpass"] != "none":

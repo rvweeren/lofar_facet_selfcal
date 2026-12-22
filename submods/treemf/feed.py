@@ -10,12 +10,12 @@ with a few GB of decoder memory per column in every worker.
 Here every column is read once, in row order, by its own reader process (the data, flags, weights
 and UVW by one more), a few intervals ahead of the solve. The readers write what msio.read_main and
 msio.read_model return into shared memory, a ring of `cap` intervals per reader, and the worker
-process of an interval takes its copy from there (SlotFeed.take) and gives it to msio.read_slots,
-which then computes the same numbers as from its own read.
+process of an interval gives its columns there (SlotFeed.take, not copied) to msio.read_slots,
+which then computes the same numbers as from its own read, and frees the ring slot (SlotFeed.done).
 
 The shared memory is anonymous (inherited by the forked readers and workers, no name in the file
 system): it goes when the processes end, however they end. A reader waits while the ring is full,
-i.e. until the workers have taken the oldest intervals, so the read-ahead holds at most `cap`
+i.e. until the workers have converted the oldest intervals, so the read-ahead holds at most `cap`
 intervals. If a reader fails the feed is marked dead and every take returns None: the workers then
 read the MS themselves.
 """
@@ -114,7 +114,7 @@ class SlotFeed:
                      for fl in self.fields]
         self.owner = _shared(np.int64, (self.nstream, self.cap))  # feed index held by a ring slot
         self.owner[:] = -1
-        self.taken = _shared(np.uint8, (max(self.n, 1),))  # 1: a worker has its copy
+        self.taken = _shared(np.uint8, (max(self.n, 1),))  # 1: converted by a worker (or not needed)
         self.flags = _shared(np.int64, (2,))  # stop, dead
         self.count = np.zeros(self.n, int)  # parent: readers that have delivered an interval
         self.readers, self.q, self.parent, self.warned = [], None, os.getpid(), False
@@ -122,10 +122,10 @@ class SlotFeed:
         self.nbytes = sum(a.nbytes for r in self.ring for a in r.values())
 
     # ---- parent ----
-    def start(self, q, ctx):
+    def start(self, q, ctx, tag=0):
         """Start the readers; they report every interval they have written on q as
-        ('feed', stream, index), and a failure as ('feederror', text)."""
-        self.q = q
+        ('feed', stream, index, tag), and a failure as ('feederror', text, tag)."""
+        self.q, self.tag = q, tag
         for k in range(self.nstream):
             p = ctx.Process(target=self._read, args=(k,), daemon=True)
             p.start()
@@ -150,6 +150,14 @@ class SlotFeed:
 
     def dead(self):
         return bool(self.flags[1])
+
+    def reading(self):
+        """Whether the readers have still to deliver intervals."""
+        return not self.flags[1] and bool(np.any(self.count < self.nstream))
+
+    def all_taken(self):
+        """Whether the ring is not needed any more: every interval has been taken or released."""
+        return bool(np.all(self.taken[:self.n]))
 
     def fail(self, text):
         """Mark the feed dead (a reader failed); the warning is printed once."""
@@ -195,13 +203,33 @@ class SlotFeed:
                 p.join()
         self.readers = []
 
+    def free(self):
+        """
+        close, and give the memory of the ring back to the system at once: the worker processes
+        that run have inherited its mapping, which would otherwise keep it until the last of them
+        ends. Only when no worker can still copy from the ring.
+        """
+        self.close()
+        self._advise("MADV_REMOVE")  # not supported: the memory goes with the last process
+
+    def _advise(self, advice):
+        """madvise on the whole ring; nothing where the system does not support it."""
+        for r in self.ring:
+            for a in r.values():
+                while isinstance(a, np.ndarray):
+                    a = a.base
+                try:
+                    getattr(a, "obj", a).madvise(getattr(mmap, advice))
+                except (AttributeError, OSError, ValueError):
+                    pass
+
     # ---- reader process ----
     def _read(self, k):
         try:
             t = table(self.info.ms, ack=False)
             lo = 0
             for j in range(self.n):
-                while True:  # room in the ring: all intervals up to j - cap have been taken
+                while True:  # room in the ring: all intervals up to j - cap are done
                     while lo < self.n and self.taken[lo]:
                         lo += 1
                     if j < lo + self.cap:
@@ -228,21 +256,31 @@ class SlotFeed:
                         self.ring[k][name][s, :nr] = x
                     del raw
                 self.owner[k, s] = j
-                self.q.put(("feed", k, j))
+                self.q.put(("feed", k, j, self.tag))
             t.close()
         except BaseException:
             self.flags[1] = 1
             try:
-                self.q.put(("feederror", traceback.format_exc()))
+                self.q.put(("feederror", traceback.format_exc(), self.tag))
             except Exception:
                 pass
 
     # ---- worker process ----
+    def done(self, i):
+        """The worker has converted the columns of interval i that take returned: its ring slot is
+        free, and the arrays of take must not be used any more. The pages of the ring are
+        dropped from this process (not from the ring, which the other processes still use)."""
+        self._advise("MADV_DONTNEED")
+        j = self.index.get(i)
+        if j is not None:
+            self.taken[j] = 1
+
     def take(self, i, datacolumn, modelcolumns, weightcolumn, reduce):
         """
-        The columns of solution interval i as msio.read_raw returns them (a copy), or None when
+        The columns of solution interval i as msio.read_raw returns them, or None when
         the feed does not hold them: other columns, an interval that is not part of the pass or
-        that was taken before (a job that runs again), or a dead feed.
+        that is done already (a job that runs again), or a dead feed. The arrays are views of the
+        ring, not to be written to; they stay valid until done(i).
         """
         j = self.index.get(i)
         if (j is None or self.flags[1] or self.taken[j] or reduce != self.reduce
@@ -255,11 +293,9 @@ class SlotFeed:
             return None
         if np.any(self.owner[:, s] != j):
             return None
-        parts = [{name: np.array(self.ring[k][name][s, :nr]) for name, _, _ in self.fields[k]}
+        # the reader does not overwrite slot s before taken[j] is set (done)
+        parts = [{name: self.ring[k][name][s, :nr] for name, _, _ in self.fields[k]}
                  for k in range(self.nstream)]
-        if np.any(self.owner[:, s] != j) or self.taken[j]:
-            return None  # overwritten meanwhile (cannot happen while taken[j] is 0)
-        self.taken[j] = 1
         raw = parts[0]
         raw["models"] = parts[1:]
         return raw

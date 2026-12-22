@@ -102,6 +102,22 @@ class TestBandpass(unittest.TestCase):
         gfit, _ = measure(slots, nu, g.shape[1])
         self.check(gfit, g, 0.05, 0.05, weak=0)
 
+    def test_single_precision_model(self):
+        """The template does not depend on the scale of the weights, also with a complex64 model (the
+        form in which msio stores the model visibilities) whose P^4 is beyond single precision."""
+        for nhand, ndir in ((2, 3), (1, 3), (2, 1), (1, 1)):
+            slots, nu, g = simulate(seed=11, nhand=nhand, ndir=ndir, nslot=10)
+            for sl in slots:
+                sl["d"], sl["m"] = sl["d"].astype(np.complex64), sl["m"].astype(np.complex64)
+            ref, _ = measure([dict(sl, m=sl["m"].astype(complex)) for sl in slots], nu, g.shape[1])
+            for scale in (1.0, 2.0 ** -20, 2.0 ** 20):  # of d and m: a power of 2 is exact
+                scaled = [dict(sl, d=sl["d"] * np.float32(scale), m=sl["m"] * np.float32(scale))
+                          for sl in slots]
+                self.assertEqual(scaled[0]["m"].dtype, np.complex64)
+                with self.subTest(nhand=nhand, ndir=ndir, scale=scale):
+                    gfit, _ = measure(scaled, nu, g.shape[1])
+                    np.testing.assert_allclose(gfit, ref, rtol=1e-6)
+
     def test_apply(self):
         slots, nu, g = simulate(seed=9, nslot=2)
         m0 = slots[0]["m"].copy()

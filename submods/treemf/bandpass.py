@@ -79,8 +79,12 @@ def add_slots(acc, slots, lay):
         if sl is None or len(sl["a1"]) == 0:
             continue
         d, m = sl["d"], sl["m"]
+        # in double precision whatever the dtype of m: P^4 has the 8th power of |m|, which leaves
+        # the range of single precision for a bright model with large weights (or very small ones)
         if m.ndim == d.ndim + 1:
-            m = m.sum(axis=0)
+            m = m.sum(axis=0, dtype=complex)
+        elif m.dtype != complex:
+            m = m.astype(complex)
         if d.ndim == 2:
             d, m = d[None], m[None]
         d, m = d[..., :nuse], m[..., :nuse]

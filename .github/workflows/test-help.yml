@@ -232,6 +232,26 @@ jobs:
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
           python -m unittest discover -s .github/scripts -p test_treemf_clockmodel.py
 
+      - name: Test treeMF compiled fit kernels
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_kernels.py
+
+      - name: Test treeMF compiled sums over the visibilities
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_bulk.py
+
+      - name: Test treeMF overlapping solve passes
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_pipeline.py
+
+      - name: Test treeMF isolated slots
+        run: |
+          singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \
+          python -m unittest discover -s .github/scripts -p test_treemf_isolate.py
+
       - name: Test merging of rotationmeasure solutions and full-Jones facet solutions
         run: |
           singularity exec --bind "$(pwd):/repo" --pwd /repo "$FLOCS_IMAGE" \

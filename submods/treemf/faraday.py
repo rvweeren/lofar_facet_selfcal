@@ -29,8 +29,8 @@ from collections import OrderedDict
 
 import numpy as np
 from submods.treemf.fitter import (C_LIGHT, K_TEC, FftFitter, TecKernel, _coh, _synth, basis,
-                                   best_local, bound_refine, fit_rows, fit_store, grid_kernel,
-                                   refine_batch, soft_weights, top_rows)
+                                   best_local, best_refined, fit_rows, fit_store, grid_kernel,
+                                   refine_batch, refine_compiled, soft_weights, top_rows)
 
 KAPPA_PER_NT = -2.62e-6  # RM (rad/m^2) per slant TECU and nT of B parallel (spinifex sign)
 
@@ -111,6 +111,10 @@ def refine(J, y, w, p0, pen=None, free=None, iters=50):
     return refine_batch(J, y, w, [p0], pen, free, iters)[0]
 
 
+# Memory for the per-antenna arrays kept between the fits of a FrFitter (_cached) (MB)
+ARRAY_CACHE_MB = 64.0
+
+
 class FrFitter(FftFitter):
     """
     FftFitter on RR and LL (see the module docstring): parameter rows (a, b, c, r), gains of shape
@@ -143,6 +147,7 @@ class FrFitter(FftFitter):
         self.rmstep = float(rmstep) if rmstep else (min(0.002, 0.1 / span) if span > 0 else 0.002)
         self.eta, self.rmc = None, None
         self.kern = OrderedDict()
+        self._arrays = {}
         self.live = {0.0}
         self.kmax = max(4, int(kernel_mb * 2 ** 20 / (2 * self.E64.size * 8)))
         self.set_mode(mode)
@@ -215,6 +220,17 @@ class FrFitter(FftFitter):
         self.kern[e] = k
         return k
 
+    def _cached(self, key, make):
+        """The tuple of arrays make() for key (everything they depend on), kept for the next call.
+        The sweeps fit the same antennas over and over with the same tie, centres and offsets."""
+        v = self._arrays.get(key)
+        if v is None:
+            v = make()
+            if (len(self._arrays) + 1) * sum(q.nbytes for q in v) > ARRAY_CACHE_MB * 2 ** 20:
+                self._arrays.clear()
+            self._arrays[key] = v
+        return v
+
     def coherence2(self, zR, zL, a, single=False, rows=None):
         """F[i, k]: coherence of both polarisations over the (TEC, delay) grid (single: as the
         single-precision product itself, complex64), for the grid rows `rows` (None: all)."""
@@ -257,11 +273,18 @@ class FrFitter(FftFitter):
 
     def _demod(self, z, a, rm=0.0):
         """z (2, nblk) in the frame of the window centre, the fixed offset and the polarisation
-        phase theta = (rmcentre + rm) lambda^2: (z_R, z_L, theta, cs, b0)."""
-        cs, b0 = self.shift(a), self.offset_of(a)
-        th = (self.rmc_of(a) + rm) * self.lam2
-        com = np.exp(-1j * (cs * self.x + b0)) if (cs or b0) else 1.0
-        return z[0] * com * np.exp(-1j * th), z[1] * com * np.exp(1j * th), th, cs, b0
+        phase theta = (rmcentre + rm) lambda^2: (z in that frame, theta, cs, b0)."""
+        cs, b0, r = self.shift(a), self.offset_of(a), self.rmc_of(a) + rm
+
+        def turn():
+            th = r * self.lam2
+            pol = np.stack([np.exp(-1j * th), np.exp(1j * th)])
+            return (np.exp(-1j * (cs * self.x + b0)), pol) if (cs or b0) else (pol,)
+
+        # with a free RM (rm) the turn is another one at each call
+        for f in turn() if rm else self._cached(("turn", cs, b0, r), turn):
+            z = z * f
+        return z, r * self.lam2, cs, b0
 
     def rm_start(self, z, a):
         """Free RM of a node (relative to its centre) from the model-free phase difference of its
@@ -277,32 +300,37 @@ class FrFitter(FftFitter):
         """Posterior-mean gains (2, nblk) of a node (fitter.meanfield_update for both
         polarisations; in mode 'free' at the RM of rm_start)."""
         rm = self.rm_start(z, a) if self.mode == "free" else 0.0
-        zR, zL, th, cs, b0 = self._demod(z, a, rm)
+        zd, th, cs, b0 = self._demod(z, a, rm)
         lp = None if prior is None else prior.lp(a, self.tecs, self.taus, self.centre_of(a))
-        rows, Wc = soft_weights(st, np.stack([zR, zL]), sig2 * T, lp, self._key(a, cs, b0, prior),
-                                lambda r: self.coherence2(zR, zL, a, True, r), len(self.a),
+        rows, Wc = soft_weights(st, zd, sig2 * T, lp, self._key(a, cs, b0, prior),
+                                lambda r: self.coherence2(zd[0], zd[1], a, True, r), len(self.a),
                                 None if self.fit_offset else self.cks)
         hR, hL = self.synth2(Wc, a, rows)
         com = np.exp(1j * (cs * self.x + b0)) if (cs or b0) else 1.0
         return np.stack([hR * np.exp(1j * th), hL * np.exp(-1j * th)]) * com
 
     def _design(self, a, with_rm):
-        bR, bL = self.basis2(a)
-        X = np.concatenate([self.x, self.x])
-        cols = [np.concatenate([bR, bL]), np.ones_like(X), X]
-        if with_rm:
-            cols.append(np.concatenate([self.lam2, -self.lam2]))
-        return np.column_stack(cols)
+        """The design matrix J (2 nblk, 3 or 4) of (a, b, c), or with_rm (a, b, c, r), for antenna a
+        (the RR blocks, then the LL blocks), and its transpose, both C-contiguous."""
+        def make():
+            bR, bL = self.basis2(a)
+            X = np.concatenate([self.x, self.x])
+            cols = [np.concatenate([bR, bL]), np.ones_like(X), X]
+            if with_rm:
+                cols.append(np.concatenate([self.lam2, -self.lam2]))
+            return np.column_stack(cols), np.stack(cols)
+
+        return self._cached(("design", self.eta_of(a), self.eps3, with_rm), make)
 
     def _fit3(self, z, a, rm, prior, st=None):
         """Best (a, b, c) with the polarisation phase (rmcentre + rm) lambda^2 fixed: the global
         search over the (TEC, delay) grid and refinement of the best candidates, as
         FftFitter.fit."""
-        zR, zL, th, cs, b0 = self._demod(z, a, rm)
-        zd, key, rows = np.stack([zR, zL]), self._key(a, cs, b0, prior), None
+        zd, _, cs, b0 = self._demod(z, a, rm)
+        key, rows = self._key(a, cs, b0, prior), None
         if st is not None:
             rows = fit_rows(st, zd, key, self.topk)
-        F = self.coherence2(zR, zL, a, True, rows)
+        F = self.coherence2(zd[0], zd[1], a, True, rows)
         S = np.abs(F) if self.fit_offset else np.real(F * np.exp(-1j * self.cks)[None, :])
         pen = None
         if prior is not None:
@@ -313,23 +341,15 @@ class FrFitter(FftFitter):
         sbest = S.max(axis=1).astype(float)
         if st is not None and rows is None:
             fit_store(st, zd, sbest, key, self.topk)
-        J = self._design(a, False)
-        y = np.concatenate([np.angle(zR), np.angle(zL)])
-        w = np.concatenate([np.abs(zR), np.abs(zL)])
         starts = []
         for i in top_rows(sbest, self.topk):
             k = int(np.argmax(S[i]))
             c = self.cks[k]
             starts.append([self.a[i if rows is None else rows[i]],
                            np.angle(complex(F[i, k])) - c if self.fit_offset else 0.0, c])
-        best, bc = None, np.inf
-        refined = refine_batch(J, y, w, starts, pen, self.free)
-        for p in bound_refine(J, y, w, starts, refined, pen, self.free, self.a_bound, self.c_bound):
-            cost = -np.sum(w * np.cos(y - J @ p))
-            if pen is not None:
-                cost += 0.5 * np.sum(pen[1] * (p - pen[0]) ** 2)
-            if cost < bc:
-                best, bc = p, cost
+        J, JT = self._design(a, False)
+        best = best_refined(J, JT, np.angle(zd).ravel(), np.abs(zd).ravel(), starts, pen, self.free,
+                            self.a_bound, self.c_bound)
         best[2] += cs
         best[1] += b0
         return best
@@ -358,10 +378,9 @@ class FrFitter(FftFitter):
             rm = rm_grid_fit(z[0] * np.conj(g[0]), z[1] * np.conj(g[1]), self.lam2, self.rmmax,
                              self.rmstep, r0=rm)
         # (a, b, c, r) together, in the frame of the window centre and the fixed offset
-        zR, zL, th, cs, b0 = self._demod(z, a, 0.0)
-        J = self._design(a, True)
-        y = np.concatenate([np.angle(zR), np.angle(zL)])
-        w = np.concatenate([np.abs(zR), np.abs(zL)])
+        zd, _, cs, b0 = self._demod(z, a, 0.0)
+        J, _ = self._design(a, True)
+        y, w = np.angle(zd).ravel(), np.abs(zd).ravel()
         pen = None
         if prior is not None:
             pen = prior.penalty(a)
@@ -382,10 +401,9 @@ class FrFitter(FftFitter):
         if not np.any(np.abs(z) > 0):
             return None
         tied = self.mode == "tied"
-        zR, zL, th, cs, b0 = self._demod(z, a, 0.0)
-        J = self._design(a, not tied)
-        y = np.concatenate([np.angle(zR), np.angle(zL)])
-        w = np.concatenate([np.abs(zR), np.abs(zL)])
+        zd, _, cs, b0 = self._demod(z, a, 0.0)
+        J, _ = self._design(a, not tied)
+        y, w = np.angle(zd).ravel(), np.abs(zd).ravel()
         pen = None
         if prior is not None:
             pen = prior.penalty(a)
@@ -421,7 +439,14 @@ class FrFitter(FftFitter):
 
     def gains(self, params, ants=None):
         """Unit-modulus gains (nrow, 2, nblk) of parameter rows (a, b, c, r) for antennas ants."""
-        return np.exp(1j * self.phase(params, self.nu, ants))
+        nbm = refine_compiled()
+        if not nbm:
+            return np.exp(1j * self.phase(params, self.nu, ants))
+        P, e, rc = self._rows(params, ants)
+        out = np.empty((len(P),) + self.gshape, complex)
+        B, x2 = self._cached(("basis", self.eps3), lambda: (basis(self.x, 1, self.eps3), self.x ** 2))
+        nbm.pol_gains(np.ascontiguousarray(P), e, rc + P[:, 3], B, self.x, x2, self.lam2, out)
+        return out
 
     def physical(self, params):
         """(a, b, c, ...) rows -> TEC [TECU], offset [rad], delay [s]."""

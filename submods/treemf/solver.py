@@ -13,9 +13,40 @@ so the model is fitted to all of the node's data at once.
 
 Ported from the DP3 delay-fitter investigation (harness.tree_meanfield and friends).
 """
+import os
+
 import numpy as np
 
 from submods.treemf.fitter import meanfield_update, wrap
+
+# the compiled kernels (bulk_nb, with numba), or False: numba not installed, switched off with
+# TREEMF_NUMBA=0, or a kernel that does not compile (warned once); None: not tried yet
+_BULK = None
+
+
+def bulk_kernels():
+    """The module bulk_nb with its kernels compiled (on the first call, or loaded from numba's
+    cache), or None when the numpy code is to be used."""
+    global _BULK
+    if _BULK is None:
+        _BULK = False
+        if os.environ.get("TREEMF_NUMBA", "1") != "0":
+            try:
+                from submods.treemf import bulk_nb
+                bulk_nb.warm_up()
+                _BULK = bulk_nb
+            except ImportError:
+                pass
+            except Exception as e:  # numba present but a kernel does not compile or run
+                print(f"WARNING: treeMF compiled kernels not used ({type(e).__name__}: {e}); "
+                      "using the numpy code", flush=True)
+    return _BULK or None
+
+
+def wide(m, pol=True):
+    """m in complex128 (pol False: as it is). The RR/LL model visibilities are stored as complex64;
+    the sums over them are formed in double precision."""
+    return m.astype(complex) if pol and m.dtype != complex else m
 
 
 def _layout(nant, solint, nsub, factors, group_of):
@@ -35,21 +66,20 @@ def _layout(nant, solint, nsub, factors, group_of):
 
 
 def _slot_terms(sl, blocks):
-    """Per-baseline terms of a slot on the channel blocks: y = d conj(m) summed per block ((nbl,
-    nblk), or (nbl, 2, nblk) with the RR and LL axis) and m2 = |m|^2 summed per block (and over the
-    hands), (nbl, nblk). Blocks of one channel each need no sum."""
-    d, m = sl["d"], sl["m"]
-    single = len(blocks) == d.shape[-1]
-    if d.ndim == 3:
-        y = d * np.conj(m)
-        y = np.moveaxis(y if single else np.add.reduceat(y, blocks, axis=2), 0, 1)
-        m2 = np.sum(np.abs(m) ** 2, axis=0)
-        return y, (m2 if single else np.add.reduceat(m2, blocks, axis=1))
-    y = d * np.conj(m)
-    m2 = np.abs(m) ** 2
-    if single:
-        return y, m2
-    return np.add.reduceat(y, blocks, axis=1), np.add.reduceat(m2, blocks, axis=1)
+    """Per-baseline terms of a slot on the channel blocks: y = d conj(m) summed per block, (nbl,
+    nblk), or (nbl, 2, nblk) with the RR and LL axis. Blocks of one channel each need no sum."""
+    d = sl["d"]
+    y = d * np.conj(wide(sl["m"], d.ndim == 3))
+    if len(blocks) < d.shape[-1]:
+        y = np.add.reduceat(y, blocks, axis=-1)
+    return np.moveaxis(y, 0, 1) if d.ndim == 3 else y
+
+
+def _slot_power(sl, blocks):
+    """|m|^2 of a slot summed per channel block (and over the hands), (nbl, nblk)."""
+    m = sl["m"]
+    m2 = np.sum(np.abs(wide(m)) ** 2, axis=0) if m.ndim == 3 else np.abs(m) ** 2
+    return m2 if len(blocks) == m.shape[-1] else np.add.reduceat(m2, blocks, axis=1)
 
 
 def _add_rows(acc, ids, vals):
@@ -69,46 +99,53 @@ def _add_rows(acc, ids, vals):
         acc[ids[sel]] += vals[sel]
 
 
-def build_nodes_collapsed(slots, nant, solint, nsub, factors, group_of, blocks, absw=False):
+def collapsed_layout(slots, nant, solint, nsub, factors, group_of, blocks):
     """
-    As build_nodes, but each node holds only its terms summed per partner node (Yc, pc; see
-    _collapse) and the model power summed the same way, without the terms per (slot, antenna)
-    (Y, pidx): for the sweeps, which need only the coherent sums (_z). The sums are formed slot by
-    slot in the order build_nodes collects the terms (equal to build_nodes' Yc up to rounding).
-    absw: also Ya, the sums of |Y| (over the hands too) per partner node, (len(pc), nblk), for the
-    curvature weights of the slow-RM update (fr_slow_sums).
+    What build_nodes_collapsed needs besides the sums themselves, from the model and the antennas
+    only (it does not depend on the data d): the same for every build of one direction.
+
+    Returns
+    -------
+    dict
+        node_of; npair: number of (node, partner node) pairs with a baseline, the rows of the sums;
+        start: first row of each node; nodes: per node ant, members, first (its first flat index),
+        pc, sens, nblk, link (see build_nodes); per slot (None without data) n1, n2: the nodes of
+        the two antennas of each baseline, and rows = (id1, id2): the rows its terms go to (-1
+        within a node); unique: no row gets two baselines of one slot; pol: slots with the RR/LL axis.
     """
     node_of, ant_of = _layout(nant, solint, nsub, factors, group_of)
     nn = node_of.max() + 1
     flat = node_of.ravel()
     pid = -np.ones((nn, nn), int)  # (node, partner node) -> row of the sums
     pol, nblk = False, len(blocks)
+    n12 = []
     for t, sl in enumerate(slots):
         if sl is None:
+            n12.append(None)
             continue
         n1, n2 = node_of[t, sl["a1"]], node_of[t, sl["a2"]]
+        n12.append((n1, n2))
         keep = n1 != n2
         pid[n1[keep], n2[keep]] = 0
         pid[n2[keep], n1[keep]] = 0
         pol = pol or sl["d"].ndim == 3
     pairs = np.argwhere(pid == 0)  # sorted by node, then partner node
     pid[pairs[:, 0], pairs[:, 1]] = np.arange(len(pairs))
-    Yc = np.zeros((len(pairs), 2, nblk) if pol else (len(pairs), nblk), complex)
     M2c = np.zeros((len(pairs), nblk))
-    Ya = np.zeros((len(pairs), nblk)) if absw else None
+    rows, unique = [], True
     for t, sl in enumerate(slots):
         if sl is None:
+            rows.append(None)
             continue
-        y, m2 = _slot_terms(sl, blocks)
-        n1, n2 = node_of[t, sl["a1"]], node_of[t, sl["a2"]]
+        n1, n2 = n12[t]
         keep = n1 != n2
-        yk, mk = y[keep], m2[keep]
-        ak = (np.abs(yk).sum(axis=1) if yk.ndim == 3 else np.abs(yk)) if absw else None
-        for ids, vals in ((pid[n1[keep], n2[keep]], yk), (pid[n2[keep], n1[keep]], np.conj(yk))):
-            _add_rows(Yc, ids, vals)
-            _add_rows(M2c, ids, mk)
-            if absw:
-                _add_rows(Ya, ids, ak)
+        id1, id2 = np.where(keep, pid[n1, n2], -1), np.where(keep, pid[n2, n1], -1)
+        rows.append((id1, id2))
+        ids = np.concatenate([id1[keep], id2[keep]])
+        unique = unique and len(np.unique(ids)) == len(ids)
+        mk = _slot_power(sl, blocks)[keep]
+        _add_rows(M2c, id1[keep], mk)
+        _add_rows(M2c, id2[keep], mk)
     # one flat index per node (its gains are the same for all its members)
     rep = np.zeros(nn, int)
     for k in range(nn):
@@ -119,12 +156,76 @@ def build_nodes_collapsed(slots, nant, solint, nsub, factors, group_of, blocks, 
         sl_ = slice(start[k], start[k + 1])
         part = pairs[sl_, 1]
         m2k = M2c[sl_]
-        nodes.append(dict(ant=ant_of[k], members=np.flatnonzero(flat == k), Yc=Yc[sl_],
+        nodes.append(dict(ant=ant_of[k], members=np.flatnonzero(flat == k), first=rep[k:k + 1],
                           pc=rep[part], sens=float(m2k.sum()), nblk=int(np.sum(m2k.sum(axis=0) > 0)),
                           link=part[m2k.sum(axis=1) > 0]))
-        if absw:
+    return dict(node_of=node_of, npair=len(pairs), start=start, nodes=nodes, n12=n12, rows=rows,
+                unique=unique, pol=pol)
+
+
+def build_nodes_collapsed(slots, nant, solint, nsub, factors, group_of, blocks, absw=False,
+                          layout=None):
+    """
+    As build_nodes, but each node holds only its terms summed per partner node (Yc, pc; see
+    _collapse), without the terms per (slot, antenna) (Y, pidx): for the sweeps, which need only
+    the coherent sums (_z). The sums are formed slot by slot in the order build_nodes collects the
+    terms (equal to build_nodes' Yc up to rounding).
+    absw: also Ya, the sums of |Y| (over the hands too) per partner node, (len(pc), nblk), for the
+    curvature weights of the slow-RM update (fr_slow_sums).
+    layout: collapsed_layout of the same model (default: made here).
+    """
+    lay = layout or collapsed_layout(slots, nant, solint, nsub, factors, group_of, blocks)
+    nblk = len(blocks)
+    Yc = np.zeros((lay["npair"], 2, nblk) if lay["pol"] else (lay["npair"], nblk), complex)
+    Ya = np.zeros((lay["npair"], nblk)) if absw else None
+    for sl, ids12 in zip(slots, lay["rows"]):
+        if sl is None:
+            continue
+        keep = ids12[0] >= 0
+        yk = _slot_terms(sl, blocks)[keep]
+        ak = (np.abs(yk).sum(axis=1) if yk.ndim == 3 else np.abs(yk)) if absw else None
+        for ids, vals in ((ids12[0][keep], yk), (ids12[1][keep], np.conj(yk))):
+            _add_rows(Yc, ids, vals)
+            if absw:
+                _add_rows(Ya, ids, ak)
+    return collapsed_problem(lay, Yc, Ya)
+
+
+# compiled sums (build_nodes_compiled): baselines taken together through all slots, so that their
+# rows of the sums (20 kB per baseline, row and 648 channels) stay in the cache of the core
+BUILD_CHUNK = 8
+
+
+def build_nodes_compiled(kern, slots, d, resid, gains, lay, absw=False):
+    """
+    build_nodes_collapsed for direction d of several-direction slots with the RR/LL axis and one
+    channel per block, with the compiled kernels (kern, bulk_kernels), against the residual of the
+    other directions: resid (2, nbl, nchan) per slot is the residual of all directions, to which the
+    model visibilities of direction d are added back from its gains per node (gains; None: not
+    solved yet). lay: collapsed_layout with unique rows. The same numbers as the numpy version.
+    """
+    nch = next(r.shape[-1] for r in resid if r is not None)
+    Yc = np.zeros((lay["npair"], 2, nch), complex)
+    Ya = np.zeros((lay["npair"] if absw else 0, nch))
+    g = np.zeros((1, 2, nch), complex) if gains is None else gains
+    todo = [(r, np.ascontiguousarray(sl["m"][d]), *n12, *ids) for r, sl, n12, ids in
+            zip(resid, slots, lay["n12"], lay["rows"]) if r is not None]
+    for b0 in range(0, max(len(it[2]) for it in todo), BUILD_CHUNK):
+        for r, m, n1, n2, id1, id2 in todo:
+            kern.add_sums(r, m, g, gains is not None, n1, n2, id1, id2, b0,
+                          min(b0 + BUILD_CHUNK, len(n1)), Yc, Ya)
+    return collapsed_problem(lay, Yc, Ya if absw else None)
+
+
+def collapsed_problem(lay, Yc, Ya=None):
+    """The node problem (as build_nodes returns it) from a collapsed_layout and its sums."""
+    nodes = []
+    for k, nd in enumerate(lay["nodes"]):
+        sl_ = slice(lay["start"][k], lay["start"][k + 1])
+        nodes.append(dict(nd, Yc=Yc[sl_]))
+        if Ya is not None:
             nodes[-1]["Ya"] = Ya[sl_]
-    return dict(nodes=nodes, node_of=node_of, nflat=solint * nant)
+    return dict(nodes=nodes, node_of=lay["node_of"], nflat=lay["node_of"].size)
 
 
 def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
@@ -281,6 +382,17 @@ NOISE_BLOCK = 8         # noise_var_scaled: channels per block with a fitted com
 NOISE_MIN_DOF = 100     # noise_var_scaled: fewest residual degrees of freedom for an estimate
 
 
+def _model_sum(sl):
+    """The model of a slot, shaped as its data: summed over the directions when it has that axis."""
+    m, pol = sl["m"], sl["d"].ndim == 3
+    if m.ndim == sl["d"].ndim:
+        return m
+    tot = np.array(wide(m[0], pol))
+    for md in m[1:]:
+        tot += md
+    return tot
+
+
 def noise_var_scaled(slots, mvis=None):
     """
     sigma^2 per real/imag component of the whitened data d from its residual against model
@@ -292,13 +404,12 @@ def noise_var_scaled(slots, mvis=None):
     units), and a gain that changes nearly linearly over a block (phase offset, delay, TEC; the
     bandpass) does not enter it. Source structure is taken out by the model, as far as the model
     is right.
-    mvis: per slot the model visibilities, shaped as d (default: the slot's m, summed over the
+    mvis: per slot (any iterable) the model visibilities, shaped as d (default: the slot's m, summed over the
     directions when m has a direction axis). Falls back to noise_var with fewer than
     NOISE_MIN_DOF degrees of freedom.
     """
     if mvis is None:
-        mvis = [None if sl is None else (sl["m"] if sl["m"].ndim == sl["d"].ndim
-                                         else sl["m"].sum(axis=0)) for sl in slots]
+        mvis = (None if sl is None else _model_sum(sl) for sl in slots)
     r2 = dof = 0.0
     for sl, mv in zip(slots, mvis):
         if sl is None or mv is None:
@@ -343,7 +454,7 @@ def noise_var(slots):
         ok = sl["w"] > 0
         npol = sl["d"].shape[0] if sl["d"].ndim == 3 else 1
         pd += np.sum(np.abs(sl["d"][..., ok]) ** 2) / npol
-        pm += np.sum(np.abs(sl["m"][..., ok]) ** 2) / npol
+        pm += np.sum(np.abs(wide(sl["m"][..., ok], sl["m"].ndim == 4)) ** 2) / npol
         n += ok.sum()
     if n == 0:
         return 1.0
@@ -360,8 +471,19 @@ def _z(node, hflat):
     """Coherent sum of a node: sum over its terms of Y times the partner gains (hflat, the same
     for all members of a node), over the terms summed per partner node (_collapse)."""
     if "Yc" in node:
-        return np.sum(node["Yc"] * hflat[node["pc"]], axis=0)
+        Yc = node["Yc"]
+        if _BULK and Yc.flags.c_contiguous and hflat.flags.c_contiguous:
+            if Yc.ndim == 3:
+                return _BULK.node_sum(Yc, hflat, node["pc"])
+            return _BULK.node_sum(Yc[:, None], hflat[:, None], node["pc"])[0]
+        return np.sum(Yc * hflat[node["pc"]], axis=0)
     return np.sum(node["Y"] * hflat[node["pidx"]], axis=0)
+
+
+def _set_gains(hflat, node, h):
+    """The gains h of a node in hflat, for _z: at all its members, or only at the one flat index
+    the collapsed sums refer to (first, build_nodes_collapsed)."""
+    hflat[node["first"] if "first" in node else node["members"]] = h
 
 
 def _gains(fitter, params, nodes):
@@ -412,7 +534,7 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
     hflat = _empty_gains(fitter, nflat)
     for k in ref_nodes:
         h[k] = 1.0
-        hflat[nodes[k]["members"]] = 1.0
+        _set_gains(hflat, nodes[k], 1.0)
     states = [{} for _ in range(nn)]  # per node, between its updates (fitter.mf_rows)
     for it in range(nsweep):
         cool = min(1.0, it / max(nhot - 1, 1))
@@ -425,7 +547,7 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
             hk = meanfield_update(z, fitter, sig2, T, nodes[k]["ant"], prior, states[k])
             change = max(change, float(np.max(np.abs(hk - h[k]))))
             h[k] = hk
-            hflat[nodes[k]["members"]] = hk
+            _set_gains(hflat, nodes[k], hk)
         if cool >= 1.0 and change < MF_TOL:
             break  # the soft gains have converged at the final temperature
     params = np.zeros((nn, fitter.npar))
@@ -447,7 +569,7 @@ def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, 
     g = _gains(fitter, params, nodes)
     hflat = _empty_gains(fitter, prob["nflat"])
     for k, nd in enumerate(nodes):
-        hflat[nd["members"]] = g[k]
+        _set_gains(hflat, nd, g[k])
     order = [k for k in np.argsort([-nd["sens"] for nd in nodes]) if k not in ref_set]
     g_old = g.copy()
     states = [{} for _ in nodes]  # per node, between its fits (fitter.fit_rows)
@@ -465,7 +587,7 @@ def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, 
             dlt[1] = wrap(dlt[1])
             params[k] = params[k] + dlt
             g[k] = fitter.gains(params[k], [nodes[k]["ant"]])[0]
-            hflat[nodes[k]["members"]] = g[k]
+            _set_gains(hflat, nodes[k], g[k])
         change = np.mean(np.abs(wrap(np.angle(g) - np.angle(g_old))))
         g_old = g.copy()
         if change < tol:

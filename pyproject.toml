@@ -28,5 +28,6 @@ packages = ["facetselfcal", "submods", "submods.h5_helpers", "submods.treemf", "
 include-package-data = true
 
 [tool.setuptools.package-data]
+"submods.treemf" = ["COPYING.LGPL-2.1"]
 submods = ["ivoa_datalink_core.json"]
 facetselfcal = ["data/*.skymodel", "data/setjy/*", "data/vla_gaincurves.json", "data/meerkat_bcross_sky.json", "data/telescopes/*.jpg"]

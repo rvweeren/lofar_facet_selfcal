@@ -79,33 +79,45 @@ def gains(params, x, p=1, eps3=0.0):
 NEWTON_AT, NEWTON_MAX, NEWTON_TOL = 0.05, 0.2, 3e-6
 
 
-# The compiled refinement (refine_nb, with numba), or False: numba not installed, switched off
-# with the environment variable TREEMF_NUMBA=0, or a failure of the compiled code (warned once).
+# The compiled inner loops of the fits (module refine_nb, with numba), or False: numba not
+# installed, switched off with the environment variable TREEMF_NUMBA=0, or a failure of the
+# compiled code (warned once).
 _REFINE_NB = None
 
 
 def refine_compiled():
-    """The compiled refinement kernel (refine_nb.refine_rows), or False when it is not used.
-    Compiles it on the first call (or loads it from numba's cache)."""
+    """The module with the compiled loops (refine_nb), or False when it is not used. Compiles them
+    on the first call (or loads them from numba's cache)."""
     global _REFINE_NB
     if _REFINE_NB is None:
         _REFINE_NB = False
         if os.environ.get("TREEMF_NUMBA", "1") != "0":
             try:
-                from submods.treemf.refine_nb import refine_rows
-                J = np.ones((4, 2))
-                refine_rows(J, np.zeros(4), np.ones(4), np.zeros((1, 2)), np.arange(2),
-                            np.zeros(2), np.zeros(2), 2, NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
-                _REFINE_NB = refine_rows
+                from submods.treemf import refine_nb
+                JT, one = np.ones((3, 4)), np.ones(4)
+                JT[0] = np.arange(4)
+                refine_nb.refine_rows(JT, np.zeros(4), one, np.zeros((1, 3)), np.arange(2), np.zeros(2),
+                                      np.zeros(2), 2, NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
+                refine_nb.cosine_sum(one, one)
+                refine_nb.pol_gains(np.zeros((1, 4)), np.zeros(1), np.zeros(1), one, one, one, one,
+                                    np.empty((1, 2, 4), complex))
+                _REFINE_NB = refine_nb
             except ImportError:
                 pass
-            except Exception as e:  # numba present but the kernel does not compile or run
-                print(f"WARNING: treeMF compiled refinement not used ({type(e).__name__}: {e}); "
-                      "using the numpy loop", flush=True)
+            except Exception as e:  # numba present but the loops do not compile or run
+                _compiled_failed(e)
     return _REFINE_NB
 
 
-def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
+def _compiled_failed(e):
+    """Switches the compiled loops off after the exception e, with a warning."""
+    global _REFINE_NB
+    _REFINE_NB = False
+    print(f"WARNING: treeMF compiled refinement not used ({type(e).__name__}: {e}); using the numpy "
+          "loop", flush=True)
+
+
+def refine_batch(J, y, w, P0, pen=None, free=None, iters=50, JT=None):
     """
     Gauss-Newton on sum w (1 - cos(y - J p)) in its sin/cos (IRLS) form, with Newton steps near
     the optimum, for several start rows at once on the same data (the candidates of a node): every
@@ -126,6 +138,8 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
         Which parameters are refined; the others stay at their start values.
     iters : int
         Maximum number of iterations.
+    JT : numpy.ndarray or None
+        J.T as a C-contiguous array, when the caller has it (the compiled iteration works on it).
 
     Returns
     -------
@@ -135,30 +149,57 @@ def refine_batch(J, y, w, P0, pen=None, free=None, iters=50):
     With numba the iteration runs compiled (refine_nb; the numbers agree with the numpy loop to
     rounding), else in numpy (_refine_numpy).
     """
-    global _REFINE_NB
     P = np.array(P0, float, ndmin=2)
     k, n = P.shape
     fr = np.ones(n, bool) if free is None else np.asarray(free, bool)
-    pm, pp = np.zeros(n), np.zeros(n)
-    if pen is not None:
-        m = min(n, len(pen[0]))
-        pm[:m], pp[:m] = pen[0][:m], pen[1][:m]
-    kern = refine_compiled() if fr.any() else False
-    if kern:
+    mean, prec = _full_penalty(pen, n)
+    pm, pp = mean[fr], prec[fr]
+    nbm = refine_compiled() if fr.any() else False
+    if nbm:
         Q = P.copy()
         try:
-            flag = kern(np.ascontiguousarray(J, float), np.ascontiguousarray(y, float),
-                        np.ascontiguousarray(w, float), Q, np.flatnonzero(fr), pm[fr], pp[fr],
-                        int(iters), NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
+            JT = np.ascontiguousarray(J.T, float) if JT is None else JT
+            flag = nbm.refine_rows(JT, np.ascontiguousarray(y, float),
+                                   np.ascontiguousarray(w, float), Q, np.flatnonzero(fr), pm, pp,
+                                   int(iters), NEWTON_AT, NEWTON_MAX, NEWTON_TOL)
         except Exception as e:
-            _REFINE_NB = False
-            print(f"WARNING: treeMF compiled refinement failed ({type(e).__name__}: {e}); using the "
-                  "numpy loop", flush=True)
+            _compiled_failed(e)
         else:
             for r in np.flatnonzero(flag):  # an exactly singular system: least squares (numpy loop)
-                Q[r] = _refine_numpy(J, y, w, P[r:r + 1], fr, pm, pp, pen is not None, iters)[0]
+                Q[r] = _refine_numpy(J, y, w, P[r:r + 1], fr, mean, prec, pen is not None, iters)[0]
             return Q
-    return _refine_numpy(J, y, w, P, fr, pm, pp, pen is not None, iters)
+    return _refine_numpy(J, y, w, P, fr, mean, prec, pen is not None, iters)
+
+
+def _full_penalty(pen, n):
+    """(mean, precision) over all n parameters of a penalty over the first ones (None: zeros)."""
+    mean, prec = np.zeros(n), np.zeros(n)
+    if pen is not None:
+        m = min(n, len(pen[0]))
+        mean[:m], prec[:m] = pen[0][:m], pen[1][:m]
+    return mean, prec
+
+
+def best_refined(J, JT, y, w, starts, pen, free, a_bound, c_bound):
+    """
+    The best candidate of a node fit: the start rows refined (refine_batch), kept inside the bounds
+    (bound_refine), and of these the first of the lowest cost
+    -sum w cos(y - J p) + sum prec (p - mean)^2 / 2; None without a candidate.
+    Parameters as for refine_batch (JT: J.T as a C-contiguous array) and bound_refine.
+    """
+    cands = refine_batch(J, y, w, starts, pen, free, JT=JT)
+    if any(abs(p[0]) > a_bound or abs(p[2]) > c_bound for p in cands.tolist()):
+        cands = bound_refine(J, y, w, starts, cands, pen, free, a_bound, c_bound)
+    nbm = refine_compiled()
+    best, bc = None, np.inf
+    for p in cands:
+        r = y - J @ p
+        cost = -(nbm.cosine_sum(w, r) if nbm else np.sum(w * np.cos(r)))
+        if pen is not None:
+            cost += 0.5 * np.sum(pen[1] * (p - pen[0]) ** 2)
+        if cost < bc:
+            best, bc = p, cost
+    return best
 
 
 def _refine_numpy(J, y, w, P, fr, pm, pp, has_pen, iters):
@@ -373,14 +414,23 @@ class TecKernel:
     def rows(self, G, rows=None):
         """E[rows] @ G (rows None: all)."""
         if self.L is None:
-            return (self.M if rows is None else self.M[rows]) @ G
-        return (self.L if rows is None else self.L[rows]) @ (self.R @ G)
+            return _take(self.M, rows) @ G
+        return _take(self.L, rows) @ (self.R @ G)
 
     def rows_t(self, Q, rows=None):
         """E[rows].T @ Q (rows None: all)."""
         if self.L is None:
-            return (self.M if rows is None else self.M[rows]).T @ Q
-        return self.RT @ ((self.L if rows is None else self.L[rows]).T @ Q)
+            return _take(self.M, rows).T @ Q
+        return self.RT @ (_take(self.L, rows).T @ Q)
+
+
+def _take(M, rows):
+    """M[rows] (rows increasing; None: all), without a copy when the rows are consecutive."""
+    if rows is None:
+        return M
+    if len(rows) and rows[-1] - rows[0] == len(rows) - 1:
+        return M[rows[0]:rows[-1] + 1]
+    return M[rows]
 
 
 # Memory for the kernels of the third-order coefficients a fitter has had (MB)
@@ -691,7 +741,6 @@ class FftFitter:
         sbest = S.max(axis=1).astype(float)
         if st is not None and off_prec == 0 and rows is None:
             fit_store(st, z, sbest, key, self.topk)
-        y, w = np.angle(z), np.abs(z)
         starts = []
         for i in top_rows(sbest, self.topk):
             k = int(np.argmax(S[i]))
@@ -702,14 +751,8 @@ class FftFitter:
                 b = np.angle(complex(F[i, k])) - c if self.fit_offset else 0.0
             starts.append([self.a[i if rows is None else rows[i]], b, c])
         J = design(self.x, self.p, self.eps3)
-        refined = refine_batch(J, y, w, starts, pen, self.free)
-        best, bc = None, np.inf
-        for p in bound_refine(J, y, w, starts, refined, pen, self.free, self.a_bound, self.c_bound):
-            cost = -np.sum(w * np.cos(y - J @ p))
-            if pen is not None:
-                cost += 0.5 * np.sum(pen[1] * (p - pen[0]) ** 2)
-            if cost < bc:
-                best, bc = p, cost
+        best = best_refined(J, np.ascontiguousarray(J.T), np.angle(z), np.abs(z), starts, pen, self.free,
+                            self.a_bound, self.c_bound)
         if best is not None:
             best[2] += cs
             if b0:

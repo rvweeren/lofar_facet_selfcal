@@ -89,7 +89,8 @@ class TestParallelMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             counts = list(drv.parallel_map(concurrent_count, [(d, x, 0.8e9) for x in range(4)], "solve"))
         self.assertEqual(max(counts), 1)
-        self.assertGreater(drv.G["worker_peak"]["solve"], 0.8e9)
+        # 1 % margin: the kernel's count of the resident memory is approximate
+        self.assertGreater(drv.G["worker_peak"]["solve"], 0.79e9)
         configure(nproc=8, nant=100)  # no cap: several at a time on a node with free memory
         with tempfile.TemporaryDirectory() as d:
             counts = list(drv.parallel_map(concurrent_count, [(d, x, 1e6) for x in range(8)], "solve"))
@@ -145,6 +146,53 @@ class TestParallelMap(unittest.TestCase):
         configure(nproc=4)
         self.assertEqual(drv.pool_size(2, "solve")[0], 2)
         self.assertEqual(drv.pool_size(1, "solve")[0], 1)
+
+    def test_several_directions_estimate(self):
+        """Per direction less than the constant part with the read-ahead; more where the process
+        reads the columns itself, and with shared terms."""
+        def est(ndir, feed, fr="tied", shared=False):
+            configure(nant=0, interval_vis=1e7, ndir=ndir)
+            drv.G["c"].update(nsubs=[4] * ndir)
+            drv.G["c"]["treemf"].update(fr=fr, delayshare_used=shared)
+            drv.G["S"]["solint"] = 8
+            drv.G["feed_active"] = feed
+            return drv.estimated_memory()
+        one = est(1, True)
+        self.assertEqual(one, 2 * drv.MEM_BYTES_PER_VIS * 1e7)
+        self.assertLess(est(14, True), 14 * one / 4)
+        for fr in ("tied", "none"):
+            self.assertGreater(est(14, False, fr), est(14, True, fr) + 14 * 32e7)  # the raw columns
+            self.assertGreater(est(14, True, fr, True), est(14, True, fr))
+
+    def test_several_directions_use_physical_cores(self):
+        n = drv.physical_cores()
+        self.assertGreaterEqual(n, 1)
+        self.assertLessEqual(n, len(os.sched_getaffinity(0)))
+        configure(nproc=10 * n)
+        self.assertEqual(drv.max_processes(), 10 * n)
+        configure(nproc=10 * n, ndir=2)
+        self.assertEqual(drv.max_processes(), n)
+        configure(nproc=1, ndir=2)
+        self.assertEqual(drv.max_processes(), 1)
+
+    def test_mapped_shared_memory_is_not_own_memory(self):
+        """The pages of the read-ahead that a worker maps count with the read-ahead."""
+        import multiprocessing as mp
+        from submods.treemf.feed import _shared
+        ring = _shared("f8", (int(0.4e9) // 8,))
+        ring[:] = 1.0
+        ctx = mp.get_context("fork")
+        q = ctx.Queue()
+
+        def job(x):
+            return float(ring.sum())
+        p = ctx.Process(target=drv._run_job, args=(job, 0, 0, q))
+        p.start()
+        _, ok, res, peak = q.get(timeout=60)
+        p.join()
+        self.assertTrue(ok)
+        self.assertEqual(res, len(ring))
+        self.assertLess(peak, 0.1e9)
 
 
 if __name__ == "__main__":
