@@ -1298,7 +1298,7 @@ def build_parser():
     vlacalparser.add_argument('--vlacal-stopafter', default=None, type=str,
                               help="Stop after this stage: 'discover', 'prepare', 'fluxcal', 'phasecal', 'leakage', 'polangle', 'polcheck' or 'targets'. Finished stages are skipped when the run is restarted in the same directory.")
     add_bool_arg(parser, 'timesplitbefore', default=None,
-                 help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal automatically splits the MS only when the time gaps are large. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations.')
+                 help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal automatically splits the MS only when the time gaps are large. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations. --no-timesplitbefore cannot be combined with --skipbackup for non-LOFAR MSs with an irregular time axis.')
     parser.add_argument('--noarchive',
                         help='Do not archive the data.',
                         action='store_true')

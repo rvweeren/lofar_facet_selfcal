@@ -160,7 +160,7 @@ from submods.runtime_utils import (_log_machine_info, _run_predict_command,
 # step names for the live status text and the resource chart (functions of standalone modules)
 merge_h5 = _track_resource_step("Merge solutions")(merge_h5)
 compress_h5parms = _track_resource_step("Compress solutions")(compress_h5parms)
-from submods.ms_fixes import (changes_ms_in_place, fix_antenna_info_gmrt, fix_bad_weightspectrum,
+from submods.ms_fixes import (changes_ms_in_place, check_equidistant_times, fix_antenna_info_gmrt, fix_bad_weightspectrum,
                               fix_equidistant_times, fix_GMRT_weights,
                               fix_decreasing_frequencies, fix_interval_mismatch,
                               fix_time_axis_gmrt, fix_uvw,
@@ -1587,6 +1587,27 @@ def tmpmakeantresidual(mslist, selfcalcycle, multiscale, fitsmask_list, restorin
         #run("taql" + " 'update " + ms + " set MODEL_DATA_PDIFF[,1]=(0+0i)'")
         #run("taql" + " 'update " + ms + " set MODEL_DATA_PDIFF[,2]=(0+0i)'")
         # code above is not sisco proof, as it cannot write to one index at a time so do it in one go:
+
+
+def check_no_split_possible(mslist):
+    """
+    Stop when an MS would be split in time although --no-timesplitbefore is given with --skipbackup.
+
+    Non-LOFAR MSs with an irregular time axis are always split before the calibration. Only the
+    backup copy avoids that, because DP3 fills the time gaps with flagged time slots.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets the run will work on.
+    """
+    irregular = [ms for ms in mslist if telescope_of(ms) != 'LOFAR'
+                 and check_equidistant_times([ms], stop=False, return_result=True) is False]
+    if irregular:
+        raise SystemExit('--no-timesplitbefore cannot be combined with --skipbackup for MSs with an irregular '
+                         'time axis (time gaps): ' + ', '.join(irregular) + '. Remove --skipbackup to keep each MS '
+                         'in one piece (the gaps are filled with flagged data in the copy), or remove '
+                         '--no-timesplitbefore to split at the gaps.')
 
 
 def check_frequency_averaging_steps(mslist, options):
@@ -6980,6 +7001,10 @@ def main():
         sys.exit()
 
 
+    # stop before anything is written into the input MSs (--bandpass always splits at time gaps)
+    if args['start'] == 0 and args['skipbackup'] and args['timesplitbefore'] is False and not args['bandpass']:
+        check_no_split_possible(mslist)
+
     # fix bad GMRT weights for LR and LR (because they are set to zero if created by fixuGMRT_revised.py)
     # zero weights result in fully flagged data when doing time/freq averaging in DP3
     if args['start'] == 0:
@@ -6997,14 +7022,14 @@ def main():
     # fix irregular time axes or avoid bloated MS, do this first before any other step
     # in case of multiple scans on the calibrator this avoids DP3 adding of lot flagged data in between
     if args['bandpass']:
-        # args['skipbackup'] will set based on whether all MS were splitted
-        # in case all MS were splitted a backup is not needed anymore
+        # in case all MS were splitted a backup is not needed anymore; a --skipbackup of the user is kept
         args['flag_ampresetvalfactor'] = True  # set to True to flag bad bandpass solutions which values are too high or low
         if args['skymodel'] is None and args['skymodelpointsource'] is None \
                 and args['wscleanskymodel'] is None and not args['skymodelsetjy']:
             args['skymodel'] = set_MeerKAT_bandpass_skymodel(mslist[0]) # try to set skymodel automatically    
-        mslist, args['skipbackup'] = fix_equidistant_times(mslist, args['start'] != 0, args, 
-                                                           dysco=args['dysco'], metadata_compression=args['metadata_compression'])
+        mslist, all_splitted = fix_equidistant_times(mslist, args['start'] != 0, args,
+                                                     dysco=args['dysco'], metadata_compression=args['metadata_compression'])
+        args['skipbackup'] = args['skipbackup'] or all_splitted
         
         # some old MeerKAT data has zero WEIGHT_SPECTRUM values which need to be fixed first
         # only do it for the banpass calibrator for now as the issue has only been found for calibrator data so far
@@ -7018,8 +7043,9 @@ def main():
         args['timesplitbefore'] = any(timegaps[group[0]] for group in group_by_telescope(mslist).values())
 
     if args['timesplitbefore']:
-        mslist, args['skipbackup'] = fix_equidistant_times(mslist, args['start'] != 0, args, 
-                                                           dysco=args['dysco'], metadata_compression=args['metadata_compression'])
+        mslist, all_splitted = fix_equidistant_times(mslist, args['start'] != 0, args,
+                                                     dysco=args['dysco'], metadata_compression=args['metadata_compression'])
+        args['skipbackup'] = args['skipbackup'] or all_splitted
 
     # cut ms if there are flagged times at the start or end of the ms
     if args['remove_flagged_from_startend']:
