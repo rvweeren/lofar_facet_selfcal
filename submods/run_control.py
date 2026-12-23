@@ -50,6 +50,7 @@ FIXED_SETTINGS = {
     'bandpass': 'the run mode cannot change during a run',
     'meerkatcal': 'the run mode cannot change during a run',
     'vlacal': 'the run mode cannot change during a run',
+    'gmrtcal': 'the run mode cannot change during a run',
     'stack': 'fixes how the data are combined (first start)',
     'avgfreqstep': _FIRST_START,
     'avgtimestep': _FIRST_START,

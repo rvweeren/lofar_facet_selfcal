@@ -2821,8 +2821,8 @@ def _dde_enabled(config):
 
 
 def _meerkatcal_enabled(config):
-    """--meerkatcal or --vlacal (both write the calibration report JSON the pages read)."""
-    for key in ("meerkatcal", "vlacal"):
+    """--meerkatcal, --vlacal or --gmrtcal (they write the calibration report JSON the pages read)."""
+    for key in ("meerkatcal", "vlacal", "gmrtcal"):
         value = config.get(key)
         if isinstance(value, str) and value.strip().casefold() == "true":
             return True
@@ -7067,7 +7067,7 @@ def _summary_calibration_band(run_root, config, artifacts, telescope_names):
     if _config_is_set(config.get("refant")):
         facts.append(_escape("refant {}".format(_summary_number(config.get("refant")))))
 
-    for key in ("meerkatcal", "vlacal"):
+    for key in ("meerkatcal", "vlacal", "gmrtcal"):
         if _config_flag(config, key):
             level = config.get(key + "_level")
             chips.append(key + (" ({})".format(level) if _config_is_set(level) else ""))
@@ -7241,17 +7241,22 @@ _CALIBRATION_ROLE_LABELS = (
 )
 
 
+def _calibration_mode(config):
+    """Name of the calibration mode of a run for which _meerkatcal_enabled is true."""
+    return next((key for key in ("meerkatcal", "gmrtcal") if _config_flag(config, key)), "vlacal")
+
+
 def _calibration_mode_bands(config, ms_records, telescope_names):
-    """Data, Calibration and Fields bands of a --meerkatcal / --vlacal run (no selfcal imaging or
+    """Data, Calibration and Fields bands of a --meerkatcal / --vlacal / --gmrtcal run (no selfcal imaging or
     solves; the settings come from the calibration report JSON, or full_config.txt while it runs)."""
-    mode = "meerkatcal" if _config_flag(config, "meerkatcal") else "vlacal"
+    mode = _calibration_mode(config)
     report = _meerkatcal_report(config) or {}
     telescope = _report_telescope(report) if report else (
-        " + ".join(telescope_names) or ("MeerKAT" if mode == "meerkatcal" else "VLA"))
+        " + ".join(telescope_names) or {"meerkatcal": "MeerKAT", "vlacal": "VLA", "gmrtcal": "GMRT"}[mode])
     band = str(report.get("band") or config.get(mode + "_band") or "").strip()
     if band in ("None",):
         band = ""
-    if band and band.casefold() != "uhf" and not band.casefold().endswith("band"):
+    if band and band.casefold() != "uhf" and "band" not in band.casefold():
         band += "-band"
     data_facts = ["<strong>{}</strong>".format(_escape(" ".join(p for p in (telescope, band) if p)))]
     n_ms = len(_as_list(config.get("ms")))
@@ -7486,6 +7491,7 @@ def _run_summary_section(note, bands, logs):
 _CALIBRATION_STAGES = {
     "meerkatcal": ("discover", "prepare", "bandpass", "leakage", "phasecal", "polangle", "polcheck", "targets"),
     "vlacal": ("discover", "prepare", "fluxcal", "phasecal", "leakage", "polangle", "polcheck", "targets"),
+    "gmrtcal": ("discover", "prepare", "fluxcal", "phasecal", "targets"),
 }
 
 
@@ -7545,7 +7551,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
 
     if _meerkatcal_enabled(config):
         # calibration runs stop after calibration: no selfcal cycles or DI/DD solve type
-        mode = "meerkatcal" if _config_flag(config, "meerkatcal") else "vlacal"
+        mode = _calibration_mode(config)
         level = (_meerkatcal_report(config) or {}).get("level") or config.get(mode + "_level")
         metrics = [
             (facetselfcal_version, "facetselfcal Version"),
@@ -11207,6 +11213,7 @@ def _bandpass_page(site_dir, run_root, config, artifacts):
 _MEERKATCAL_REPORT_JSON = Path("misc") / "meerkatcal_report.json"
 # written by --vlacal (historical VLA), same keys plus VLA-specific ones
 _VLACAL_REPORT_JSON = Path("misc") / "vlacal_report.json"
+_GMRTCAL_REPORT_JSON = Path("misc") / "gmrtcal_report.json"
 _OVERLAY_MAX_POINTS = 1000
 _XF_PERSCAN_WARNING_DEG = 5.0
 _MJD_UNIX_OFFSET_SECONDS = 40587 * 86400.0
@@ -11287,12 +11294,11 @@ def _report_telescope(report):
 
 
 def _attach_meerkatcal_report(config, run_root):
-    """Load misc/meerkatcal_report.json (--meerkatcal) or misc/vlacal_report.json (--vlacal), written at the
-    end of every run."""
-    path = run_root / _MEERKATCAL_REPORT_JSON
-    if not path.is_file():
-        path = run_root / _VLACAL_REPORT_JSON
-    if not path.is_file():
+    """Load misc/meerkatcal_report.json (--meerkatcal), misc/vlacal_report.json (--vlacal) or
+    misc/gmrtcal_report.json (--gmrtcal), written at the end of every run."""
+    path = next((run_root / name for name in (_MEERKATCAL_REPORT_JSON, _VLACAL_REPORT_JSON, _GMRTCAL_REPORT_JSON)
+                 if (run_root / name).is_file()), None)
+    if path is None:
         return
     try:
         report = json.loads(path.read_text(encoding="utf-8", errors="replace"))

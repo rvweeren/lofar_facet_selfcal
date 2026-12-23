@@ -412,7 +412,7 @@ _NOISE_DIVERGENCE_MESSAGE = None
 _STOP_REQUEST_CYCLE = None
 
 _RUN_MODE_MARKER = "facetselfcal_mode.txt"
-_RUN_MODES = frozenset(("bandpass", "DDE", "standard", "meerkatcal", "vlacal"))
+_RUN_MODES = frozenset(("bandpass", "DDE", "standard", "meerkatcal", "vlacal", "gmrtcal"))
 
 
 def _run_mode_from_args(args):
@@ -422,8 +422,8 @@ def _run_mode_from_args(args):
         raise ValueError("The DDE and bandpass mode flags must be booleans.")
     if dde and bandpass:
         raise ValueError("--DDE and --bandpass cannot be used together.")
-    if args.get("meerkatcal", False) and args.get("vlacal", False):
-        raise ValueError("--meerkatcal and --vlacal cannot be used together.")
+    if sum(bool(args.get(mode, False)) for mode in ("meerkatcal", "vlacal", "gmrtcal")) > 1:
+        raise ValueError("--meerkatcal, --vlacal and --gmrtcal cannot be used together.")
     if args.get("meerkatcal", False):
         if dde or bandpass:
             raise ValueError("--meerkatcal cannot be used together with --DDE or --bandpass.")
@@ -432,6 +432,10 @@ def _run_mode_from_args(args):
         if dde or bandpass:
             raise ValueError("--vlacal cannot be used together with --DDE or --bandpass.")
         return "vlacal"
+    if args.get("gmrtcal", False):
+        if dde or bandpass:
+            raise ValueError("--gmrtcal cannot be used together with --DDE or --bandpass.")
+        return "gmrtcal"
     if bandpass:
         return "bandpass"
     if dde:
@@ -445,7 +449,7 @@ def _run_mode_from_config(config_path):
         for line in config_file:
             key, separator, value = line.partition("=")
             key = key.strip()
-            if not separator or key not in ("DDE", "bandpass", "meerkatcal", "vlacal"):
+            if not separator or key not in ("DDE", "bandpass", "meerkatcal", "vlacal", "gmrtcal"):
                 continue
             try:
                 mode_flags[key] = ast.literal_eval(value.strip())
@@ -6943,6 +6947,10 @@ def main():
     if args['vlacal']:
         from submods.vla_cal.pipeline import run_vlacal
         run_vlacal(sorted(args['ms']), args)
+        return
+    if args['gmrtcal']:
+        from submods.gmrt_cal.pipeline import run_gmrtcal
+        run_gmrtcal(sorted(args['ms']), args)
         return
 
     # copy h5s locally

@@ -1297,6 +1297,18 @@ def build_parser():
                  help='Build the phase calibrator model with a short facetselfcal DI run. If False a point source at the phase centre is used. The default is True.')
     vlacalparser.add_argument('--vlacal-stopafter', default=None, type=str,
                               help="Stop after this stage: 'discover', 'prepare', 'fluxcal', 'phasecal', 'leakage', 'polangle', 'polcheck' or 'targets'. Finished stages are skipped when the run is restarted in the same directory.")
+
+    gmrtcalparser = parser.add_argument_group(
+        "-------------------------uGMRT calibrator-based calibration (--gmrtcal) Settings-------------------------")
+    gmrtcalparser.add_argument('--gmrtcal',
+                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: only the discovery of the band and the field roles is available; it prints the fields with their roles and writes misc/gmrtcal_discovery.json. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
+                               action='store_true')
+    gmrtcalparser.add_argument('--gmrtcal-fluxcal', default=None, type=arg_as_list,
+                               help='Flux density (and bandpass) calibrator field name(s), for example "[\'3C48\',\'3C147\']". By default the fields at the position of 3C48, 3C138, 3C147 or 3C286.')
+    gmrtcalparser.add_argument('--gmrtcal-phasecal', default=None, type=arg_as_list,
+                               help='Phase calibrator field name(s). By default the other fields at the position of a source in the VLA calibrator list that were observed in short visits (median at most 17 minutes); with longer visits such a source is a target.')
+    gmrtcalparser.add_argument('--gmrtcal-targets', default=None, type=arg_as_list,
+                               help='Target field name(s). By default all fields that are not a calibrator.')
     add_bool_arg(parser, 'timesplitbefore', default=None,
                  help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal automatically splits the MS only when the time gaps are large. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations. --no-timesplitbefore cannot be combined with --skipbackup for non-LOFAR MSs with an irregular time axis.')
     parser.add_argument('--noarchive',

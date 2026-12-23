@@ -24,10 +24,10 @@ wsclean-wrnnls = "submods.wsclean_wrnnls:main"
 compress_fits_images = "submods.fits_compression:main"
 
 [tool.setuptools]
-packages = ["facetselfcal", "submods", "submods.h5_helpers", "submods.treemf", "submods.source_selection", "submods.meerkat_cal", "submods.vla_cal", "submods.fair_log", "facetselfcal.plotting", "facetselfcal.utils"]
+packages = ["facetselfcal", "submods", "submods.h5_helpers", "submods.treemf", "submods.source_selection", "submods.meerkat_cal", "submods.vla_cal", "submods.gmrt_cal", "submods.fair_log", "facetselfcal.plotting", "facetselfcal.utils"]
 include-package-data = true
 
 [tool.setuptools.package-data]
 "submods.treemf" = ["COPYING.LGPL-2.1"]
 submods = ["ivoa_datalink_core.json"]
-facetselfcal = ["data/*.skymodel", "data/setjy/*", "data/vla_gaincurves.json", "data/meerkat_bcross_sky.json", "data/telescopes/*.jpg"]
+facetselfcal = ["data/*.skymodel", "data/setjy/*", "data/vla_gaincurves.json", "data/vla_calibrators.csv", "data/meerkat_bcross_sky.json", "data/telescopes/*.jpg"]
