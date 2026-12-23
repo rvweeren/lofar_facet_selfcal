@@ -1,4 +1,4 @@
-"""Tests for the losoto command with the fast soltab cache read (submods/losoto_runner.py)."""
+"""Tests for the losoto command with fast soltab reads and selections (submods/losoto_runner.py)."""
 import os
 import shutil
 import subprocess
@@ -77,18 +77,109 @@ class SetCacheTests(unittest.TestCase):
         self.assertNotIn('counting', tables.Array.__getitem__.__qualname__)
 
     def test_command(self):
-        with mock.patch.object(losoto_runner, 'setcache_reads_rowwise', return_value=True), \
-                mock.patch.object(losoto_runner.shutil, 'which', return_value='/usr/bin/losoto'):
-            losoto_runner._command = None
-            self.assertTrue(losoto_runner.losoto_command().endswith(os.path.basename(RUNNER)))
-        for result in (False, None):
-            with mock.patch.object(losoto_runner, 'setcache_reads_rowwise', return_value=result), \
+        for rowwise, copies, runner in ((True, False, True), (False, True, True), (True, True, True),
+                                        (None, True, True), (False, False, False), (None, None, False)):
+            with mock.patch.object(losoto_runner, 'setcache_reads_rowwise', return_value=rowwise), \
+                    mock.patch.object(losoto_runner, 'selection_copies_other_axes', return_value=copies), \
                     mock.patch.object(losoto_runner.shutil, 'which', return_value='/usr/bin/losoto'):
                 losoto_runner._command = None
-                self.assertEqual(losoto_runner.losoto_command(), 'losoto')
+                command = losoto_runner.losoto_command()
+                if runner:
+                    self.assertTrue(command.endswith(os.path.basename(RUNNER)), command)
+                else:
+                    self.assertEqual(command, 'losoto')
         with mock.patch.object(losoto_runner.shutil, 'which', return_value=None):
             losoto_runner._command = None
             self.assertEqual(losoto_runner.losoto_command(), 'losoto')
+
+
+def _copying_selection(self, data, selection, ignoreSelection=False):
+    """Soltab._applyAdvSelection that applies the first index list before the others."""
+    lists = [axis for axis, sel in enumerate(selection) if type(sel) is list]
+    if len(lists) < 2:
+        return data[tuple(selection)]
+    first = data[tuple(slice(None) if axis in lists[1:] else sel for axis, sel in enumerate(selection))]
+    second = [list(range(first.shape[axis])) if axis not in lists[1:] else sel
+              for axis, sel in enumerate(selection)]
+    return first[np.ix_(*second)]
+
+
+class SelectionTests(unittest.TestCase):
+    AXES = ['time', 'freq', 'ant', 'dir', 'pol']
+    SHAPE = (6, 5, 7, 4, 4)
+
+    def setUp(self):
+        self.installed = Soltab._applyAdvSelection
+        self.tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(self.tmp.name, 'sol.h5')
+        rng = np.random.default_rng(2)
+        self.vals = rng.uniform(-np.pi, np.pi, self.SHAPE)
+        self.weights = (rng.uniform(size=self.SHAPE) > 0.2).astype(float)
+        self.ants = ['CS%03dLBA' % i for i in range(self.SHAPE[2])]
+        self.h5 = h5parm(path, readonly=False)
+        solset = self.h5.makeSolset('sol000')
+        solset.makeSoltab('phase', 'phase000', axesNames=self.AXES,
+                          axesVals=[np.arange(6.), np.arange(5.), np.array(self.ants),
+                                    np.array(['Dir%02d' % i for i in range(4)]), np.array(['XX', 'XY', 'YX', 'YY'])],
+                          vals=self.vals, weights=self.weights)
+        self.soltab = solset.getSoltab('phase000', useCache=True)
+
+    def tearDown(self):
+        Soltab._applyAdvSelection = self.installed
+        self.h5.close()
+        self.tmp.cleanup()
+
+    def test_same_values_as_numpy(self):
+        def not_used(*args):
+            raise AssertionError('the installed method was used')
+        fast = losoto_runner._fast_selection(not_used)
+        rng = np.random.default_rng(3)
+        for _ in range(300):
+            selection = [slice(None) if rng.uniform() < 0.3 else slice(1, n - 1) if rng.uniform() < 0.2 else
+                         [int(i) for i in rng.choice(n, rng.integers(1, n + 1), replace=False)] for n in self.SHAPE]
+            if sum(type(sel) is list for sel in selection) < 2:
+                continue
+            before = [sel if type(sel) is slice else list(sel) for sel in selection]
+            result = fast(self.soltab, self.vals, selection)
+            index = np.ix_(*[np.arange(n)[sel] for sel, n in zip(selection, self.SHAPE)])
+            np.testing.assert_array_equal(result, self.vals[index])
+            self.assertFalse(np.shares_memory(result, self.vals))  # callers change the result in place
+            self.assertEqual(selection, before)
+
+    def test_other_selections_use_the_installed_method(self):
+        fast = losoto_runner._fast_selection(lambda *args: 'installed')
+        one, every = [1], slice(None)
+        for data, selection in ((self.soltab.obj.val, [every, every, one, one, one]),  # an HDF5 array
+                                (self.vals, [every, every, one, every, every]),  # one list
+                                (self.vals, [every, every, [-1], one, one]),
+                                (self.vals, [every, every, [99], one, one]),
+                                (self.vals, [every, every, [True], one, one]),
+                                (self.vals, [every, every, np.array([1]), one, one])):
+            self.assertEqual(fast(self.soltab, data, selection), 'installed')
+
+    def test_get_values_with_a_reference_antenna(self):
+        results = []
+        for method in (self.installed, losoto_runner._fast_selection(self.installed)):
+            Soltab._applyAdvSelection = method
+            found = []
+            for ant in (['CS002LBA'], ['CS001LBA', 'CS004LBA', 'CS006LBA'], None):
+                for ref in (None, 'CS003LBA'):
+                    self.soltab.setSelection(ant=ant, dir=['Dir02'], pol=['XX', 'YY'])
+                    for item in self.soltab.getValuesIter(returnAxes=['time', 'freq'], weight=True, refAnt=ref):
+                        found += [np.array(item[0]), np.array(item[1])]
+            results.append(found)
+        self.assertEqual(len(results[0]), len(results[1]))
+        self.assertGreater(len(results[0]), 30)
+        for installed, fast in zip(*results):
+            np.testing.assert_array_equal(installed, fast)
+        np.testing.assert_array_equal(self.soltab.cacheVal, self.vals)  # the cache is not changed
+        np.testing.assert_array_equal(self.soltab.cacheWeight, self.weights)
+
+    def test_check_finds_the_extra_copies(self):
+        Soltab._applyAdvSelection = _copying_selection
+        self.assertIs(losoto_runner.selection_copies_other_axes(), True)
+        Soltab._applyAdvSelection = losoto_runner._fast_selection(_copying_selection)
+        self.assertIs(losoto_runner.selection_copies_other_axes(), False)
 
 
 @unittest.skipIf(shutil.which('losoto') is None, 'no losoto command')

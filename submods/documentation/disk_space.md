@@ -136,6 +136,10 @@ Notes:
   it reads row by row, facetselfcal runs losoto through `submods/losoto_runner.py`, which reads
   each array in one call (the same values, the plots are identical). The merged solutions are
   plotted before they are compressed.
+- losoto can also copy all directions and polarizations of the table for each panel of a plot, so
+  the time of the merged-solution plots grows with the square of the number of directions. When the
+  installed losoto does this, `submods/losoto_runner.py` also replaces that selection by one that
+  copies only the values of the panel.
 - DP3 cannot write compressed files. When DDECal writes to an existing compressed file, it
   replaces it with a new uncompressed one, and the next sweep compresses it again.
 - To get an uncompressed copy, for example for a program that cannot read the compressed file,
