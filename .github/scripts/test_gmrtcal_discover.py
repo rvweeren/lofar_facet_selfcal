@@ -16,7 +16,7 @@ SKY = {'3C48': (24.422081, 33.159759), '3C147': (85.650575, 49.852009), '3C138':
        '3C295': (212.836032, 52.202539), 'PHASE': (50.471264, 12.353876), 'TGT': (44.68, 13.41),
        'OTHER': (45.5, 13.6)}
 DT = 60.
-OPTIONS = dict(gmrtcal_fluxcal=None, gmrtcal_phasecal=None, gmrtcal_targets=None)
+OPTIONS = dict(gmrtcal_fluxcal=None, gmrtcal_phasecal=None, gmrtcal_targets=None, gmrtcal_stopafter='discover')
 NORMAL = [('3C48', 12)] + 4 * [('PHASE', 5), ('TGT', 25)] + [('PHASE', 5), ('3C147', 10)]
 
 

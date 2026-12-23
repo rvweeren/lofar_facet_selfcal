@@ -614,6 +614,89 @@ def _scan_factors(gains, minchan=10):
     return factor / np.mean(factor, axis=0)
 
 
+def isolated_channels(freqs, occupancy, window=5., minfraction=0.5):
+    """
+    Channels with data that have hardly any data around them.
+
+    Such an island between flagged ranges gets its own, poorly constrained solutions. For each channel
+    the mean fraction of good data is taken over the best window that contains it; the channel is
+    isolated if that is below minfraction times the fraction of the channel itself. So an island narrower
+    than minfraction times the window is found as a whole, and wider blocks are kept as a whole, also if
+    their edge is partly flagged.
+
+    Parameters
+    ----------
+    freqs : numpy.ndarray
+        Channel frequencies (Hz), increasing or decreasing.
+    occupancy : numpy.ndarray
+        Fraction of good data (or solutions) per channel.
+    window : float, optional
+        Width of the window (MHz). Default 5.
+    minfraction : float, optional
+        Default 0.5.
+
+    Returns
+    -------
+    numpy.ndarray
+        True for the isolated channels.
+    """
+    occupancy = np.asarray(occupancy, dtype=float)
+    used = occupancy > 0
+    if len(freqs) < 2 or not used.any():
+        return np.zeros(len(occupancy), dtype=bool)
+    width = abs(freqs[1] - freqs[0])
+    n = max(1, int(round(window * 1e6 / width)))
+    if n < 4:  # channels too wide to tell an island from a block
+        return np.zeros(len(occupancy), dtype=bool)
+    # mean over every window of n channels; data outside the band count as flagged
+    padded = np.r_[np.zeros(n - 1), occupancy, np.zeros(n - 1)]
+    windows = np.convolve(padded, np.ones(n) / n, mode='valid')  # window k covers channels k-n+1 to k
+    best = np.lib.stride_tricks.sliding_window_view(windows, n).max(axis=1)
+    return used & (best < minfraction * occupancy)
+
+
+def flag_isolated_solutions(h5parm, window=5., minfraction=0.5):
+    """
+    Flag the solutions in isolated channels (see isolated_channels) of a bandpass h5parm, per antenna.
+
+    Use it on the merged bandpass: channels that are flagged in one scan can have good solutions in
+    another one, so what is isolated in a single scan need not be so after merging.
+
+    Parameters
+    ----------
+    h5parm : str
+        h5parm with amplitude000 and/or phase000, changed in place (value NaN, weight 0).
+    window, minfraction : float, optional
+        See isolated_channels.
+
+    Returns
+    -------
+    dict
+        Flagged frequency ranges (MHz) per antenna, only for the antennas that have any.
+    """
+    result = {}
+    with tables.open_file(h5parm, 'r+') as H:
+        soltabs = {n: H.root.sol000._v_children[n] for n in ('amplitude000', 'phase000')
+                   if n in H.root.sol000._v_children}
+        for st in soltabs.values():
+            axes = _axes(st)
+            freqs = st.freq[:]
+            good = (_to_standard(st.weight[:], axes) > 0) & np.isfinite(_to_standard(st.val[:], axes))
+            flags = np.zeros(good.shape, dtype=bool)
+            for a, name in enumerate(st.ant[:]):
+                name = name.decode() if isinstance(name, bytes) else str(name)
+                isolated = isolated_channels(freqs, good[:, :, a].mean(axis=(0, 2, 3)), window, minfraction)
+                if isolated.any():
+                    flags[:, isolated, a] = True
+                    result[name] = freq_ranges(freqs, isolated)
+            if flags.any():
+                _write_flags(st, flags, axes)
+    for name, ranges in result.items():
+        terminal_print(f'{h5parm}: {name}: isolated channels flagged at '
+                       + ', '.join(f'{lo:.1f}-{hi:.1f}' for lo, hi in ranges) + ' MHz')
+    return result
+
+
 def merge_bandpasses(h5list, h5out, normalise=True):
     """
     Combine bandpass h5parms (one time slot each, same frequencies and antennas) into one with a

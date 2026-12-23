@@ -106,7 +106,9 @@ class MS(object):
         '''
         logging.info("- Adaptation of polarisation metadata -")
 
-        correlationTypesNew      = np.array([[5, 6, 7, 8]])
+        # linear feeds (band 5) keep their labels: XX, XY, YX, YY instead of RR, RL, LR, LL
+        linear                   = np.min(self.tpol.getcol("CORR_TYPE")) >= 9
+        correlationTypesNew      = np.array([[9, 10, 11, 12] if linear else [5, 6, 7, 8]])
         correlationProductsNew   = np.array([[[0, 0], [0, 1], [1, 0], [1, 1]]])
         numberOfCorrelationsNew  = 4
 

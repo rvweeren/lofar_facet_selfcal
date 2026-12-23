@@ -3,15 +3,20 @@ parallel hands only.
 
 Stages (each is skipped when it finished in an earlier run in the same directory):
 discover   band, correlations and field roles
+prepare    split the flux calibrator scans, repair them, select the usable channels and flag
 """
 import json
 import os
+import re
 
 from submods.gmrt_cal.discover import ROLES, discover
+from submods.gmrt_cal.prepare import prepare_scans
 from submods.runtime_utils import terminal_print
 
-STAGES = ['discover']
+STAGES = ['discover', 'prepare']
 DISCOVERY = 'misc/gmrtcal_discovery.json'
+# options that change the prepared scans
+PREPARE_OPTIONS = ('gmrtcal_freqrange', 'gmrtcal_flag_antennas', 'gmrtcal_quack')
 
 
 def _marker(stage):
@@ -26,6 +31,28 @@ def _finish(stage, summary):
     with open(_marker(stage), 'w') as f:
         json.dump(summary, f, indent=1, default=str)
     terminal_print(f'gmrtcal: stage {stage} finished')
+
+
+def _scan_ms(name, scan):
+    return f"cal/{re.sub('[^A-Za-z0-9+_-]', '_', name)}.scan{scan:03d}.ms"
+
+
+def _prepare(info, args):
+    """The preparation, or that of an earlier run if the flux calibrators and the options are the same."""
+    request = dict(ms=info['ms'], fluxcal=info['roles']['fluxcal'], **{k: args[k] for k in PREPARE_OPTIONS})
+    if _done('prepare'):
+        with open(_marker('prepare')) as f:
+            result = json.load(f)
+        if result['request'] == request:
+            terminal_print('gmrtcal: stage prepare was finished before')
+            return result
+        os.remove(_marker('prepare'))
+    scans = {_scan_ms(name, scan): (name, info['fields'][name]['field_id'], scan)
+             for name in info['roles']['fluxcal'] for scan in info['fields'][name]['scans']}
+    result = prepare_scans(info['ms'], scans, args)
+    result['request'] = request
+    _finish('prepare', result)
+    return result
 
 
 def write_report_json(info):
@@ -71,4 +98,11 @@ def run_gmrtcal(mslist, args):
         os.makedirs(d, exist_ok=True)
     info = _discover(os.path.abspath(mslist[0].rstrip('/')), args)
     write_report_json(info)
-    terminal_print('gmrtcal: only the discovery of the fields is available, the calibration stages are not')
+    if args['gmrtcal_stopafter'] == 'discover':
+        return
+    # DP3 is linked against MKL: the container's OMP_NUM_THREADS (the core count) would start that many
+    # threads inside each DP3 thread
+    os.environ['OMP_NUM_THREADS'] = '1'
+    os.environ['MKL_NUM_THREADS'] = '1'
+    _prepare(info, args)
+    terminal_print('gmrtcal: the calibration stages after prepare are not available yet')

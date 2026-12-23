@@ -1301,7 +1301,7 @@ def build_parser():
     gmrtcalparser = parser.add_argument_group(
         "-------------------------uGMRT calibrator-based calibration (--gmrtcal) Settings-------------------------")
     gmrtcalparser.add_argument('--gmrtcal',
-                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: only the discovery of the band and the field roles is available; it prints the fields with their roles and writes misc/gmrtcal_discovery.json. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
+                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: the discovery of the band and the field roles (printed, and written to misc/gmrtcal_discovery.json) and the preparation of the flux calibrator scans (in cal/) are available, the calibration itself is not. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
                                action='store_true')
     gmrtcalparser.add_argument('--gmrtcal-fluxcal', default=None, type=arg_as_list,
                                help='Flux density (and bandpass) calibrator field name(s), for example "[\'3C48\',\'3C147\']". By default the fields at the position of 3C48, 3C138, 3C147 or 3C286.')
@@ -1309,6 +1309,15 @@ def build_parser():
                                help='Phase calibrator field name(s). By default the other fields at the position of a source in the VLA calibrator list that were observed in short visits (median at most 17 minutes); with longer visits such a source is a target.')
     gmrtcalparser.add_argument('--gmrtcal-targets', default=None, type=arg_as_list,
                                help='Target field name(s). By default all fields that are not a calibrator.')
+    gmrtcalparser.add_argument('--gmrtcal-freqrange', default=None, type=arg_as_list,
+                               help='Lowest and highest frequency (MHz) to use, for example "[310,480]". By default the range where the flux calibrator amplitudes are not too low compared with the rest of the band.')
+    gmrtcalparser.add_argument('--gmrtcal-flag-antennas', default=None, type=arg_as_list,
+                               help='Antennas to flag in all fields, for example "[\'E04\',\'W03\']". Antennas without signal on a flux calibrator are found and flagged automatically, per scan.')
+    gmrtcalparser.add_argument('--gmrtcal-quack', default=10., type=float,
+                               help='Seconds to flag at the start of every scan (rounded up to whole time slots). The default is 10.')
+    gmrtcalparser.add_argument('--gmrtcal-stopafter', default=None, type=str, choices=['discover', 'prepare'],
+                               help='Stop after this stage.')
+
     add_bool_arg(parser, 'timesplitbefore', default=None,
                  help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal automatically splits the MS only when the time gaps are large. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations. --no-timesplitbefore cannot be combined with --skipbackup for non-LOFAR MSs with an irregular time axis.')
     parser.add_argument('--noarchive',
