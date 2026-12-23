@@ -144,3 +144,111 @@ def flag_noisy_ranges(ms, chunk=5000):
                    + (', '.join(f'{lo:.1f}-{hi:.1f}' for lo, hi in ranges) + ' MHz' if ranges else 'no frequencies')
                    + f'; {100 * bad.mean():.1f}% of all baselines and frequencies')
     return dict(ranges=ranges, fraction=float(bad.mean()))
+
+
+# clip_calibrator: limits in units of the median residual (narrow) and of the model (broad)
+NARROW_LIMIT = 6.
+BROAD_LIMIT = 0.15
+BROAD_MEDIANS = 5.
+SMOOTH_CHANNELS = 32
+BROAD_CHANNELS = 192
+
+
+def _blocks(values, size):
+    """Median over blocks of size channels of a (row, channel, hand) array, NaN for blocks without data."""
+    nrow, nchan, nhand = values.shape
+    padded = np.full((nrow, -(-nchan // size) * size, nhand), np.nan, dtype=values.dtype)
+    padded[:, :nchan] = values
+    return np.nanmedian(padded.reshape(nrow, -1, size, nhand), axis=2)
+
+
+def _smooth(values, size=SMOOTH_CHANNELS):
+    """Median per block of channels, interpolated linearly between the blocks: the slow frequency structure."""
+    nchan = values.shape[1]
+    median = _blocks(values, size)
+    # fill blocks without data with the median of the row, they only matter next to flagged ranges
+    fill = np.nanmedian(median, axis=1, keepdims=True)
+    median = np.where(np.isfinite(median), median, fill)
+    centre = np.clip((np.arange(nchan) - (size - 1) / 2) / size, 0, median.shape[1] - 1)
+    low = np.minimum(centre.astype(int), max(median.shape[1] - 2, 0))
+    high = np.minimum(low + 1, median.shape[1] - 1)
+    weight = (centre - low)[None, :, None]
+    return median[:, low] * (1 - weight) + median[:, high] * weight
+
+
+def residual_outliers(residual, model, profile=None):
+    """
+    Bad samples in the residual of a calibrated bright source.
+
+    Narrow outliers deviate from the slow frequency structure of the same baseline and time slot by
+    more than NARROW_LIMIT times the typical deviation. Broad outliers are wide blocks of channels
+    in which the residual is a large fraction of the model, and large compared with other baselines.
+    The other sources in the field and the slow gain errors of a bright calibrator are neither, but
+    they are well above the noise.
+
+    Parameters
+    ----------
+    residual : numpy.ndarray
+        Calibrated data minus model (row, channel, parallel hand), NaN where flagged.
+    model : numpy.ndarray
+        Model with the same shape.
+    profile : numpy.ndarray or None, optional
+        Typical deviation against frequency (channel, hand) relative to that of the row, from an
+        earlier call. By default it is measured.
+
+    Returns
+    -------
+    (numpy.ndarray, numpy.ndarray, numpy.ndarray)
+        Narrow and broad outliers, and the profile.
+    """
+    import warnings
+    with np.errstate(all='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)  # rows and blocks without data
+        real, imag = residual.real, residual.imag
+        deviation = np.hypot(real - _smooth(real), imag - _smooth(imag))
+        level = np.nanmedian(deviation, axis=1, keepdims=True)
+        if profile is None:
+            profile = np.nanmedian(deviation / level, axis=0)
+            size = max(3, len(profile) // 9) | 1
+            for hand in range(profile.shape[1]):
+                known = np.isfinite(profile[:, hand])
+                line = np.interp(np.arange(len(profile)), np.flatnonzero(known), profile[known, hand]) \
+                    if known.any() else np.ones(len(profile))
+                profile[:, hand] = median_filter(line, size=size, mode='nearest')
+        narrow = deviation > NARROW_LIMIT * level * profile[None]
+        ratio = _blocks(np.abs(residual), BROAD_CHANNELS) / _blocks(np.abs(model), BROAD_CHANNELS)
+        limit = np.maximum(BROAD_LIMIT, BROAD_MEDIANS * np.nanmedian(ratio, axis=0, keepdims=True))
+        broad = np.repeat(ratio > limit, BROAD_CHANNELS, axis=1)[:, :residual.shape[1]] & np.isfinite(real)
+    return narrow, broad, profile
+
+
+def clip_calibrator(ms, datacolumn='CORRECTED_DATA', modelcolumn='MODEL_DATA', chunk=3000):
+    """
+    Flag the outliers (see residual_outliers) of a calibrated calibrator scan, for all correlations.
+
+    Returns
+    -------
+    dict
+        Fraction of the unflagged data flagged as narrow and as broad outliers.
+    """
+    def read(t, start, n, step=1):
+        data, model, flag = (t.getcol(c, start, n, step)[:, :, [0, -1]] for c in (datacolumn, modelcolumn, 'FLAG'))
+        flag |= (t.getcol('ANTENNA1', start, n, step) == t.getcol('ANTENNA2', start, n, step))[:, None, None]
+        return np.where(flag, np.nan, data - model), model
+
+    with table(ms, ack=False, readonly=False) as t:
+        nrow = t.nrows()
+        step = max(1, nrow // chunk)
+        profile = residual_outliers(*read(t, 0, nrow // step, step))[2]  # from rows spread over the scan
+        total = np.zeros(3)
+        for start in range(0, nrow, chunk):
+            n = min(chunk, nrow - start)
+            residual, model = read(t, start, n)
+            narrow, broad, _ = residual_outliers(residual, model, profile)
+            total += np.isfinite(residual).sum(), narrow.sum(), broad.sum()
+            flag = t.getcol('FLAG', start, n)
+            flag |= (narrow | broad).any(axis=2)[:, :, None]
+            t.putcol('FLAG', flag, start, n)
+    result = dict(narrow=float(total[1] / max(total[0], 1)), broad=float(total[2] / max(total[0], 1)))
+    terminal_print(f"{ms}: outliers flagged: {100 * result['narrow']:.2f}% narrow, {100 * result['broad']:.2f}% broad")
+    return result

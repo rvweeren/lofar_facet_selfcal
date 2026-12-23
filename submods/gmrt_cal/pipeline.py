@@ -4,16 +4,20 @@ parallel hands only.
 Stages (each is skipped when it finished in an earlier run in the same directory):
 discover   band, correlations and field roles
 prepare    split the flux calibrator scans, repair them, select the usable channels and flag
+fluxcal    bandpass and flux scale from the flux calibrators
 """
 import json
 import os
 import re
 
 from submods.gmrt_cal.discover import ROLES, discover
+from submods.gmrt_cal.fluxcal import TELESCOPE, calibrate
 from submods.gmrt_cal.prepare import prepare_scans
+from submods.h5_helpers.h5_info import set_refant
+from submods.ms_info import choose_refant_from_ms
 from submods.runtime_utils import terminal_print
 
-STAGES = ['discover', 'prepare']
+STAGES = ['discover', 'prepare', 'fluxcal']
 DISCOVERY = 'misc/gmrtcal_discovery.json'
 # options that change the prepared scans
 PREPARE_OPTIONS = ('gmrtcal_freqrange', 'gmrtcal_flag_antennas', 'gmrtcal_quack')
@@ -46,7 +50,9 @@ def _prepare(info, args):
         if result['request'] == request:
             terminal_print('gmrtcal: stage prepare was finished before')
             return result
-        os.remove(_marker('prepare'))
+        for stage in STAGES[1:]:  # the later stages used the old scans
+            if _done(stage):
+                os.remove(_marker(stage))
     scans = {_scan_ms(name, scan): (name, info['fields'][name]['field_id'], scan)
              for name in info['roles']['fluxcal'] for scan in info['fields'][name]['scans']}
     result = prepare_scans(info['ms'], scans, args)
@@ -55,11 +61,38 @@ def _prepare(info, args):
     return result
 
 
-def write_report_json(info):
+def _setup_refant(mslist, args):
+    """Fix one reference antenna for all solves: --refant, or the one with the least flagged data."""
+    refant = args['refant'] or choose_refant_from_ms(mslist, TELESCOPE)
+    set_refant(refant)
+    terminal_print('Reference antenna for all solves:', refant)
+    return refant
+
+
+def _fluxcal(prepared, args):
+    """The bandpass and flux scale, or that of an earlier run."""
+    if _done('fluxcal'):
+        with open(_marker('fluxcal')) as f:
+            result = json.load(f)
+        if args['refant'] in (None, result['refant']):
+            terminal_print('gmrtcal: stage fluxcal was finished before')
+            set_refant(result['refant'])  # the later stages use the same one
+            return result
+        os.remove(_marker('fluxcal'))
+    mslist = list(prepared['scans'])
+    refant = _setup_refant(mslist, args)
+    result = dict(calibrate(mslist), refant=refant)
+    _finish('fluxcal', result)
+    return result
+
+
+def write_report_json(info, fluxcal=None):
     """Write what the HTML report shows to misc/gmrtcal_report.json."""
     report = dict(telescope='GMRT', band='band ' + info['band'], level=None,
                   roles=dict(fluxcal=info['roles']['fluxcal'], phasecal=info['roles']['phasecal'],
                              targets=info['roles']['targets']), pairing=info['pairing'])
+    if fluxcal is not None:
+        report.update(refant=fluxcal['refant'], bandpass_h5=fluxcal['bandpass'])
     with open('misc/gmrtcal_report.json', 'w') as f:
         json.dump(report, f, indent=1)
 
@@ -104,5 +137,9 @@ def run_gmrtcal(mslist, args):
     # threads inside each DP3 thread
     os.environ['OMP_NUM_THREADS'] = '1'
     os.environ['MKL_NUM_THREADS'] = '1'
-    _prepare(info, args)
-    terminal_print('gmrtcal: the calibration stages after prepare are not available yet')
+    prepared = _prepare(info, args)
+    if args['gmrtcal_stopafter'] == 'prepare':
+        return
+    fluxcal = _fluxcal(prepared, args)
+    write_report_json(info, fluxcal)
+    terminal_print(f"gmrtcal: bandpass {fluxcal['bandpass']}; the stages after fluxcal are not available yet")

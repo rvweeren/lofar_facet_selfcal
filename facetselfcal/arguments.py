@@ -1301,7 +1301,7 @@ def build_parser():
     gmrtcalparser = parser.add_argument_group(
         "-------------------------uGMRT calibrator-based calibration (--gmrtcal) Settings-------------------------")
     gmrtcalparser.add_argument('--gmrtcal',
-                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: the discovery of the band and the field roles (printed, and written to misc/gmrtcal_discovery.json) and the preparation of the flux calibrator scans (in cal/) are available, the calibration itself is not. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
+                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: the discovery of the band and the field roles (printed, and written to misc/gmrtcal_discovery.json), the preparation of the flux calibrator scans (in cal/) and the bandpass and flux scale (h5_solutions/gmrtcal_bandpass.h5) are available, the calibration of the targets is not. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
                                action='store_true')
     gmrtcalparser.add_argument('--gmrtcal-fluxcal', default=None, type=arg_as_list,
                                help='Flux density (and bandpass) calibrator field name(s), for example "[\'3C48\',\'3C147\']". By default the fields at the position of 3C48, 3C138, 3C147 or 3C286.')
@@ -1315,7 +1315,7 @@ def build_parser():
                                help='Antennas to flag in all fields, for example "[\'E04\',\'W03\']". Antennas without signal on a flux calibrator are found and flagged automatically, per scan.')
     gmrtcalparser.add_argument('--gmrtcal-quack', default=10., type=float,
                                help='Seconds to flag at the start of every scan (rounded up to whole time slots). The default is 10.')
-    gmrtcalparser.add_argument('--gmrtcal-stopafter', default=None, type=str, choices=['discover', 'prepare'],
+    gmrtcalparser.add_argument('--gmrtcal-stopafter', default=None, type=str, choices=['discover', 'prepare', 'fluxcal'],
                                help='Stop after this stage.')
 
     add_bool_arg(parser, 'timesplitbefore', default=None,
