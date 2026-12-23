@@ -10,8 +10,10 @@ import numpy as np
 from casacore.tables import taql
 from casacore.tables import table as casacore_table
 
-
-DEFAULT_OFFSET_SECONDS = 17723.0
+try:  # run as a script from the submods directory, or imported as submods.fix_uvw_with_offset
+    from gmrt_geometry import uvw_time_offset
+except ImportError:
+    from submods.gmrt_geometry import uvw_time_offset
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,10 +34,11 @@ def parse_args() -> argparse.Namespace:
         "offset_seconds",
         nargs="?",
         type=float,
-        default=DEFAULT_OFFSET_SECONDS,
+        default=None,
         help=(
             "Constant time offset in seconds to apply during UVW recomputation "
-            f"(default: {DEFAULT_OFFSET_SECONDS:g})"
+            "(default: the offset for which the UVWs computed from the antenna positions "
+            "match the UVW column, measured on the unflagged data)"
         ),
     )
     parser.add_argument(
@@ -146,7 +149,7 @@ def main() -> int:
         action = "Created"
 
     output_ref = quote_table(target_ms)
-    offset = args.offset_seconds
+    offset = uvw_time_offset(str(target_ms)) if args.offset_seconds is None else args.offset_seconds
 
     if args.flagged_only:
         flagged_count = recompute_flagged_only(target_ms, offset)
@@ -155,7 +158,7 @@ def main() -> int:
         flagged_count = None
 
     print(f"{action} {target_ms}")
-    print(f"Applied temporary TIME offset of {offset} s for UVW recomputation")
+    print(f"Applied temporary TIME offset of {offset:.2f} s for UVW recomputation")
     if flagged_count is not None:
         print(f"Updated UVW on {flagged_count} flagged rows only")
     else:

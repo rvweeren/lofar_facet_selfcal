@@ -31,8 +31,10 @@ from casacore import tables # type: ignore
 import gc
 
 try:  # run as a script from the submods directory, or imported as submods.fixuGMRT_revised
+    from gmrt_geometry import fix_antenna_positions
     from table_columns import removecols
 except ImportError:
+    from submods.gmrt_geometry import fix_antenna_positions
     from submods.table_columns import removecols
 
 
@@ -744,6 +746,8 @@ if (__name__ == "__main__"):
             variance = MS.getVarianceRRLL()
             MS.updateCrosshand(variance)
         MS.close()
+        # antenna positions in ITRF (importgmrt leaves the offsets rotated by the array longitude)
+        logging.info(f"Antenna positions of '{MS.ms_file}': {fix_antenna_positions(MS.ms_file)}")
 
     logging.debug('Running time %.0f s' % (time.time() - start_time))
     logging.info('Done.')

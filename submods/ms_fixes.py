@@ -12,6 +12,7 @@ import time
 import numpy as np
 from casacore.tables import table, taql  # type: ignore
 
+from submods.gmrt_geometry import fix_antenna_positions
 from submods.runtime_utils import get_tmpdir, in_tmpdir, run, terminal_print, work_path
 from submods.split_irregular_timeaxis import regularise_ms, split_ms, time_baseline_grid
 from submods.telescopes import telescope_of, unique_telescopes
@@ -629,6 +630,33 @@ def fix_decreasing_frequencies(mslist, block_bytes=200e6):
                             spw.putcell(col, row, values if col == 'CHAN_FREQ' else np.abs(values))
             t.removekeyword(_CHANNEL_FLIP_KEYWORD)
         terminal_print(f'{ms}: channels are now in increasing frequency order')
+
+
+def fix_antenna_positions_gmrt(mslist):
+    """
+    Put the antenna positions of GMRT Measurement Sets in ITRF.
+
+    CASA importgmrt leaves the antenna offsets rotated by the longitude of the array, so DP3 computes
+    wrong UVWs for the time slots it inserts at gaps. See submods/gmrt_geometry.py.
+
+    Parameters
+    ----------
+    mslist : list of str
+        Measurement Sets; the ANTENNA table is modified in place (GMRT MSs with rotated positions only).
+    """
+    for ms in mslist:
+        if telescope_of(ms) != 'GMRT':
+            continue
+        result = fix_antenna_positions(ms)
+        if result == 'fixed':
+            message = f'{ms}: antenna positions rotated to ITRF'
+        elif result == 'correct':
+            message = f'{ms}: antenna positions agree with the UVW column'
+        else:
+            message = (f'WARNING: {ms}: antenna positions not checked, they do not reproduce the UVW column '
+                       'or there are too few unflagged data')
+        terminal_print(message)
+        logging.info(message)
 
 
 def fix_antenna_info_gmrt(mslist, args):

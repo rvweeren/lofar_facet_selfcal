@@ -44,11 +44,10 @@ except ImportError:
              "Run this script inside the provided Singularity container.")
 
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-GMRT_TIME_OFFSET_SECONDS = 17723.0
+try:  # run as a script from the submods directory, or imported as submods.shadow_flag
+    from gmrt_geometry import uvw_time_offset
+except ImportError:
+    from submods.gmrt_geometry import uvw_time_offset
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +169,9 @@ def detect_shadowed_antennas(ms_path: str, tolerance: float = 0.0,
     """
     telescope = _get_telescope_name(ms_path)
     is_gmrt = 'GMRT' in telescope.upper()
-    time_offset = GMRT_TIME_OFFSET_SECONDS if is_gmrt else 0.0
+    # time offset that makes the UVWs from the antenna positions match the UVW column (GMRT positions can be
+    # rotated by the array longitude, see gmrt_geometry.py)
+    time_offset = uvw_time_offset(ms_path) if is_gmrt else 0.0
 
     if is_gmrt:
         print(f"[shadow] Detected telescope '{telescope}': applying {time_offset:.1f} s time offset for UVW calculation")

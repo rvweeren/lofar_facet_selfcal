@@ -160,7 +160,7 @@ from submods.runtime_utils import (_log_machine_info, _run_predict_command,
 # step names for the live status text and the resource chart (functions of standalone modules)
 merge_h5 = _track_resource_step("Merge solutions")(merge_h5)
 compress_h5parms = _track_resource_step("Compress solutions")(compress_h5parms)
-from submods.ms_fixes import (changes_ms_in_place, check_equidistant_times, fix_antenna_info_gmrt, fix_bad_weightspectrum,
+from submods.ms_fixes import (changes_ms_in_place, check_equidistant_times, fix_antenna_info_gmrt, fix_antenna_positions_gmrt, fix_bad_weightspectrum,
                               fix_equidistant_times, fix_GMRT_weights,
                               fix_decreasing_frequencies, fix_interval_mismatch,
                               fix_time_axis_gmrt, fix_uvw,
@@ -7009,6 +7009,8 @@ def main():
     # zero weights result in fully flagged data when doing time/freq averaging in DP3
     if args['start'] == 0:
         fix_GMRT_weights(mslist, args)
+        # GMRT antenna positions in ITRF, before DP3 inserts time slots (with UVWs from the positions)
+        fix_antenna_positions_gmrt(mslist)
         if not args['skip_uv_coverage_plotting']:
             plot_UV_coverage(mslist)
         # fix MS that have a variable reference pointing (like the ELVA)
