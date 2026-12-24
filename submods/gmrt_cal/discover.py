@@ -8,7 +8,7 @@ import numpy as np
 from astropy.coordinates import SkyCoord
 from casacore.tables import table  # type: ignore
 
-from submods.calibrator_models import SETJY_CALIBRATORS
+from submods.calibrator_models import SETJY_CALIBRATORS, SETJY_LOWFREQ_CALIBRATORS
 from submods.runtime_utils import get_logger, terminal_print
 from submods.vla_cal.discover import discover_spws, pair_targets, scan_geometry
 
@@ -20,9 +20,8 @@ MIN_BANDWIDTH_MHZ = 50.
 MODEL_MIN_FREQ_MHZ = {'3C138': 200.}
 # flux density calibrators that have no model in setjy_dp3: too bright, and usually too far from the
 # target, to be its phase calibrator, and not a target either
-UNMODELLED_FLUX_CALIBRATORS = {'3C196': (123.400216, 48.217295),
-                               '3C295': (212.836032, 52.202539),
-                               '3C380': (277.382430, 48.746156)}
+UNMODELLED_FLUX_CALIBRATORS = {'3C295': (212.836032, 52.202539)}
+FLUX_CALIBRATORS = {**SETJY_CALIBRATORS, **SETJY_LOWFREQ_CALIBRATORS}
 VLA_CALIBRATORS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                'facetselfcal', 'data', 'vla_calibrators.csv')
 MATCH_RADIUS_DEG = 0.02
@@ -130,7 +129,7 @@ def discover_fields(ms):
                             scans=[int(s) for s in np.unique(scan[sel])],
                             hours=float(np.sum(interval[sel][index]) / 3600.),
                             visit_minutes=float(np.median(visits[fid])),
-                            flux_calibrator=_match_catalogue(dirs[fid], SETJY_CALIBRATORS),
+                            flux_calibrator=_match_catalogue(dirs[fid], FLUX_CALIBRATORS),
                             unmodelled_flux_calibrator=_match_catalogue(dirs[fid], UNMODELLED_FLUX_CALIBRATORS),
                             vla_calibrator=match_position(dirs[fid], *catalogue))
     return fields
@@ -198,9 +197,9 @@ def assign_roles(fields, minfreq, args):
             source = fields[name]['flux_calibrator'] or fields[name]['unmodelled_flux_calibrator']
             raise ValueError(f'--gmrtcal-fluxcal: no flux density model for {name}'
                              + (f' ({source}) at {minfreq:.0f} MHz' if source else '')
-                             + f', sources with a model: {list(SETJY_CALIBRATORS)}')
+                             + f', sources with a model: {list(FLUX_CALIBRATORS)}')
     if not roles['fluxcal']:
-        raise ValueError(f'--gmrtcal: no usable flux density calibrator ({", ".join(SETJY_CALIBRATORS)}) in the MS, '
+        raise ValueError(f'--gmrtcal: no usable flux density calibrator ({", ".join(FLUX_CALIBRATORS)}) in the MS, '
                          f'fields: {list(fields)}' + ''.join(f'; {n}: {r}' for n, r in unused.items()))
     if not roles['targets']:
         raise ValueError(f'--gmrtcal: no target fields, set --gmrtcal-targets (fields: {list(fields)})')

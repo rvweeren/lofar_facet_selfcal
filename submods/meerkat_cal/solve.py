@@ -111,7 +111,7 @@ def average_for_solve(ms, incol, modelcol, out, timestep=0, freqstep=1, nchan=0)
         if os.path.isdir(msout):
             shutil.rmtree(msout)
         cmd = (f'DP3 numthreads={nthreads()} msin={ms} msin.datacolumn={col} msin.weightcolumn=WEIGHT_SPECTRUM '
-               f'msout={msout} msout.scalarflags=False steps=[avg] avg.type=averager avg.timestep={timestep} avg.freqstep={freqstep}'
+               f'msout={msout} msout.scalarflags=False msout.uvwcompression=False steps=[avg] avg.type=averager avg.timestep={timestep} avg.freqstep={freqstep}'
                + (f' msin.nchan={nchan}' if nchan else ''))
         terminal_print('Average for the solve:', cmd)
         run(cmd, log=True)
@@ -123,7 +123,8 @@ def average_for_solve(ms, incol, modelcol, out, timestep=0, freqstep=1, nchan=0)
 
 @_track_resource_phase("solve")
 def solve_ddecal(ms, h5out, mode, incol, solint=0, nchan=1, modelcol='MODEL_DATA', smoothness=None,
-                 uvlambdamin=None, maxiter=150, timeavg=False, maxchan=None):
+                 uvlambdamin=None, maxiter=150, timeavg=False, maxchan=None, slots=None,
+                 freqavg=1):
     """
     DDECal solve against a model column, without writing data.
 
@@ -157,6 +158,13 @@ def solve_ddecal(ms, h5out, mode, incol, solint=0, nchan=1, modelcol='MODEL_DATA
         For nchan=0: solve on data and model averaged in frequency by the smallest factor that gives
         at most maxchan channels (average_for_solve). Only for data that are coherent over the
         averaged channels. Default None (no averaging).
+    slots : (int, int) or None, optional
+        First time slot and number of time slots to solve on, counted on the regular time grid of the
+        data. Not together with timeavg, maxchan or freqavg. Default None (all).
+    freqavg : int, optional
+        For nchan>0: solve on data and model averaged by this number of channels (average_for_solve);
+        nchan still counts the channels of the MS. Only for data that are coherent over the averaged
+        channels. Default 1.
     """
     timestep = 0 if (timeavg and solint == 0) else 1
     freqstep, nchan_read = 1, 0
@@ -166,6 +174,10 @@ def solve_ddecal(ms, h5out, mode, incol, solint=0, nchan=1, modelcol='MODEL_DATA
         freqstep = -(-nchan_ms // maxchan)
         nchan_read = nchan_divisible(nchan_ms, freqstep)
         nchan_read = 0 if nchan_read == nchan_ms else nchan_read
+    if freqavg > 1 and nchan > 0:
+        with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:
+            nchan_read = nchan_divisible(len(t.getcol('CHAN_FREQ')[0]), freqavg)
+        freqstep, nchan = freqavg, -(-nchan // freqavg)
     avgms = None
     if timestep != 1 or freqstep > 1:
         avgms = ms.rstrip('/') + '.solveavg'
@@ -175,6 +187,8 @@ def solve_ddecal(ms, h5out, mode, incol, solint=0, nchan=1, modelcol='MODEL_DATA
            f'msin.weightcolumn=WEIGHT_SPECTRUM msout= steps=[ddecal] ddecal.type=ddecal ddecal.mode={mode} ddecal.modeldatacolumns=[{modelcol}] '
            f'ddecal.solint={solint} ddecal.nchan={nchan} ddecal.h5parm={h5out} ddecal.maxiter={maxiter} '
            'ddecal.tolerance=1e-5 ddecal.propagatesolutions=True ddecal.flagunconverged=False ')
+    if slots is not None:
+        cmd += f'msin.starttimeslot={slots[0]} msin.ntimes={slots[1]} '
     if smoothness is not None and smoothness > 0:
         cmd += f'ddecal.smoothnessconstraint={smoothness * 1e6} '
     if uvlambdamin is not None:

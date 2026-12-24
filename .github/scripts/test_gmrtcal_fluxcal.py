@@ -80,14 +80,83 @@ def test_align_and_merge(tmp_path):
     assert np.max(np.abs(ratio / ratio[1000] - 1)) < 0.01
 
 
-def test_best_interval(tmp_path):
-    gains = np.concatenate([bandpass(), 2 * bandpass(), 3 * bandpass()])
-    gains[0, :500] = gains[2, :100] = np.nan
-    out = str(tmp_path / 'best.h5')
-    flux.best_interval(write(str(tmp_path / 'all.h5'), gains), out)
-    with tables.open_file(out) as H:
-        for name in ('amplitude000', 'phase000'):
-            st = H.root.sol000._v_children[name]
-            assert st.time[:].tolist() == [1.] and st.val.shape == (1, len(FREQS), 3, 2)
-            assert st.val.attrs['AXES'] == b'time,freq,ant,pol'
-        assert np.allclose(H.root.sol000.amplitude000.val[0], 2 * np.abs(bandpass()[0]))
+def test_align_antenna_dead_in_first_scan(tmp_path):
+    """Such an antenna is aligned to the first scan that has solutions, not averaged with arbitrary phases."""
+    x = (FREQS - FREQS.mean())[None, :, None]
+    scans = [bandpass(), bandpass() * np.exp(1j * 2.), bandpass()]
+    scans[2][:, :, 2] *= np.exp(1j * (3. + 2 * np.pi * 4e-9 * x))
+    scans[0][:, :, 2] = np.nan
+    files = [write(str(tmp_path / f'{i}.h5'), g) for i, g in enumerate(scans)]
+    flux.align_scans(files)
+    merged = str(tmp_path / 'm.h5')
+    flux.merge_bandpasses(files, merged)
+    with tables.open_file(merged) as H:
+        amp, phase = (H.root.sol000._v_children[n].val[0, :, 2] for n in ('amplitude000', 'phase000'))
+    ratio = amp * np.exp(1j * phase) / bandpass()[0, :, 2]
+    assert np.allclose(np.abs(ratio), 1, atol=0.01) and np.allclose(np.angle(ratio / ratio[0]), 0, atol=0.02)
+
+
+def test_cleanest_interval(tmp_path):
+    from casacore.tables import default_ms, makearrcoldesc, maketabdesc, table
+    ms, nbl, nslot, step = str(tmp_path / 'x.ms'), 3, 50, 10.
+    slots = np.delete(np.arange(nslot), [5, 6])  # two time slots are missing
+    flag = np.zeros((nslot, 4, 2), dtype=bool)
+    flag[:24] = flag[36:48, :2] = True           # the last two slots are clean, but too short for an interval
+    default_ms(ms, maketabdesc([makearrcoldesc('FLAG', False, shape=[4, 2])])).close()
+    with table(ms, readonly=False, ack=False) as t:
+        t.addrows(len(slots) * nbl)
+        t.putcol('TIME', np.repeat(5e9 + slots * step, nbl))
+        t.putcol('INTERVAL', np.full(len(slots) * nbl, step))
+        t.putcol('FLAG', np.repeat(flag[slots], nbl, axis=0))
+    assert flux.cleanest_interval(ms, 120.) == (24, 12)
+    assert flux.cleanest_interval(ms, 1e4) == (0, 50)
+
+
+@pytest.mark.parametrize('source, count', [('3C196', 2813), ('3C380', 34)])
+def test_linc_models(source, count, tmp_path):
+    """The total flux density is that of Perley & Butler (2017), the components stay at the source."""
+    from submods.calibrator_models import SETJY_LOWFREQ_CALIBRATORS, pb2017_coefficients
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                          'facetselfcal', 'data', 'setjy')
+    _, coeffs = pb2017_coefficients(source, 2023., folder)
+    with open(os.path.join(folder, source + '_L.skymodel')) as f:
+        lines = [x for x in f if not x.startswith(('Format', '#'))]
+    assert len(lines) == count
+    fields = [x.split('[')[0].split(',') for x in lines]
+    assert sum(float(x[4]) for x in fields) == pytest.approx(10**coeffs[0], rel=1e-5)
+    spectra = {x.split('[')[1].split(']')[0] for x in lines}
+    assert len(spectra) == 1 and [float(c) for c in spectra.pop().split(',')] == pytest.approx(coeffs[1:])
+    ra, dec = SETJY_LOWFREQ_CALIBRATORS[source]
+    for x in fields:
+        h, m, s = (float(v) for v in x[2].split(':'))
+        d, dm, ds = x[3].split('.', 2)
+        assert abs(15 * (h + m / 60 + s / 3600) - ra) * np.cos(np.radians(dec)) < 0.01
+        assert abs(float(d) + float(dm) / 60 + float(ds) / 3600 - dec) < 0.01
+
+
+@pytest.mark.parametrize('frequency, message', [(650e6, None), (3e9, 'below 1.7 GHz')])
+def test_lowfreq_calibrator_band(frequency, message, monkeypatch):
+    from submods import calibrator_models as models
+
+    class Table:
+        def __init__(self, name, **_):
+            self.name = name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def getcol(self, column):
+            if column == 'CHAN_FREQ':
+                return np.array([[frequency]])
+            return np.radians([[models.SETJY_LOWFREQ_CALIBRATORS['3C380']]])
+    monkeypatch.setattr(models, 'table', Table)
+    if message is None:
+        assert models.find_setjy_calibrator('x.ms') == ('3C380', 'L')
+        with pytest.raises(Exception, match='no model image'):
+            models.setjy_casa('x.ms')
+    else:
+        with pytest.raises(Exception, match=message):
+            models.find_setjy_calibrator('x.ms')

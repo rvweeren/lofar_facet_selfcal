@@ -3,10 +3,13 @@
 Which ranges are bad differs from day to day and from baseline to baseline, so they are found per scan and
 per baseline. The difference of the visibilities of two consecutive time slots contains the noise and the
 interference but hardly any signal of the source, so this works without calibration."""
+import multiprocessing
+
 import numpy as np
 from casacore.tables import table  # type: ignore
 from scipy.ndimage import label, median_filter
 
+from submods.meerkat_cal.solve import nthreads
 from submods.runtime_utils import terminal_print
 
 BIN_MHZ = 1.
@@ -24,7 +27,7 @@ SHAPE_FRACTION = 0.35
 MAX_PAIRS = 12
 
 
-def noisy_bins(diff, binsize):
+def noisy_bins(diff, binsize, allbaselines=True):
     """
     Bins with interference, from the visibility differences.
 
@@ -34,6 +37,8 @@ def noisy_bins(diff, binsize):
         Absolute differences (time pair, baseline, channel, hand), NaN where flagged.
     binsize : int
         Number of channels per bin (the last bin can be smaller).
+    allbaselines : bool, optional
+        See flag_noisy_ranges.
 
     Returns
     -------
@@ -66,6 +71,8 @@ def noisy_bins(diff, binsize):
                 count = np.isfinite(block).sum(axis=(0, 2))
                 over = (block > limit[None, :, i, None]).sum(axis=(0, 2))
                 bad[:, i] = (over > BASELINE_FRACTION * np.maximum(count, 1)).any(axis=1)
+    if not allbaselines:
+        return bad, np.zeros(len(starts), dtype=bool)
     used = np.isfinite(diff).any(axis=(0, 3))  # baseline, channel
     used = np.stack([used[:, s:s + binsize].any(axis=1) for s in starts], axis=1)
     fraction = (bad & used).sum(axis=0) / np.maximum(used.sum(axis=0), 1)
@@ -106,7 +113,7 @@ def visibility_differences(ms):
     return diff, baselines, number
 
 
-def flag_noisy_ranges(ms, chunk=5000):
+def flag_noisy_ranges(ms, chunk=5000, allbaselines=True):
     """
     Flag the frequency ranges with strong interference of a one-scan MS, per baseline and where many
     baselines are affected for all baselines.
@@ -117,6 +124,9 @@ def flag_noisy_ranges(ms, chunk=5000):
         Measurement Set of one scan, the FLAG column is changed in place.
     chunk : int, optional
         Number of rows written at once.
+    allbaselines : bool, optional
+        Flag ranges in which many baselines are affected for all baselines. That is for calibrators, where
+        a few remaining baselines give poor solutions. With False only the affected baselines are flagged.
 
     Returns
     -------
@@ -128,7 +138,7 @@ def flag_noisy_ranges(ms, chunk=5000):
         freqs, width = t.getcell('CHAN_FREQ', 0) / 1e6, abs(float(t.getcell('CHAN_WIDTH', 0)[0])) / 1e6
     binsize = max(1, int(round(BIN_MHZ / width)))
     diff, baselines, number = visibility_differences(ms)
-    bad, array = noisy_bins(diff, binsize)
+    bad, array = noisy_bins(diff, binsize, allbaselines)
     channels = np.repeat(bad, binsize, axis=1)[:, :len(freqs)]
     with table(ms, ack=False, readonly=False) as t:
         for start in range(0, t.nrows(), chunk):
@@ -140,9 +150,9 @@ def flag_noisy_ranges(ms, chunk=5000):
     edges = np.flatnonzero(np.diff(np.r_[False, array, False].astype(int)))
     ranges = [(float(freqs[first * binsize] - width / 2),
                float(freqs[min(last * binsize, len(freqs)) - 1] + width / 2)) for first, last in zip(edges[::2], edges[1::2])]
-    terminal_print(f'{ms}: strong interference on all baselines flagged at '
-                   + (', '.join(f'{lo:.1f}-{hi:.1f}' for lo, hi in ranges) + ' MHz' if ranges else 'no frequencies')
-                   + f'; {100 * bad.mean():.1f}% of all baselines and frequencies')
+    where = ', '.join(f'{lo:.1f}-{hi:.1f}' for lo, hi in ranges)
+    terminal_print(f'{ms}: strong interference flagged: {100 * bad.mean():.1f}% of all baselines and frequencies'
+                   + (f', all baselines at {where} MHz' if ranges else ''))
     return dict(ranges=ranges, fraction=float(bad.mean()))
 
 
@@ -152,6 +162,7 @@ BROAD_LIMIT = 0.15
 BROAD_MEDIANS = 5.
 SMOOTH_CHANNELS = 32
 BROAD_CHANNELS = 192
+CLIP_WORKERS = 16
 
 
 def _blocks(values, size):
@@ -222,6 +233,13 @@ def residual_outliers(residual, model, profile=None):
     return narrow, broad, profile
 
 
+def _clip_chunk(residual, model, profile):
+    """Samples to flag, and the number of unflagged, narrow, broad and flagged samples of either hand."""
+    narrow, broad, _ = residual_outliers(residual, model, profile)
+    new = (narrow | broad).any(axis=2)
+    return new, [int(x.sum()) for x in (np.isfinite(residual).any(axis=2), narrow.any(axis=2), broad.any(axis=2), new)]
+
+
 def clip_calibrator(ms, datacolumn='CORRECTED_DATA', modelcolumn='MODEL_DATA', chunk=3000):
     """
     Flag the outliers (see residual_outliers) of a calibrated calibrator scan, for all correlations.
@@ -229,26 +247,30 @@ def clip_calibrator(ms, datacolumn='CORRECTED_DATA', modelcolumn='MODEL_DATA', c
     Returns
     -------
     dict
-        Fraction of the unflagged data flagged as narrow and as broad outliers.
+        Fraction of the unflagged samples (of either hand) that is a narrow or a broad outlier, and that is
+        flagged: an outlier in one hand flags both.
     """
     def read(t, start, n, step=1):
         data, model, flag = (t.getcol(c, start, n, step)[:, :, [0, -1]] for c in (datacolumn, modelcolumn, 'FLAG'))
         flag |= (t.getcol('ANTENNA1', start, n, step) == t.getcol('ANTENNA2', start, n, step))[:, None, None]
         return np.where(flag, np.nan, data - model), model
 
-    with table(ms, ack=False, readonly=False) as t:
+    workers = min(CLIP_WORKERS, nthreads())
+    total = np.zeros(4)
+    # the tables are read and written here, only the statistics are done in other processes
+    with multiprocessing.get_context('fork').Pool(workers) as pool, table(ms, ack=False, readonly=False) as t:
         nrow = t.nrows()
         step = max(1, nrow // chunk)
         profile = residual_outliers(*read(t, 0, nrow // step, step))[2]  # from rows spread over the scan
-        total = np.zeros(3)
-        for start in range(0, nrow, chunk):
-            n = min(chunk, nrow - start)
-            residual, model = read(t, start, n)
-            narrow, broad, _ = residual_outliers(residual, model, profile)
-            total += np.isfinite(residual).sum(), narrow.sum(), broad.sum()
-            flag = t.getcol('FLAG', start, n)
-            flag |= (narrow | broad).any(axis=2)[:, :, None]
-            t.putcol('FLAG', flag, start, n)
-    result = dict(narrow=float(total[1] / max(total[0], 1)), broad=float(total[2] / max(total[0], 1)))
-    terminal_print(f"{ms}: outliers flagged: {100 * result['narrow']:.2f}% narrow, {100 * result['broad']:.2f}% broad")
+        starts = range(0, nrow, chunk)
+        for first in range(0, len(starts), workers):  # a limited number of chunks in memory
+            group = [(start, pool.apply_async(_clip_chunk, (*read(t, start, min(chunk, nrow - start)), profile)))
+                     for start in starts[first:first + workers]]
+            for start, task in group:
+                new, counts = task.get()
+                total += counts
+                t.putcol('FLAG', t.getcol('FLAG', start, len(new)) | new[:, :, None], start, len(new))
+    result = {name: float(n / max(total[0], 1)) for name, n in zip(('narrow', 'broad', 'flagged'), total[1:])}
+    terminal_print(f"{ms}: {100 * result['flagged']:.2f}% of the data flagged as outliers ({100 * result['narrow']:.2f}% narrow, "
+                   f"{100 * result['broad']:.2f}% broad)")
     return result

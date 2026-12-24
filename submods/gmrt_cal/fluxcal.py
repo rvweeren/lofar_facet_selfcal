@@ -13,7 +13,7 @@ from submods.gmrt_cal.rfi import clip_calibrator
 from submods.h5_helpers.solution_qa import (_axes, _from_standard, _to_standard, flag_hard_failures,
                                             flag_isolated_solutions, merge_bandpasses, qa_gains)
 from submods.meerkat_cal import plots
-from submods.meerkat_cal.prepare import flag_fraction, flag_guard, snapshot_flags, time_factor
+from submods.meerkat_cal.prepare import flag_fraction, flag_guard, snapshot_flags
 from submods.meerkat_cal.solve import solve_ddecal, unwrap_phase
 from submods.merge_bandpass import _fit_phase_offset
 from submods.runtime_utils import terminal_print
@@ -26,6 +26,8 @@ BANDPASS_H5 = 'h5_solutions/gmrtcal_bandpass.h5'
 START_INTERVAL = 120.
 # width (MHz) of the frequency blocks of the phase solves
 PHASE_BLOCK_MHZ = 10.
+# averaging (MHz) of the bandpass-corrected data for the phase solves, which makes them faster
+PHASE_AVERAGE_MHZ = 0.4
 # solve cycles; after each one but the last, outliers in the residual are flagged. AOFlagger is only used on
 # the raw data (prepare): on the calibrated data of a bright source it takes the other sources in the field
 # and slow gain changes for interference
@@ -47,39 +49,56 @@ def keep_flags(ms):
                 t.putcol(column, values)
 
 
-def best_interval(h5in, h5out):
-    """Write the time interval with the most valid solutions of an h5parm to h5out, as its only one."""
-    with tables.open_file(h5in) as H:
-        st = H.root.sol000.amplitude000
-        good = np.isfinite(_to_standard(st.val[:], _axes(st)))
-        best = int(np.argmax(good.sum(axis=(1, 2, 3, 4))))
-    shutil.copy(h5in, h5out)
-    with tables.open_file(h5out, 'r+') as H:
-        for name in ('amplitude000', 'phase000'):
-            st = H.root.sol000._v_children[name]
-            axis = _axes(st).index('time')
-            for item in ('val', 'weight'):
-                node = st._v_children[item]
-                values, attr = np.take(node[:], [best], axis=axis), node.attrs['AXES']
-                node.remove()
-                H.create_array(st, item, values).attrs['AXES'] = attr
-            time = st.time[:][[best]]
-            st.time.remove()
-            H.create_array(st, 'time', time)
+def cleanest_interval(ms, length):
+    """
+    The part of a scan with the least flagged data.
+
+    Parameters
+    ----------
+    ms : str
+        Measurement Set of one scan.
+    length : float
+        Length (s); the scan is divided in intervals of about this length.
+
+    Returns
+    -------
+    (int, int)
+        First time slot on the regular time grid, and number of time slots.
+    """
+    with table(ms, ack=False) as t:
+        time, step = t.getcol('TIME'), float(np.median(t.getcol('INTERVAL', 0, min(t.nrows(), 10000))))
+        good = np.concatenate([(~t.getcol('FLAG', start, min(5000, t.nrows() - start))[:, :, [0, -1]]).sum(axis=(1, 2))
+                               for start in range(0, t.nrows(), 5000)])
+    slot = np.round((time - time.min()) / step).astype(int)
+    count = min(max(1, int(round(length / step))), slot.max() + 1)
+    interval = np.minimum(slot // count, (slot.max() + 1) // count - 1)  # not the short rest at the end
+    # the last interval can hold more slots than are used, count only those
+    best = int(np.argmax(np.bincount(interval, weights=good * (slot - interval * count < count))))
+    return best * count, count
 
 
-def phase_block(ms):
-    """Number of channels of about PHASE_BLOCK_MHZ, that divides the band in equal blocks."""
+def phase_blocks(ms):
+    """
+    Frequency blocks and averaging of the phase solves.
+
+    Returns
+    -------
+    (int, int)
+        Number of channels of about PHASE_BLOCK_MHZ, and number of channels to average before the solve
+        (at most PHASE_AVERAGE_MHZ); the second divides the first.
+    """
     with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:
         nchan, width = len(t.getcell('CHAN_FREQ', 0)), abs(float(t.getcell('CHAN_WIDTH', 0)[0])) / 1e6
+    average = max(1, int(PHASE_AVERAGE_MHZ / width))
     nblock = max(1, int(round(nchan * width / PHASE_BLOCK_MHZ)))
-    return int(np.ceil(nchan / nblock))
+    return int(np.ceil(nchan / nblock / average)) * average, average
 
 
 def align_scans(h5list):
     """
     Remove the phase offset and the delay of each bandpass relative to the first one, per antenna and
     polarisation: these change between scans that are hours apart, and are not part of the bandpass.
+    An antenna without solutions in the first scan is aligned to the first scan that has them.
 
     Parameters
     ----------
@@ -97,20 +116,21 @@ def align_scans(h5list):
             st = H.root.sol000.phase000
             names = [a.decode() if isinstance(a, bytes) else str(a) for a in st.ant[:]]
             return _to_standard(st.val[:], _axes(st)), st.freq[:], names, _axes(st)
-    first, freq, names, _ = read(h5list[0])
+    known, freq, names, _ = read(h5list[0])
     f0, removed = float(np.mean(freq)), [{}]
     for h5 in h5list[1:]:
         phase, _, _, axes = read(h5)
         delays = {}
         for a, name in enumerate(names):
             for p in range(phase.shape[4]):
-                diff = phase[0, :, a, 0, p] - first[0, :, a, 0, p]
+                diff = phase[0, :, a, 0, p] - known[0, :, a, 0, p]
                 valid = np.isfinite(diff)
                 if valid.sum() < 10:
                     continue
                 offset, delay = _fit_phase_offset(freq, np.where(valid, diff, 0.), valid, True, f0)
                 phase[0, :, a, 0, p] -= offset + 2 * np.pi * delay * (freq - f0)
                 delays.setdefault(name, []).append(float(delay * 1e9))
+        known = np.where(np.isfinite(known), known, phase)
         with tables.open_file(h5, 'r+') as H:
             H.root.sol000.phase000.val[:] = _from_standard(np.angle(np.exp(1j * phase)), axes)
         removed.append(delays)
@@ -160,17 +180,16 @@ def calibrate_scan(ms):
     tag = os.path.basename(ms).removesuffix('.ms')
     snapshot_flags(ms, 'fluxcal', SNAPSHOT_STAGES)
     setjy_dp3(ms)
-    start, bandpass = (f'h5_solutions/gmrtcal_{name}_{tag}.h5' for name in ('start_intervals', 'start'))
-    solve_ddecal(ms, start, 'complexgain', 'DATA', solint=time_factor(ms, START_INTERVAL), nchan=1)
-    reference(start, telescope=TELESCOPE)
-    flag_hard_failures(start)
-    best_interval(start, bandpass)
-    passes, nblock = [], phase_block(ms)
+    bandpass = f'h5_solutions/gmrtcal_start_{tag}.h5'
+    solve_ddecal(ms, bandpass, 'complexgain', 'DATA', nchan=1, slots=cleanest_interval(ms, START_INTERVAL))
+    reference(bandpass, telescope=TELESCOPE)
+    flag_hard_failures(bandpass)
+    passes, (nblock, average) = [], phase_blocks(ms)
     for cycle in range(NCYCLES):
         phases = f'h5_solutions/gmrtcal_phaseonly_c{cycle}_{tag}.h5'
         with keep_flags(ms):  # channels without a solution in the previous bandpass get another chance
             _selfapply(ms, [bandpass], 'DATA', 'CORRECTED_DATA')
-            solve_ddecal(ms, phases, 'phaseonly', 'CORRECTED_DATA', solint=1, nchan=nblock)
+            solve_ddecal(ms, phases, 'phaseonly', 'CORRECTED_DATA', solint=1, nchan=nblock, freqavg=average)
         reference(phases, telescope=TELESCOPE)
         with keep_flags(ms):
             _selfapply(ms, [phases], 'DATA', 'DATA_PHASEONLY')

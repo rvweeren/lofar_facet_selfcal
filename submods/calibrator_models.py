@@ -22,6 +22,10 @@ SETJY_CALIBRATORS = {'3C147': (85.650575, 49.852009),
                      '3C138': (80.291192, 16.639459),
                      '3C48': (24.422081, 33.159759)}
 
+# more calibrators for setjy_dp3, only below 1.7 GHz: their model structure is from LOFAR images
+SETJY_LOWFREQ_CALIBRATORS = {'3C196': (123.400216, 48.217295),
+                             '3C380': (277.382430, 48.746156)}
+
 # upper frequency edge (Hz) of the VLA bands that have a model image; below 1.7 GHz
 # (including UHF and lower frequencies) the L-band model is used
 SETJY_BANDS = [('L', 1.7e9), ('S', 4.0e9), ('C', 8.0e9), ('X', 12.0e9),
@@ -40,14 +44,15 @@ def find_setjy_calibrator(ms):
     Returns
     -------
     source : str
-        '3C147', '3C286', '3C138' or '3C48'.
+        '3C147', '3C286', '3C138', '3C48', '3C196' or '3C380'.
     band : str
         VLA band letter of the model (L, S, C, X, U, K, A or Q).
 
     Raises
     ------
     Exception
-        If the field is not one of the calibrators or the frequency is above 50 GHz.
+        If the field is not one of the calibrators or the frequency is above 50 GHz (1.7 GHz for 3C196
+        and 3C380).
     """
     with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:
         midfreq = np.mean(t.getcol('CHAN_FREQ')[0])
@@ -59,11 +64,15 @@ def find_setjy_calibrator(ms):
     with table(ms + '::FIELD', ack=False) as t:
         adir = t.getcol('DELAY_DIR')[0][0][:]
     cdatta = SkyCoord(adir[0]*units.radian, adir[1]*units.radian, frame='icrs')
-    for source, (ra, dec) in SETJY_CALIBRATORS.items():
+    calibrators = {**SETJY_CALIBRATORS, **SETJY_LOWFREQ_CALIBRATORS}
+    for source, (ra, dec) in calibrators.items():
         if cdatta.separation(SkyCoord(ra*units.deg, dec*units.deg, frame='icrs')) < 0.05*units.deg:
+            if source in SETJY_LOWFREQ_CALIBRATORS and band != 'L':
+                raise Exception(f'The setjy model of {source} is only valid below 1.7 GHz')
             return source, band
-    terminal_print('No calibrator found in MS that matches the coordinates of 3C147, 3C138, 3C286, or 3C48: cannot use setjy')
-    raise Exception('No calibrator found in MS that matches the coordinates of 3C147, 3C138, 3C286, or 3C48: cannot use setjy')
+    message = f'No calibrator found in MS that matches the coordinates of {", ".join(calibrators)}: cannot use setjy'
+    terminal_print(message)
+    raise Exception(message)
 
 
 def setjy_casa(ms):
@@ -93,6 +102,8 @@ def setjy_casa(ms):
 
     # find which calibrators is present in the MS (this cannot be a mulitsource MS), so fieldid is 0
     source, band = find_setjy_calibrator(ms)
+    if source in SETJY_LOWFREQ_CALIBRATORS:
+        raise Exception(f'CASA setjy has no model image of {source}, use setjy_dp3 (--setjy-method=dp3)')
     modelimage = source + '_' + band + '.im'
     terminal_print('Using model image for CASA setjy: ' + modelimage)
     cmdsetjy = f'python {submodpathc}/casa_setjy.py '
@@ -108,10 +119,12 @@ def setjy_dp3(ms, modelstoragemanager=None):
     """
     Predict the Perley-Butler 2017 model of a VLA flux density calibrator into MODEL_DATA with DP3.
 
-    This is the CASA-free counterpart of setjy_casa. The calibrator (3C147, 3C286, 3C138 or 3C48)
-    and band are found as in setjy_casa. The model is a DP3 skymodel shipped in
-    facetselfcal/data/setjy, made by make_setjy_skymodels.py from the CASA model images
-    (nrao/VLA/CalModels). Its components carry the Perley-Butler 2017 spectrum, so the model is
+    This is the CASA-free counterpart of setjy_casa. The calibrator and band are found as in
+    setjy_casa. The model is a DP3 skymodel shipped in facetselfcal/data/setjy, made by
+    make_setjy_skymodels.py from the CASA model images (nrao/VLA/CalModels), or for 3C196 and 3C380
+    (below 1.7 GHz) from the LOFAR models of LINC. All components of the latter have the spectrum of the
+    whole source, so at higher frequencies the model is less accurate on baselines that resolve the source.
+    The components carry the Perley-Butler 2017 spectrum, so the model is
     scaled per channel like CASA setjy with scalebychan=True. For the time-variable calibrators
     (3C48, 3C138, 3C147) the coefficients of the epoch nearest to the observation are used, as
     CASA does by default. If 3C286 is detected, the polarised model is set as well.
