@@ -1,7 +1,7 @@
 Format = Name, Type, Ra, Dec, I, SpectralIndex, LogarithmicSI, ReferenceFrequency, MajorAxis, MinorAxis, Orientation
 # 3C196 model for setjy_dp3 (facetselfcal) below 1.7 GHz, made with make_setjy_skymodels.py
 # Structure: 3C196-SH-offringa.skymodel of LINC (https://git.astron.nl/RD/LINC, Apache 2.0 licence), 2813 components with their relative flux densities at 150 MHz; changed: spectra and total
-# Spectrum: Perley & Butler 2017 (ApJS 230, 7): log10(S/Jy) = sum_i a_i log10(nu/GHz)^i, a = [1.2872, -0.853, -0.1534, -0.02, 0.0201]
+# Spectrum of the total: Perley & Butler 2017 (ApJS 230, 7): log10(S/Jy) = sum_i a_i log10(nu/GHz)^i, a = [1.2872, -0.853, -0.1534, -0.02, 0.0201]
 s0c0, POINT, 8:13:35.962, 48.12.58.225, -0.0010874405, [-0.853, -0.1534, -0.02, 0.0201], true, 1000000000.0,,,
 s0c1, POINT, 8:13:36.002, 48.12.58.325, 0.00064277279, [-0.853, -0.1534, -0.02, 0.0201], true, 1000000000.0,,,
 s0c2, POINT, 8:13:36.08, 48.12.58.45, -0.00072643495, [-0.853, -0.1534, -0.02, 0.0201], true, 1000000000.0,,,

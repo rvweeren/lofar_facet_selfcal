@@ -11,7 +11,8 @@ from submods.calibrator_models import setjy_dp3
 from submods.gmrt_cal.discover import warn
 from submods.gmrt_cal.rfi import clip_calibrator
 from submods.h5_helpers.solution_qa import (_axes, _from_standard, _to_standard, flag_hard_failures,
-                                            flag_isolated_solutions, merge_bandpasses, qa_gains)
+                                            flag_isolated_solutions, interpolate_bandpass_gaps,
+                                            merge_bandpasses, qa_gains)
 from submods.meerkat_cal import plots
 from submods.meerkat_cal.prepare import flag_fraction, flag_guard, snapshot_flags
 from submods.meerkat_cal.solve import solve_ddecal, unwrap_phase
@@ -34,6 +35,8 @@ PHASE_AVERAGE_MHZ = 0.4
 NCYCLES = 3
 # warn if the amplitude ratio of an antenna between two scans differs more than this from the median
 MAX_GAIN_CHANGE = 0.15
+# gaps in the merged bandpass up to this width (MHz) are filled by interpolation
+MAX_GAP_MHZ = 12.
 
 
 @contextlib.contextmanager
@@ -223,8 +226,8 @@ def calibrate(mslist):
     Returns
     -------
     dict
-        Merged bandpass h5parm, and per scan the flagging passes, the solutions, the removed delays and
-        the amplitude ratios to the first scan.
+        Merged bandpass h5parm, its isolated channels and interpolated gaps, and per scan the flagging
+        passes, the solutions, the removed delays and the amplitude ratios to the first scan.
     """
     scans, inputs = {}, []
     for ms in mslist:
@@ -247,8 +250,9 @@ def calibrate(mslist):
         if changed:
             warn(f'{ms}: the gain amplitudes of {", ".join(changed)} changed relative to the other antennas')
     merge_bandpasses(inputs, BANDPASS_H5)
-    unwrap_phase(BANDPASS_H5)
     # only after merging: a channel without solutions in one scan can have them in another
     isolated = flag_isolated_solutions(BANDPASS_H5)
+    interpolated = interpolate_bandpass_gaps(BANDPASS_H5, maxgap=MAX_GAP_MHZ)
+    unwrap_phase(BANDPASS_H5)
     plots.plot_spectrum(BANDPASS_H5, 'plots/gmrtcal_bandpass.png', 'Bandpass (complexgain, all scans)')
-    return dict(bandpass=BANDPASS_H5, scans=scans, isolated=isolated)
+    return dict(bandpass=BANDPASS_H5, scans=scans, isolated=isolated, interpolated=interpolated)

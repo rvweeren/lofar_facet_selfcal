@@ -122,8 +122,9 @@ def setjy_dp3(ms, modelstoragemanager=None):
     This is the CASA-free counterpart of setjy_casa. The calibrator and band are found as in
     setjy_casa. The model is a DP3 skymodel shipped in facetselfcal/data/setjy, made by
     make_setjy_skymodels.py from the CASA model images (nrao/VLA/CalModels), or for 3C196 and 3C380
-    (below 1.7 GHz) from the LOFAR models of LINC. All components of the latter have the spectrum of the
-    whole source, so at higher frequencies the model is less accurate on baselines that resolve the source.
+    (below 1.7 GHz) from the LOFAR models of LINC. All components of 3C196 have the spectrum of the
+    whole source, so at higher frequencies that model is less accurate on baselines that resolve the source.
+    Those of 3C380 have their own spectra, from the structure at 150 and at 650 MHz.
     The components carry the Perley-Butler 2017 spectrum, so the model is
     scaled per channel like CASA setjy with scalebychan=True. For the time-variable calibrators
     (3C48, 3C138, 3C147) the coefficients of the epoch nearest to the observation are used, as

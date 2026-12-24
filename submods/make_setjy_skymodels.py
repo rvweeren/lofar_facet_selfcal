@@ -21,8 +21,10 @@ to the epoch nearest to the observation, using the JSON file.
 
 3C196 and 3C380 have no VLA model image. With --lincdir their skymodels are made from the LOFAR models
 of LINC (https://git.astron.nl/RD/LINC, skymodels, Apache 2.0 licence): the components and their relative
-flux densities at 150 MHz are kept, and all get the Perley-Butler 2017 spectrum. The spectra in the LINC
-models are fits to a part of the LOFAR bands and are not valid at higher frequencies.
+flux densities at 150 MHz are kept, and the total has the Perley-Butler 2017 spectrum. The spectra in the
+LINC models are fits to a part of the LOFAR bands and are not valid at higher frequencies. The components of
+3C196 all have the spectrum of the total. Those of 3C380 have their own spectra, between their fractions of
+the total at 150 and at 650 MHz (FRACTIONS_650MHZ); outside that range the fractions stay constant.
 
 This only needs to be run when NRAO updates the models; the output is part of the
 repository. Run it in a container with python-casacore and the casadata package, e.g.
@@ -43,6 +45,19 @@ from casacore.tables import table  # type: ignore
 
 SOURCES = ['3C48', '3C138', '3C147', '3C286']
 LINC_MODELS = {'3C196': '3C196-SH-offringa.skymodel', '3C380': '3C380_8h_SH.skymodel'}
+# Flux density fractions of the LINC components at 650 MHz, for sources whose structure changes between the
+# LOFAR and GMRT bands. Components that are not listed have no flux there. 3C380 (core and hot spots with flat
+# spectra in steep-spectrum lobes): fitted to uGMRT band 4 visibilities of the source, on the gain scale of
+# 3C286, with free antenna phases and a penalty on changes from the LINC fractions.
+FRACTIONS_650MHZ = {'3C380': {
+    '3c380_w1_i0_s0_g30': 0.1590, '3c380_w0_i0_s0_g3': 0.1937, '3c380_w0_i0_s0_g0': 0.1437,
+    '3c380_w0_i0_s0_g5': 0.0566, '3c380_w0_i0_s0_g4': 0.0271, '3c380_w0_i0_s0_g2': 0.1463,
+    '3c380_w0_i0_s0_g8': 0.0217, '3c380_w0_i0_s0_g1': 0.0511, '3c380_w0_i0_s0_g6': 0.0084,
+    '3c380_w0_i0_s0_g16': 0.0178, '3c380_w0_i0_s0_g21': 0.0098, '3c380_w0_i0_s0_g20': 0.0210,
+    '3c380_w0_i0_s0_g15': 0.0095, '3c380_w0_i3_s4_g26': 0.0062, '3c380_w0_i0_s0_g7': 0.0114,
+    '3c380_w0_i0_s0_g10': 0.0093, '3c380_w2_i9_s10_g32': 0.0067, '3c380_w0_i0_s0_g18': 0.0073,
+    '3c380_w0_i0_s0_g11': 0.0225, '3c380_w0_i0_s0_g12': 0.0066, '3c380_w0_i0_s0_g22': 0.0129,
+    '3c380_w0_i0_s0_g13': 0.0512}}
 BANDS = ['L', 'S', 'C', 'X', 'U', 'K', 'A', 'Q']
 HEADER = ('Format = Name, Type, Ra, Dec, I, SpectralIndex, LogarithmicSI, ReferenceFrequency, '
           'MajorAxis, MinorAxis, Orientation\n')
@@ -141,9 +156,45 @@ def write_skymodel(outfile, source, band, ra, dec, fraction, coeffs, epoch, stat
             f.write(f'{source}_{band}_{i:04d}, POINT, {rastr}, {decstr}, {flux:.8g}, {spectralindex}, true, 1000000000.0,,,\n')
 
 
+def component_spectra(low, high, coeffs, order=7):
+    """
+    Logarithmic polynomials for components with a changing fraction of a source with a known spectrum.
+
+    The fractions change linearly in log frequency from low at 150 MHz to high at 650 MHz, and are constant
+    outside that range. The sum of the components has the spectrum of the source to
+    about 0.5%.
+
+    Parameters
+    ----------
+    low, high : np.ndarray
+        Fractions per component at 150 and 650 MHz, not negative, each with sum 1.
+    coeffs : list of float
+        Coefficients a_i of log10(S/Jy) = sum_i a_i log10(nu/GHz)^i of the source.
+    order : int, optional
+        Order of the polynomials. Default 7.
+
+    Returns
+    -------
+    np.ndarray
+        Coefficients (component, term) of log10(S/Jy), as in coeffs.
+    """
+    x = np.linspace(np.log10(0.1), np.log10(1.75), 400)
+    part = np.clip((x - np.log10(0.15)) / np.log10(650 / 150), 0, 1)
+    fractions = np.outer(low, 1 - part) + np.outer(high, part)
+    fractions = np.maximum(fractions, 0.01 * np.maximum(low, high)[:, None])  # finite logarithm
+    terms = np.polynomial.polynomial.polyfit(x, np.log10(fractions).T, order).T
+    total = np.log10(np.sum(10**np.polynomial.polynomial.polyval(x, terms.T), axis=0))
+    terms -= np.polynomial.polynomial.polyfit(x, total, order)  # the same factor for all components
+    terms[:, :len(coeffs)] += coeffs
+    return terms
+
+
 def convert_linc_model(lincfile, outfile, source, coeffs):
     """
-    Write a LINC skymodel with the Perley-Butler 2017 spectrum for all components.
+    Write a LINC skymodel with the Perley-Butler 2017 spectrum for the total flux density.
+
+    All components have that spectrum, or for the sources in FRACTIONS_650MHZ their own one
+    (component_spectra).
 
     Parameters
     ----------
@@ -169,16 +220,25 @@ def convert_linc_model(lincfile, outfile, source, coeffs):
     if any(float(c['ReferenceFrequency']) != 150e6 for c in components):
         raise ValueError(f'{lincfile}: the reference frequency of all components has to be 150 MHz')
     total = sum(float(c['I']) for c in components)
-    spectralindex = '[' + ', '.join(f'{c:.6g}' for c in coeffs[1:]) + ']'
+    low = np.array([float(c['I']) for c in components]) / total
+    if source in FRACTIONS_650MHZ:
+        high = np.array([FRACTIONS_650MHZ[source].get(c['Name'], 0.) for c in components])
+        spectra = component_spectra(low, high / high.sum(), coeffs)
+        fluxes = 10**spectra[:, 0]
+        changed = 'changed: fractions between 150 and 650 MHz (see make_setjy_skymodels.py), spectra and total'
+    else:
+        spectra = np.array([coeffs] * len(low))
+        fluxes = low * 10**coeffs[0]  # can be negative
+        changed = 'changed: spectra and total'
     with open(outfile, 'w') as f:
         f.write(HEADER)
         f.write(f'# {source} model for setjy_dp3 (facetselfcal) below 1.7 GHz, made with make_setjy_skymodels.py\n')
         f.write(f'# Structure: {os.path.basename(lincfile)} of LINC (https://git.astron.nl/RD/LINC, Apache 2.0 licence), '
-                f'{len(components)} components with their relative flux densities at 150 MHz; changed: spectra and total\n')
-        f.write(f'# Spectrum: Perley & Butler 2017 (ApJS 230, 7): '
+                f'{len(components)} components with their relative flux densities at 150 MHz; {changed}\n')
+        f.write(f'# Spectrum of the total: Perley & Butler 2017 (ApJS 230, 7): '
                 f'log10(S/Jy) = sum_i a_i log10(nu/GHz)^i, a = {list(coeffs)}\n')
-        for c in components:
-            flux = float(c['I']) / total * 10**coeffs[0]
+        for c, flux, terms in zip(components, fluxes, spectra):
+            spectralindex = '[' + ', '.join(f'{v:.6g}' for v in terms[1:]) + ']'
             shape = [c['MajorAxis'], c['MinorAxis'], c['Orientation']] if c['Type'].upper() == 'GAUSSIAN' else [''] * 3
             f.write(f"{c['Name']}, {c['Type'].upper()}, {c['Ra']}, {c['Dec']}, {flux:.8g}, {spectralindex}, true, "
                     f"1000000000.0,{','.join(shape)}\n")

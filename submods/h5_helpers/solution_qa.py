@@ -697,6 +697,105 @@ def flag_isolated_solutions(h5parm, window=5., minfraction=0.5):
     return result
 
 
+def _fill_gaps(freqs, gains, maxgap, side, order=2):
+    """
+    Fill gaps in one complex spectrum (see interpolate_bandpass_gaps).
+
+    The local delay is taken out first, from the phase steps between neighbouring channels, so that the
+    phases on the two sides connect without a phase wrap.
+    """
+    gains, filled = gains.copy(), np.zeros(len(freqs), dtype=bool)
+    good = np.isfinite(gains) & (np.abs(gains) > 0)
+    width = float(np.median(np.abs(np.diff(freqs))))
+    edges = np.flatnonzero(np.diff(good.astype(int))) + 1
+    for start, stop in zip(edges[:-1], edges[1:]):
+        if good[start] or (stop - start) * width > maxgap * 1e6 * (1 + 1e-6):
+            continue
+        f0 = 0.5 * (freqs[start] + freqs[stop - 1])
+        half = 0.5 * (stop - start) * width
+        below = good & (np.arange(len(freqs)) < start) & (np.abs(freqs - f0) < half + side * 1e6)
+        above = good & (np.arange(len(freqs)) >= stop) & (np.abs(freqs - f0) < half + side * 1e6)
+        if min(below.sum(), above.sum()) * width < 0.5 * side * 1e6:
+            continue
+        use = below | above
+        pairs = np.flatnonzero(use[:-1] & use[1:])
+        unit = gains / np.abs(gains)
+        slope = np.angle(np.sum(unit[pairs + 1] * unit[pairs].conj()))
+        turn = np.exp(1j * slope * (np.arange(len(freqs)) - start))
+        flat = unit * turn.conj()
+        centre = np.angle(flat[use].sum())
+        x = (freqs - f0) / (half + side * 1e6)
+        gap = slice(start, stop)
+        phase = np.polyval(np.polyfit(x[use], np.angle(flat[use] * np.exp(-1j * centre)), order), x[gap])
+        amp = np.polyval(np.polyfit(x[use], np.abs(gains[use]), order), x[gap])
+        if np.all(amp > 0):
+            gains[gap] = amp * np.exp(1j * (phase + centre)) * turn[gap]
+            filled[gap] = True
+    return gains, filled
+
+
+def interpolate_bandpass_gaps(h5parm, maxgap=12., side=5.):
+    """
+    Fill short gaps in a bandpass h5parm by interpolation in frequency, per antenna and polarisation.
+
+    A gap is a range of channels without solutions that has solutions on both sides. Amplitude and phase
+    are interpolated with a second-order polynomial fitted to the solutions on the two sides, after taking
+    out the local delay. Use it after flag_isolated_solutions, on a bandpass with the instrumental response
+    only: ripples in the response that are narrower than the gap are not recovered.
+
+    Parameters
+    ----------
+    h5parm : str
+        h5parm with amplitude000 and phase000, changed in place (interpolated values get weight 1).
+    maxgap : float, optional
+        Largest gap (MHz) to fill. Default 12.
+    side : float, optional
+        Range (MHz) on each side of the gap that is used for the fit; at least half of it must have
+        solutions. Default 5.
+
+    Returns
+    -------
+    dict
+        Per frequency range (MHz, as a string) the antennas for which channels in it were filled.
+        Overlapping gaps of different antennas are one range.
+    """
+    gaps = []
+    with tables.open_file(h5parm, 'r+') as H:
+        soltabs = [H.root.sol000.amplitude000, H.root.sol000.phase000]
+        axes = [_axes(st) for st in soltabs]
+        amp, phase = (_to_standard(st.val[:], a) for st, a in zip(soltabs, axes))
+        weight = [_to_standard(st.weight[:], a) for st, a in zip(soltabs, axes)]
+        freqs = soltabs[0].freq[:]
+        gains = np.where((weight[0] > 0) & (weight[1] > 0), amp * np.exp(1j * phase), np.nan)
+        for a, name in enumerate(soltabs[0].ant[:]):
+            name = name.decode() if isinstance(name, bytes) else str(name)
+            for t, d, p in np.ndindex(gains.shape[0], gains.shape[3], gains.shape[4]):
+                values, filled = _fill_gaps(freqs, gains[t, :, a, d, p], maxgap, side)
+                if not filled.any():
+                    continue
+                amp[t, filled, a, d, p] = np.abs(values[filled])
+                phase[t, filled, a, d, p] = np.angle(values[filled])
+                for w in weight:
+                    w[t, filled, a, d, p] = 1.
+                gaps += [(min(pair), max(pair), name) for pair in freq_ranges(freqs, filled)]
+        if gaps:
+            for st, a, values, w in zip(soltabs, axes, (amp, phase), weight):
+                st.val[:] = _from_standard(values, a)
+                st.weight[:] = _from_standard(w, a)
+    groups = []
+    for lo, hi, name in sorted(gaps):
+        if groups and lo <= groups[-1][1]:
+            groups[-1][1] = max(groups[-1][1], hi)
+            groups[-1][2].add(name)
+        else:
+            groups.append([lo, hi, {name}])
+    result = {f'{lo:.1f}-{hi:.1f}': sorted(names) for lo, hi, names in groups}
+    if result:
+        terminal_print(f'{h5parm}: gaps filled by interpolation (number of antennas): '
+                       + ', '.join(f'{gap} MHz ({len(names)})' for gap, names in result.items()))
+    return result
+
+
 def merge_bandpasses(h5list, h5out, normalise=True):
     """
     Combine bandpass h5parms (one time slot each, same frequencies and antennas) into one with a

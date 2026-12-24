@@ -96,6 +96,31 @@ def test_align_antenna_dead_in_first_scan(tmp_path):
     assert np.allclose(np.abs(ratio), 1, atol=0.01) and np.allclose(np.angle(ratio / ratio[0]), 0, atol=0.02)
 
 
+def test_interpolate_bandpass_gaps(tmp_path):
+    """Short gaps are filled, also with a delay; wide gaps, band edges and dead antennas are not."""
+    from submods.h5_helpers.solution_qa import interpolate_bandpass_gaps
+    truth = bandpass() * np.exp(2j * np.pi * 60e-9 * (FREQS - FREQS[0]))[None, :, None, None]
+    gains = truth.copy()
+    short, wide = (FREQS > 400e6) & (FREQS < 410e6), (FREQS > 340e6) & (FREQS < 360e6)
+    gains[:, short, 0] = gains[:, wide, 1] = np.nan
+    gains[:, 900, 1, 0] = gains[:, :50, 1] = gains[:, :, 2] = np.nan
+    h5 = write(str(tmp_path / 'gap.h5'), gains)
+    result = interpolate_bandpass_gaps(h5)
+    with tables.open_file(h5) as H:
+        soltabs = [H.root.sol000._v_children[n] for n in ('amplitude000', 'phase000')]
+        values = soltabs[0].val[:] * np.exp(1j * soltabs[1].val[:])
+        weights = [st.weight[:] for st in soltabs]
+    assert len(result) == 2 and ['C00'] in result.values() and ['C01'] in result.values()
+    assert np.allclose(values[:, short, 0], truth[:, short, 0], atol=0.02)
+    assert np.allclose(values[:, 900, 1], truth[:, 900, 1], atol=0.01)
+    filled = np.isfinite(gains)
+    filled[:, short, 0] = filled[:, 900, 1] = True
+    assert np.array_equal(np.isfinite(values), filled) and all(np.array_equal(w > 0, filled) for w in weights)
+    before = np.isfinite(gains)
+    assert np.allclose(values[before], truth[before])
+    assert interpolate_bandpass_gaps(h5) == {}
+
+
 def test_cleanest_interval(tmp_path):
     from casacore.tables import default_ms, makearrcoldesc, maketabdesc, table
     ms, nbl, nslot, step = str(tmp_path / 'x.ms'), 3, 50, 10.
@@ -123,9 +148,16 @@ def test_linc_models(source, count, tmp_path):
         lines = [x for x in f if not x.startswith(('Format', '#'))]
     assert len(lines) == count
     fields = [x.split('[')[0].split(',') for x in lines]
-    assert sum(float(x[4]) for x in fields) == pytest.approx(10**coeffs[0], rel=1e-5)
-    spectra = {x.split('[')[1].split(']')[0] for x in lines}
-    assert len(spectra) == 1 and [float(c) for c in spectra.pop().split(',')] == pytest.approx(coeffs[1:])
+    fluxes = np.array([float(x[4]) for x in fields])
+    spectra = np.array([[float(c) for c in x.split('[')[1].split(']')[0].split(',')] for x in lines])
+    assert np.isfinite(fluxes).all() and np.isfinite(spectra).all()
+    logf = np.log10(np.array([0.12, 0.15, 0.327, 0.4, 0.65, 0.75, 1.0, 1.4, 1.7]))
+    components = fluxes[:, None] * 10**sum(spectra[:, [i]] * logf**(i + 1) for i in range(spectra.shape[1]))
+    total = 10**sum(c * logf**i for i, c in enumerate(coeffs))
+    assert components.sum(axis=0) == pytest.approx(total, rel=1e-4 if source == '3C196' else 0.01)
+    if source == '3C380':  # the extended lobes have a steeper spectrum than the compact parts
+        fraction = components[int(np.argmax(components[:, 1]))] / total
+        assert fraction[1] > 0.4 and fraction[4] < 0.2
     ra, dec = SETJY_LOWFREQ_CALIBRATORS[source]
     for x in fields:
         h, m, s = (float(v) for v in x[2].split(':'))
