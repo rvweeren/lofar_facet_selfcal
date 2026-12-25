@@ -13,7 +13,7 @@ from submods.gmrt_cal import pipeline, targets  # noqa: E402
 INFO = dict(ms='/data/x.ms', roles=dict(targets=['A', 'B 2']),
             fields={'A': dict(field_id=1, scans=[2, 5]), 'B 2': dict(field_id=3, scans=[4])})
 PREPARED = dict(startchan=76, nchan=1792)
-ARGS = dict(gmrtcal_flag_antennas=None, gmrtcal_quack=10.)
+ARGS = dict(gmrtcal_flag_antennas=None, gmrtcal_quack=10., gmrtcal_transfer='none')
 
 
 @pytest.fixture
@@ -24,8 +24,8 @@ def calls(tmp_path, monkeypatch):
     open('h5_solutions/b.h5', 'w').close()
     made = []
 
-    def calibrate(ms, name, field, channels, chain, args):
-        assert channels == (76, 1792) and chain == ['h5_solutions/b.h5']
+    def calibrate(ms, name, field, channels, chain, args, transfer):
+        assert channels == (76, 1792) and chain == ['h5_solutions/b.h5'] and not transfer
         made.append(name)
         os.makedirs(targets.target_ms(name), exist_ok=True)
         return dict(ms=targets.target_ms(name), flagged=0.1, noisy={})

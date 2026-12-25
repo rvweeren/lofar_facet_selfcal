@@ -7021,7 +7021,8 @@ def _starting_model_text(config):
         if _config_is_set(config.get(key)):
             return "{} {}".format(label, _path_names(config.get(key)))
     for key, label in (("startfromtgss", "TGSS"), ("startfromvlass", "VLASS"),
-                       ("startfromgsm", "GSM"), ("startfromimage", "image")):
+                       ("startfromgsm", "GSM"), ("startfromsurveys", "LoTSS/RACS"),
+                       ("startfromimage", "image")):
         if _config_flag(config, key):
             return label
     if _config_flag(config, "skymodelsetjy"):

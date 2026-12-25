@@ -186,6 +186,35 @@ def is_mixed(mslist):
     return len(unique_telescopes(mslist)) > 1
 
 
+def gmrtcal_applied(ms, phases=False):
+    """
+    Whether a Measurement Set is a --gmrtcal target output.
+
+    The targets stage of --gmrtcal writes the GMRTCAL_APPLIED keyword in the main table after the
+    calibration and flagging; DP3 copies the keyword to averaged and copied MSs.
+
+    Parameters
+    ----------
+    ms : str
+        Path to the Measurement Set.
+    phases : bool, optional
+        If True, the phases of the phase calibrator must have been applied as well. Default False.
+
+    Returns
+    -------
+    bool
+        True if the main table has the GMRTCAL_APPLIED keyword (with phases: and it lists the phase calibrator
+        phases), False otherwise (or if it cannot be read).
+    """
+    try:
+        with table(str(ms), ack=False) as t:
+            if 'GMRTCAL_APPLIED' not in t.keywordnames():
+                return False
+            return not phases or 'gmrtcal_transfer_phase_' in str(t.getkeyword('GMRTCAL_APPLIED'))
+    except RuntimeError:
+        return False
+
+
 def meerkatcal_applied(ms):
     """
     Whether a Measurement Set is a --meerkatcal target output.

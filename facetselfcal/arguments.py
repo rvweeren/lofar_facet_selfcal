@@ -948,6 +948,14 @@ def build_parser():
                                 help='Flag amplitude solutions below this value, only done if --clipsolutions is set.',
                                 default=0.667,
                                 type=float)
+    flaggingparser.add_argument('--flag-noisy-solutions',
+                                help='Flag antennas, time ranges and frequency ranges in which the phase solutions are noise, and isolated solutions with mostly flagged solutions around them. This needs a phase solve with independent solutions in frequency (at least 10 solutions, set with --nchan-list, and no smoothness constraint); it is not done in cycles with a smoothness constraint. The data are flagged when the solutions are applied. For direction-independent solves only. The default is False, but True for --auto with uGMRT data.',
+                                action=argparse.BooleanOptionalAction,
+                                default=None)
+    flaggingparser.add_argument('--flag-noisy-solutions-start',
+                                help='Selfcal cycle at which --flag-noisy-solutions starts. In earlier cycles, in which the model is still poor, only antennas that give nothing but noise for at least several minutes are flagged. The default is 2.',
+                                type=int,
+                                default=2)
     flaggingparser.add_argument('--restoreflags',
                                 help='Restore flagging column after each selfcal cycle, only relevant if --doflagging=True.',
                                 action='store_true')
@@ -978,7 +986,7 @@ def build_parser():
 
 
     # AOflagger settings
-    add_bool_arg(flaggingparser, 'aoflagger', help='Run AOflagger on input data. With --auto for MeerKAT it is switched on by default (strategy defaultMeerKAT_StokesQUV.lua), except when all input MSs are --meerkatcal outputs, which were already flagged with that strategy after calibration.', default=None, second_name='useaoflagger')
+    add_bool_arg(flaggingparser, 'aoflagger', help='Run AOflagger on input data. With --auto for MeerKAT it is switched on by default (strategy defaultMeerKAT_StokesQUV.lua), except when all input MSs are --meerkatcal outputs, which were already flagged with that strategy after calibration. With --auto for the uGMRT it is switched on by default (strategy bandpass1GMRT_StokesI.lua), except when all input MSs are --gmrtcal outputs.', default=None, second_name='useaoflagger')
     add_bool_arg(flaggingparser, 'aoflaggerbeforeavg',
                                 help='Flag with AOflagger before averaging. The default is True.',
                                 default=True)
@@ -1057,6 +1065,9 @@ def build_parser():
                                   action='store_true')
     startmodelparser.add_argument('--startfromgsm',
                                   help='Start from LINC GSM skymodel.',
+                                  action='store_true')
+    startmodelparser.add_argument('--startfromsurveys',
+                                  help='Start from a sky model made from the component catalogues of LoTSS DR3 (144 MHz) and RACS-low DR1 (888 MHz), which are downloaded for the field. Positions and source shapes come from LoTSS where it has coverage, with spectral indices from RACS (declinations below about +30 degrees). RACS alone is used outside LoTSS, and the GSM model (see --startfromgsm) if the surveys together do not cover the whole field of view or the servers cannot be reached. For the GMRT, MeerKAT, ASKAP and VLA the flux densities are multiplied by the primary beam.',
                                   action='store_true')
     startmodelparser.add_argument('--tgssfitsimage',
                                   help='Start TGSS fits image for model (if not provided use SkyView). The default is None.',
@@ -1301,7 +1312,7 @@ def build_parser():
     gmrtcalparser = parser.add_argument_group(
         "-------------------------uGMRT calibrator-based calibration (--gmrtcal) Settings-------------------------")
     gmrtcalparser.add_argument('--gmrtcal',
-                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: the discovery of the band and the field roles (printed, and written to misc/gmrtcal_discovery.json), the preparation of the flux calibrator scans (in cal/), the bandpass and flux scale (h5_solutions/gmrtcal_bandpass.h5) and the calibrated targets (one MS per target in targets/) are available, gains from the phase calibrator are not. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
+                               help='Calibrate a multi-source uGMRT Measurement Set (all fields in one MS, as made by CASA importgmrt), parallel hands only. Under development: the discovery of the band and the field roles (printed, and written to misc/gmrtcal_discovery.json), the preparation of the flux calibrator scans (in cal/), the bandpass and flux scale (h5_solutions/gmrtcal_bandpass.h5), the gains of the phase calibrators (only with --gmrtcal-transfer) and the calibrated targets (one MS per target in targets/) are available. The input MS is not modified. Data of the GMRT before the upgrade, or of the narrow-band backend, are not supported.',
                                action='store_true')
     gmrtcalparser.add_argument('--gmrtcal-fluxcal', default=None, type=arg_as_list,
                                help='Flux density (and bandpass) calibrator field name(s), for example "[\'3C48\',\'3C147\']". By default the fields at the position of 3C48, 3C138, 3C147, 3C196, 3C286 or 3C380. The model of 3C196 has the source structure at 150 MHz, and that of 3C380 the structure at 150 and 650 MHz: they are less accurate at other frequencies on baselines that resolve the source, so prefer the other calibrators if there is a choice.')
@@ -1315,11 +1326,13 @@ def build_parser():
                                help='Antennas to flag in all fields, for example "[\'E04\',\'W03\']". Antennas without signal on a flux calibrator are found and flagged automatically, per scan.')
     gmrtcalparser.add_argument('--gmrtcal-quack', default=10., type=float,
                                help='Seconds to flag at the start of every scan (rounded up to whole time slots). The default is 10.')
-    gmrtcalparser.add_argument('--gmrtcal-stopafter', default=None, type=str, choices=['discover', 'prepare', 'fluxcal'],
-                               help='Stop after this stage.')
+    gmrtcalparser.add_argument('--gmrtcal-transfer', default='none', type=str, choices=['none', 'amplitude', 'full'],
+                               help='Phase calibrator gains that are applied to the targets, in addition to the bandpass and the flux scale. none (the default): no gains, the phase calibrators are not used. amplitude: the change of the gain amplitude of each antenna and polarisation since the flux calibrator scans. full: also the phases and delays. The gains are solved per scan against a point source, the flux density of the phase calibrator follows from the flux calibrators, and the gains are interpolated in time. Each target uses the nearest phase calibrator on the sky.')
+    gmrtcalparser.add_argument('--gmrtcal-stopafter', default=None, type=str, choices=['discover', 'prepare', 'fluxcal', 'phasecal'],
+                               help='Stop after this stage. With phasecal the gains of the phase calibrators are also solved if --gmrtcal-transfer is none, so that they can be inspected first (plots/gmrtcal_transfer_*.png).')
 
     add_bool_arg(parser, 'timesplitbefore', default=None,
-                 help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal automatically splits the MS only when the time gaps are large. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations. --no-timesplitbefore cannot be combined with --skipbackup for non-LOFAR MSs with an irregular time axis.')
+                 help='Split the MS in time when the time axis is not contiguous. If this option is not set, facetselfcal splits the MS only if the gaps are more than a third of the total time from start to end; otherwise the gaps are filled with flagged data. A few large gaps in a long observation are therefore filled. This is mainly useful for MeerKAT, uGMRT, and (E)VLA observations. --no-timesplitbefore cannot be combined with --skipbackup for non-LOFAR MSs with an irregular time axis.')
     parser.add_argument('--noarchive',
                         help='Do not archive the data.',
                         action='store_true')
@@ -1345,7 +1358,7 @@ def build_parser():
                         help='Create a RESIDUAL_DATA column in the MS at the last selfcal cycle.',
                         action='store_true')
     parser.add_argument('--compute-weightspectrum',
-                        help='Set the WEIGHT_SPECTRUM column in the MS based on the measured variances in RESIDUAL_DATA. Mainly useful for uGMRT observations. This is done at the end of each selfcal cycle. Note: it is important that the visibility units are in Jy for this to work properly.',
+                        help='Set the WEIGHT_SPECTRUM column in the MS based on the measured variances in RESIDUAL_DATA. Mainly useful for uGMRT observations. This is done once, after the last selfcal cycle, with an extra image made with the final solutions. Switched on by --auto for uGMRT DI selfcal. Note: it is important that the visibility units are in Jy for this to work properly.',
                         action='store_true')                        
     parser.add_argument('--phasediff_only',
                         help='For finding only the phase difference, we want to stop after calibrating and before imaging',
@@ -1355,7 +1368,7 @@ def build_parser():
                         default='facetselfcal_config.txt',
                         type=str)
     parser.add_argument('--auto',
-                        help='Trigger fully automated processing for HBA extracted datasets, HBA long baseline facet-calibrators, MeerKAT L-band DI/DD, and MeerKAT UHF-band DI/DD. For DD --auto-directions functionality is used. For MeerKAT DI selfcal of --meerkatcal outputs with a calibrated polarisation angle, polalign is added in the last two cycles (see --auto-polalign).',
+                        help='Trigger fully automated processing for HBA extracted datasets, HBA long baseline facet-calibrators, MeerKAT L-band DI/DD, MeerKAT UHF-band DI/DD, and uGMRT DI (the next step after --gmrtcal). For DD --auto-directions functionality is used. For MeerKAT DI selfcal of --meerkatcal outputs with a calibrated polarisation angle, polalign is added in the last two cycles (see --auto-polalign). For uGMRT DI selfcal, options given on the command line win over the automatic settings; for --gmrtcal outputs the steps that --gmrtcal did are left out (fixed list of bad frequency ranges, first AOFlagger pass), and the weights are set at the end (--compute-weightspectrum).',
                         action='store_true')
     parser.add_argument('--auto-directions',
                         help='Automatically determine directions for DD solves (under development).',

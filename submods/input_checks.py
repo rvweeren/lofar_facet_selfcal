@@ -1918,8 +1918,8 @@ def inputchecker(args, mslist):
         if not checklongbaseline(sorted(args['ms'])[0]) and telescopes == {'LOFAR'}:
             terminal_print('Incomplete input detected, either boxfile or imsize is required')
             raise Exception('Incomplete input detected, either boxfile or imsize is required')
-        elif telescopes == {'MeerKAT'}:
-            if not args['auto'] or args['DDE']:  # auto will set imsize for MeerKAT
+        elif telescopes in ({'MeerKAT'}, {'GMRT'}):
+            if not args['auto'] or args['DDE']:  # auto will set imsize for MeerKAT and GMRT DI runs
                 terminal_print('Incomplete input detected, either boxfile or imsize is required')
                 raise Exception('Incomplete input detected, either boxfile or imsize is required')
         else:

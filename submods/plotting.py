@@ -146,42 +146,59 @@ def _find_ms_time_gaps(ms, timegap_threshold=1800, relative_threshold=0.5,
     return times, full_baseline, gaps
 
 
-def check_large_timegaps_ms(ms, timegap_threshold=1200, relative_threshold=0.5,
-                            ignore_gap=60, skip_time_coverage_plotting=False):
+def filled_time_fraction(times, step):
     """
-    Return whether an MS contains a significant all-baseline time gap.
+    Fraction of the time slots that would be flagged data if the time gaps were filled.
 
-    The normal cadence is estimated from the median difference between unique
-    TIME values. A gap is the excess over that cadence. It is significant when
-    it exceeds ``timegap_threshold`` seconds or ``relative_threshold`` times
-    the combined neighboring continuous observations.
+    Parameters
+    ----------
+    times : numpy.ndarray
+        Unique times of the data (s).
+    step : float
+        Normal time step (s).
+
+    Returns
+    -------
+    float
+        Time in gaps divided by the total time from start to end.
+    """
+    missing = np.diff(times) - step
+    missing = float(np.sum(missing[missing > 0.5 * step]))
+    return missing / (missing + len(times) * step)
+
+
+def check_large_timegaps_ms(ms, max_filled=1. / 3., skip_time_coverage_plotting=False):
+    """
+    Return whether an MS should be split in time because of its time gaps.
+
+    DP3 fills time gaps with flagged data. That is preferred, because the solves and the averaging then have one
+    time axis, unless a large part of the MS would consist of these flagged data. The decision is about all gaps
+    together: a few large gaps in a long observation are filled as well.
 
     Parameters
     ----------
     ms : str
         Path to the Measurement Set.
-    timegap_threshold : float, optional
-        Threshold in seconds for significant gaps.
-    relative_threshold : float, optional
-        Relative threshold against neighboring observations.
-    ignore_gap : float, optional
-        Ignore gaps shorter than this value in seconds.
+    max_filled : float, optional
+        Split if more than this fraction of the MS would be filled.
     skip_time_coverage_plotting : bool, optional
         Do not generate a time-coverage plot.
 
     Returns
     -------
     bool
-        True if significant gaps exist, False otherwise.
+        True if the MS should be split.
     """
-    _, _, gaps = _find_ms_time_gaps(
-        ms, timegap_threshold, relative_threshold, ignore_gap)
-    ms_basename = os.path.basename(ms.rstrip(os.sep))
-    plot_path = os.path.join('plots', f'{ms_basename}.time_coverage.png')
+    times, _, step = _get_ms_time_coverage(ms)
+    fraction = filled_time_fraction(times, step) if step else 0.
     if not skip_time_coverage_plotting:
-        plot_ms_time_coverage(ms, plot_path, timegap_threshold, relative_threshold,
-                              ignore_gap)
-    return bool(gaps)
+        plot_ms_time_coverage(ms, os.path.join('plots', f'{os.path.basename(ms.rstrip(os.sep))}.time_coverage.png'))
+    split = fraction > max_filled
+    if fraction > 0.:
+        terminal_print(f'{ms}: with filled time gaps {100 * fraction:.0f}% of the time slots would be empty: '
+                       + (f'the MS is split at the gaps (limit {100 * max_filled:.0f}%, see --no-timesplitbefore)' if split
+                          else 'the MS is not split'))
+    return split
 
 
 def plot_ms_time_coverage(ms, output_path=None, timegap_threshold=1200,

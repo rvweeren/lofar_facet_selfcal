@@ -311,7 +311,7 @@ jobs:
         run: |
           singularity exec --bind "$(pwd)":/repo --pwd /repo "$FLOCS_IMAGE" \
           bash -c 'python -c "import pytest" 2>/dev/null || python -m pip install --user --quiet pytest; \
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_gmrt_geometry.py .github/scripts/test_gmrtcal_discover.py .github/scripts/test_gmrtcal_prepare.py .github/scripts/test_gmrtcal_fluxcal.py .github/scripts/test_gmrtcal_targets.py'
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -v -p no:cacheprovider .github/scripts/test_gmrt_geometry.py .github/scripts/test_gmrtcal_discover.py .github/scripts/test_gmrtcal_prepare.py .github/scripts/test_gmrtcal_fluxcal.py .github/scripts/test_gmrtcal_phasecal.py .github/scripts/test_gmrtcal_targets.py .github/scripts/test_auto_gmrt.py .github/scripts/test_solution_flagging.py .github/scripts/test_survey_skymodel.py .github/scripts/test_timesplit_decision.py'
 
       - name: Run --auto with facetselfcal
         run: |

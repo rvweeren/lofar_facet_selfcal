@@ -672,6 +672,86 @@ def VLA_pbcor(fitsimage, outfile, freq=None, ms=None, pblimit=0.15, telescope=No
     return _apply_pb_and_write(hdu, img, separation, beam, pblimit, outfile)
 
 
+def _ugmrt_coeffs(freq):
+    """Coefficients for _eval_poly of the (u)GMRT primary beam at a frequency in GHz, see uGMRT_pbcor."""
+    if 0.125 <= freq <= 0.250:
+        coefficients = (-3.089, 39.314, -23.011, 5.037)
+    elif 0.250 < freq <= 0.500:
+        coefficients = (-3.129, 38.816, -21.608, 4.483)
+    elif 0.550 <= freq <= 0.850:
+        coefficients = (-3.263, 42.618, -25.580, 5.823)
+    elif 1.000 <= freq <= 1.460:
+        coefficients = (-2.614, 27.594, -13.268, 2.395)
+    else:
+        raise ValueError(
+            'Frequency must be within a published (u)GMRT band: '
+            '125-250, 250-500, 550-850, or 1000-1460 MHz.'
+        )
+    a, b, c, d = coefficients
+    return (1.0, a / 10**3, b / 10**7, c / 10**10, d / 10**13)
+
+
+def primary_beam_fwhm_deg(telescope, freq):
+    """
+    Approximate FWHM of the primary beam, used to size the region kept by --remove-outside-center auto.
+
+    Parameters
+    ----------
+    telescope : str
+        Telescope name (MeerKAT, GMRT, ASKAP, EVLA, VLA; other telescopes get 1 degree).
+    freq : float
+        Frequency in Hz.
+
+    Returns
+    -------
+    float
+        FWHM in degrees.
+    """
+    if telescope == 'MeerKAT':
+        return (57.5/60)*(1.5e9/freq)  # MeerKAT FWHM primary beam in degr
+    if telescope == 'GMRT':
+        return (32.25/60)*(1.08e9/freq)  # GMRT FWHM primary beam in degr
+    if telescope == 'ASKAP':
+        return 1.83*(850e6/freq)  # ASKAP FWHM primary beam in degr
+    if telescope in ['EVLA', 'VLA']:
+        return (30.0/60)*(1.4e9/freq)  # EVLA/VLA FWHM primary beam in degr
+    return 1.0  # degr
+
+
+def primary_beam_model(telescope, freq):
+    """
+    Approximate primary beam (power) for the flux densities of a starting model.
+
+    Parameters
+    ----------
+    telescope : str
+        Telescope name.
+    freq : float
+        Central frequency of the data (Hz).
+
+    Returns
+    -------
+    callable or None
+        Function of the distance to the pointing centre (deg) and the frequency (Hz). None for telescopes without a
+        beam here, such as LOFAR.
+    """
+    if telescope == 'GMRT':
+        try:
+            coeffs = _ugmrt_coeffs(freq / 1e9)
+        except ValueError:
+            coeffs = None
+        if coeffs is not None:
+            x = np.linspace(0., 2000., 20001)  # (arcmin GHz)^2
+            curve = np.polyval(coeffs[::-1], x)
+            last = int(np.argmin(np.where(np.cumsum(np.diff(curve, prepend=curve[0]) > 0) == 0, curve, np.inf)))
+            # zero beyond the first minimum, where the polynomial has no meaning
+            return lambda r, f: np.where((np.asarray(r) * 60. * f / 1e9)**2 <= x[last],
+                                         np.interp((np.asarray(r) * 60. * f / 1e9)**2, x, curve), 0.)
+    if telescope in ('GMRT', 'MeerKAT', 'ASKAP', 'EVLA', 'VLA'):
+        return lambda r, f: np.exp(-4 * np.log(2) * (np.asarray(r) / primary_beam_fwhm_deg(telescope, f))**2)
+    return None
+
+
 def uGMRT_pbcor(fitsimage, outfile, freq=None, ms=None, pblimit=0.15):
     """
     Apply a (u)GMRT primary beam correction to a FITS image.
@@ -722,23 +802,7 @@ def uGMRT_pbcor(fitsimage, outfile, freq=None, ms=None, pblimit=0.15):
             freq = hdul[0].header['CRVAL3'] / 1e9
         terminal_print('Frequency found from the FITS image [GHz]:', freq)
 
-    if 0.125 <= freq <= 0.250:
-        coefficients = (-3.089, 39.314, -23.011, 5.037)
-    elif 0.250 < freq <= 0.500:
-        coefficients = (-3.129, 38.816, -21.608, 4.483)
-    elif 0.550 <= freq <= 0.850:
-        coefficients = (-3.263, 42.618, -25.580, 5.823)
-    elif 1.000 <= freq <= 1.460:
-        coefficients = (-2.614, 27.594, -13.268, 2.395)
-    else:
-        raise ValueError(
-            'Frequency must be within a published (u)GMRT band: '
-            '125-250, 250-500, 550-850, or 1000-1460 MHz.'
-        )
-
-    coefficient_a, coefficient_b, coefficient_c, coefficient_d = coefficients
-    coeffs = (1.0, coefficient_a / 10**3, coefficient_b / 10**7,
-              coefficient_c / 10**10, coefficient_d / 10**13)
+    coeffs = _ugmrt_coeffs(freq)
 
     hdu, img, separation = _image_separation(fitsimage, ms=ms)
 

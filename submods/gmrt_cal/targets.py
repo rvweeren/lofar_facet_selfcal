@@ -29,7 +29,7 @@ def target_ms(name):
     return f"targets/{re.sub('[^A-Za-z0-9+_-]', '_', name)}.ms"
 
 
-def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args):
+def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args, transfer=()):
     """
     One target scan with the solutions applied, and the zeros, the start of the scan, antennas and
     shadowing flagged. The weights are not changed by the solutions.
@@ -48,12 +48,18 @@ def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args):
         h5parms to apply, in this order.
     args : dict
         facetselfcal options.
+    transfer : list of str, optional
+        h5parms with phase calibrator gains, applied after the chain and interpolated linearly in time.
     """
     raw = out[:-3] + '.raw.ms'
     split_raw(ms, field_id, scan, raw)
     if os.path.isdir(out):
         shutil.rmtree(out)
     applycal, count = applycal_dp3_steps(raw, chain, missingantennabehavior='flag', updateweights=False)
+    if transfer:
+        more, count = applycal_dp3_steps(raw, transfer, missingantennabehavior='flag', updateweights=False,
+                                         start=count, interpolation='linear')
+        applycal += more
     steps, cmd = ['zero'], 'zero.type=preflagger zero.amplmin=1e-30 '
     nquack = quack_slots(raw, args['gmrtcal_quack'])
     if nquack > 0:
@@ -77,7 +83,7 @@ def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args):
     return out
 
 
-def calibrate_target(ms, name, field, channels, chain, args):
+def calibrate_target(ms, name, field, channels, chain, args, transfer=()):
     """
     Calibrated and flagged MS of one target, with all its scans.
 
@@ -94,7 +100,8 @@ def calibrate_target(ms, name, field, channels, chain, args):
     final = target_ms(name)
     scans = {f'{final[:-3]}.scan{scan:03d}.ms': scan for scan in field['scans']}
     with ThreadPoolExecutor(NSCANS) as pool:  # the work is done in subprocesses
-        list(pool.map(lambda out: calibrate_target_scan(ms, field['field_id'], scans[out], out, channels, chain, args), scans))
+        list(pool.map(lambda out: calibrate_target_scan(ms, field['field_id'], scans[out], out, channels, chain, args,
+                                                         transfer), scans))
     noisy = {}
     for out in list(scans):
         if flag_fraction(out) >= 1.:
@@ -112,7 +119,7 @@ def calibrate_target(ms, name, field, channels, chain, args):
         t.copy(final, deep=True)
     with table(final, ack=False, readonly=False) as t, table(next(iter(scans)), ack=False) as first:
         t.putcolkeyword('DATA', 'FAKE_RLLR', first.getcolkeyword('DATA', 'FAKE_RLLR'))
-        t.putkeyword(APPLIED_KEYWORD, ','.join(os.path.basename(h) for h in chain))
+        t.putkeyword(APPLIED_KEYWORD, ','.join(os.path.basename(h) for h in [*chain, *transfer]))
     for out in scans:
         shutil.rmtree(out)
     plot_flags(final, f'plots/gmrtcal_flags_{os.path.basename(final)[:-3]}.png')

@@ -175,6 +175,9 @@ from submods.telescopes import (describe_telescopes, everybeam_telescopes,
                                 mslist_of_telescope, pbcor_function_name,
                                 single_telescope, telescope_of,
                                 telescopes_of, unique_telescopes)
+from submods import auto_gmrt
+from submods.h5_helpers.solution_flagging import flag_dead_antennas, flag_noisy_solutions
+from submods.telescopes import gmrtcal_applied
 from submods.fits_utils import flatten
 from submods.blcal import plot_solutions as plot_blcal_solutions
 from submods.blcal import read_solutions as read_blcal_solutions
@@ -366,7 +369,7 @@ from submods.smearing import (bandwidthsmearing,
                               compute_distance_to_pointingcenter,
                               report_bandwidth_smearing,
                               report_time_smearing)
-from submods.primary_beam import (MeerKAT_pbcor, VLA_pbcor, uGMRT_pbcor,
+from submods.primary_beam import (MeerKAT_pbcor, VLA_pbcor, primary_beam_fwhm_deg, uGMRT_pbcor,
                                   write_primarybeam_info)
 from submods.flagging import (aoflagger_column, clip_DATA,
                               compute_flagging_statistics,
@@ -2783,6 +2786,15 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                         else:
                             corrupt_modelcolumns(ms, parmdbmslist[count], ['MODEL_DATA'], modelstoragemanager=args['modelstoragemanager'])  # Saves disk space
                 else:  # This is the last solve; no other perturbation
+                    if args['flag_noisy_solutions'] and not args['DDE'] and len(modeldatacolumns) <= 1:
+                        # solutions with a smoothness constraint are not independent and cannot be tested
+                        solved = [k for k in range(len(args['soltype_list'])) if selfcalcycle >= soltypecycles_list[k][msnumber]]
+                        free = [parmdb for k, parmdb in zip(solved, parmdbmergelist[msnumber])
+                                if float(smoothnessconstraint_list[k][msnumber] or 0.) == 0.]
+                        if free and selfcalcycle >= args['flag_noisy_solutions_start']:
+                            flag_noisy_solutions(free, plotdir='solution_plots_' + os.path.basename(ms))
+                        elif free:  # the model is still poor
+                            flag_dead_antennas(free[0])
                     # Reverse solution tables ([::-1]) to switch from corrupt to correct; essential as fulljones and diagonal solutions do not commute
                     applycal(ms, parmdbmergelist[msnumber][::-1], msincol='DATA', msoutcol='CORRECTED_DATA',
                              dysco=args['dysco'], modeldatacolumns=modeldatacolumns)  # Saves disk space
@@ -4386,33 +4398,6 @@ def run_blcal(mslist, selfcalcycle, h5list=None):
             terminal_print('Baseline-based calibration apply:', cmd)
             run(cmd)
     _refresh_html_overview()
-
-
-def primary_beam_fwhm_deg(telescope, freq):
-    """
-    Approximate FWHM of the primary beam, used to size the region kept by --remove-outside-center auto.
-
-    Parameters
-    ----------
-    telescope : str
-        Telescope name (MeerKAT, GMRT, ASKAP, EVLA, VLA; other telescopes get 1 degree).
-    freq : float
-        Frequency in Hz.
-
-    Returns
-    -------
-    float
-        FWHM in degrees.
-    """
-    if telescope == 'MeerKAT':
-        return (57.5/60)*(1.5e9/freq)  # MeerKAT FWHM primary beam in degr
-    if telescope == 'GMRT':
-        return (32.25/60)*(1.08e9/freq)  # GMRT FWHM primary beam in degr
-    if telescope == 'ASKAP':
-        return 1.83*(850e6/freq)  # ASKAP FWHM primary beam in degr
-    if telescope in ['EVLA', 'VLA']:
-        return (30.0/60)*(1.4e9/freq)  # EVLA/VLA FWHM primary beam in degr
-    return 1.0  # degr
 
 
 def label_facets_for_wsclean(facetregionfile, h5list, ms):
@@ -6094,12 +6079,15 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
             else:
                 args['imsize'] = 12000 # default for MeerKAT in DI auto mode 
 
+    if args['auto'] and telescope == 'GMRT' and not args['DDE'] and not args['bandpass'] and args['imsize'] is None:
+        args['imsize'] = auto_gmrt.AUTO_IMSIZE
+
     # the input check lets long-baseline LOFAR data through without --imsize/--boxfile, but a default
     # is set above only for HBA with --auto or --delaycal (and the check is skipped with --testing)
     if args['imsize'] is None:
         msg = ('Incomplete input detected, either boxfile or imsize is required (a default image size '
                'is only set for LOFAR HBA long-baseline data with --auto or --delaycal, and for MeerKAT '
-               'with --auto without --DDE)')
+               'and the GMRT with --auto without --DDE)')
         terminal_print(msg)
         raise Exception(msg)
 
@@ -6146,6 +6134,14 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
             args['antenna_smoothness_factors_list'] = ['core:1,remote:0.5',None,None,None]
             args['antennaconstraint_list'] = [None,None,'core',None]
             args['forwidefield'] = True
+
+    # GMRT auto settings, direction-independent selfcal only
+    if args['auto'] and telescope == 'GMRT' and not args['DDE'] and not args['bandpass']:
+        gmrt_applied = all(gmrtcal_applied(ms) for ms in mslist)
+        gmrt_phases = all(gmrtcal_applied(ms, phases=True) for ms in mslist)
+        gmrt_changed = auto_gmrt.auto_settings(args, freq, gmrt_applied, build_parser().get_default, gmrt_phases)
+        if create_directories:  # not in the preview of check_frequency_averaging_steps
+            auto_gmrt.report(args, gmrt_changed, gmrt_applied, gmrt_phases)
 
     # MeerkAT auto settings
     if args['auto'] and telescope == 'MeerKAT':
@@ -7061,11 +7057,14 @@ def main():
     if args['remove_flagged_from_startend']:
         mslist = sorted(remove_flagged_data_startend(mslist))
 
-    if args['auto'] and single_telescope(mslist) == 'MeerKAT' and not args['DDE']:
+    if args['auto'] and single_telescope(mslist) in ('MeerKAT', 'GMRT') and not args['DDE']:
         if args['removemostlyflaggedstations'] is None:  # not set by user, so we can decide based on auto settings
-            args['removemostlyflaggedstations'] = True  # for MeerKAT auto remove mostly flagged stations
+            args['removemostlyflaggedstations'] = True  # for MeerKAT and GMRT auto remove mostly flagged stations
 
     avgfreqstep = check_frequency_averaging_steps(mslist, args)
+
+    if args['auto'] and single_telescope(mslist) == 'GMRT' and args['aoflagger'] and args['aoflagger_strategy'] is None:
+        args['aoflagger_strategy'] = auto_gmrt.INPUT_AOFLAGGER_STRATEGY  # needed before basicsetup
 
     if not args['skipbackup']:  # work on copy of input data as a backup
         terminal_print('Creating a copy of the data and work on that....')
@@ -7092,7 +7091,9 @@ def main():
     remove_syspower(mslist)
 
     # flag known bad frequencies for uGMRT data
-    if args['start'] == 0: flag_uGMRT_badfreqs(mslist, args)
+    # (--auto on --gmrtcal outputs: interference was recognised in the data themselves)
+    if args['start'] == 0:
+        flag_uGMRT_badfreqs([ms for ms in mslist if not (args['auto'] and gmrtcal_applied(ms))], args)
 
     # take out bad WEIGHT_SPECTRUM values if weightspectrum_clipvalue is set
     if args['weightspectrum_clipvalue'] is not None and args['start'] == 0:
@@ -7856,6 +7857,10 @@ def main():
                 mslist, force=args['compute_weightspectrum']
                 or (i in args['aoflagger_residualdata_selfcalcycle_list'] and args['aoflagger_residualdata'])
                 or (i in args['aoflagger_correcteddata_selfcalcycle_list'] and args['aoflagger_correcteddata']))
+
+        # --auto for the GMRT: wider solution intervals if the solutions are noisy, smoothness constraint in the last cycles
+        auto_gmrt.adapt_intervals(i, mslist, np.ptp(get_chan_freqs(mslist[0])), nchan_list, solint_list)
+        auto_gmrt.cycle_settings(i, args, nchan_list, smoothnessconstraint_list)
 
         # CALIBRATE AND APPLYCAL
         wsclean_h5list = calibrateandapplycal(mslist, i, solint_list, nchan_list, 

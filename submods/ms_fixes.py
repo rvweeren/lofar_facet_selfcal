@@ -506,7 +506,7 @@ def fix_time_axis_gmrt(mslist, args):
                terminal_print('Time axis interval set to', intervalprecise)
 
 
-def fix_interval_mismatch(mslist, tolerance=1e-3):
+def fix_interval_mismatch(mslist, tolerance=1e-3, max_drift=5e-3):
     """
     Set the INTERVAL column to the actual time step when the two disagree.
 
@@ -514,35 +514,43 @@ def fix_interval_mismatch(mslist, tolerance=1e-3):
     by a slightly different amount (for example ATCA data with INTERVAL = 9.99 s and a 10.0 s
     cycle), DP3 inserts a fully flagged dummy time slot whenever a time stamp drifts off that grid.
     The output then has an irregular time axis, which is split into many tiny MSs. Setting INTERVAL
-    to the median time step (gaps excluded) avoids this. EXPOSURE and TIME are not changed. LOFAR
-    data and MSs with more than one INTERVAL value (BDA data, for example) are skipped.
+    to the time step (gaps excluded) avoids this. EXPOSURE and TIME are not changed. LOFAR data and
+    MSs with different INTERVAL values (BDA data, for example) are skipped; values that agree within
+    the tolerance count as one value.
+
+    A difference far below a millisecond matters too in a long observation, because it adds up over the
+    time slots: DP3 inserts a time slot when the sum reaches about 0.01 s.
 
     Parameters
     ----------
     mslist : list of str
         Measurement Sets, modified in place.
     tolerance : float, optional
-        Largest allowed difference (s) between INTERVAL and the median time step. Default 1e-3.
+        Largest allowed difference (s) between INTERVAL and the time step. Default 1e-3.
+    max_drift : float, optional
+        Largest allowed sum (s) of that difference over all time slots, from start to end. Default 5e-3.
     """
     for ms in mslist:
         if telescope_of(ms) == 'LOFAR':
             continue
         with table(ms, ack=False, readonly=False) as t:
             intervals = np.unique(t.getcol('INTERVAL'))
-            if len(intervals) != 1:
+            if len(intervals) == 0 or intervals[-1] - intervals[0] > tolerance:
                 continue
             times = np.unique(t.getcol('TIME'))
             if len(times) < 3:
                 continue
             steps = np.diff(times)
-            steps = steps[steps < 1.5 * np.median(steps)]  # leave out gaps between scans
-            timestep = np.median(steps)
-            if abs(intervals[0] - timestep) <= tolerance:
+            steps = steps[np.abs(steps / np.median(steps) - 1.) < 0.1]  # leave out gaps between scans
+            # the mean is more precise than the median: single steps are rounded to about 1e-6 s
+            timestep = np.mean(steps)
+            difference = np.max(np.abs(intervals - timestep))
+            if difference <= tolerance and difference * (times[-1] - times[0]) / timestep <= max_drift:
                 continue
             t.putcol('INTERVAL', np.full(t.nrows(), timestep))
         terminal_print(f'{ms}: INTERVAL ({intervals[0]} s) differs from the time step ({timestep} s); '
                        'INTERVAL set to the time step to avoid DP3 inserting flagged time slots')
-        logging.info('%s: INTERVAL changed from %s s to the median time step %s s', ms, intervals[0], timestep)
+        logging.info('%s: INTERVAL changed from %s s to the time step %s s', ms, intervals[0], timestep)
 
 
 _CHANNEL_FLIP_KEYWORD = 'FACETSELFCAL_CHANNEL_FLIP'

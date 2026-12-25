@@ -16,7 +16,10 @@ from astroquery.skyview import SkyView
 from casacore.tables import table  # type: ignore
 
 from submods.facet_directions import polygon_bounding_box, read_extract_region
+from submods.primary_beam import primary_beam_model
 from submods.runtime_utils import get_logger, run, terminal_print
+from submods.survey_skymodel import model_radius, survey_skymodel
+from submods.telescopes import telescope_of
 
 # facetselfcal package directory and submods directory, same values as datapath
 # and submodpath in main.py
@@ -148,6 +151,49 @@ def getGSM(ms_input, SkymodelPath='gsm.skymodel', Radius="5.", DoDownload="Force
     skymodel.write(clobber=True)
 
     return SkymodelPath
+
+
+def get_survey_skymodel(ms, SkymodelPath, radius):
+    """
+    Starting sky model from LoTSS DR3 and RACS-low DR1, or from the GSM if these do not cover the field.
+
+    Parameters
+    ----------
+    ms : str
+        Measurement Set, for the pointing, the frequency and the telescope.
+    SkymodelPath : str
+        Output sky model.
+    radius : float
+        Radius of the model (deg).
+
+    Returns
+    -------
+    str
+        Sky-model path.
+    """
+    ra, dec = grab_coord_MS(ms)
+    with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:
+        freqs = t.getcol('CHAN_FREQ')
+    freq, bandwidth = float(np.mean(freqs)), float(np.ptp(freqs))
+    beam = primary_beam_model(telescope_of(ms), freq)
+    if survey_skymodel(ra, dec, freq, bandwidth, radius, SkymodelPath, beam):
+        return SkymodelPath
+    terminal_print('--startfromsurveys: using the GSM sky model instead')
+    getGSM(ms, SkymodelPath=SkymodelPath, Radius=str(model_radius(radius, freq, beam)))
+    if beam is not None:
+        apply_beam_to_skymodel(SkymodelPath, ra, dec, lambda r: beam(r, freq))
+    return SkymodelPath
+
+
+def apply_beam_to_skymodel(path, ra, dec, beam):
+    """Multiply the flux densities in a sky model file by beam(distance to ra, dec in deg)."""
+    import lsmtool  # type: ignore
+    model = lsmtool.load(path)
+    position = SkyCoord(np.asarray(model.getColValues('Ra'), dtype=float),
+                        np.asarray(model.getColValues('Dec'), dtype=float), unit='deg')
+    response = beam(position.separation(SkyCoord(ra, dec, unit='deg')).deg)
+    model.setColValues('I', np.asarray(model.getColValues('I'), dtype=float) * response)
+    model.write(path, clobber=True)
 
 
 def makeBBSmodelforFITS(filename, extrastrname=''):
@@ -448,6 +494,8 @@ def set_skymodels_external_surveys(args, mslist):
         Flag to start from VLASS survey data
         - startfromgsm : bool
         Flag to start from Global Sky Model
+        - startfromsurveys : bool
+        Flag to start from the LoTSS DR3 and RACS-low DR1 catalogues
         - startfromimage : bool
         Flag to start from arbitrary FITS image
         - skymodel : str or None
@@ -525,6 +573,16 @@ def set_skymodels_external_surveys(args, mslist):
             else:
                 terminal_print('You cannot provide a skymodel/skymodelpointsource manually while using --startfromgsm')
                 raise Exception('You cannot provide a skymodel/skymodelpointsource manually while using --startfromgsm')
+
+    # --- LoTSS DR3 and RACS-low DR1 ---
+    for mstmp_id, mstmp in enumerate(mslist_return_stack(mslist, args['stack'])):
+        if args['startfromsurveys'] and args['start'] == 0:
+            if args['skymodel'] is None and args['skymodelpointsource'] is None and not args['startfromgsm']:
+                skymodel_list.append(get_survey_skymodel(mstmp, 'surveys' + str(mstmp_id) + '.skymodel',
+                                                         args['pixelscale'] * args['imsize'] / 3600.))
+            else:
+                raise Exception('You cannot use --startfromsurveys together with --startfromgsm, --skymodel or '
+                                '--skymodelpointsource')
 
     # --- Arbitrary FITS image ---
     for mstmp_id, mstmp in enumerate(mslist_return_stack(mslist, args['stack'])):

@@ -276,9 +276,9 @@ def plot_flags(ms, outname, chunk=5000):
     plt.close(fig)
 
 
-def prepare_scans(ms, scans, args):
+def prepare_scans(ms, scans, args, channels=None):
     """
-    Prepare the flux calibrator scans.
+    Prepare calibrator scans.
 
     Parameters
     ----------
@@ -288,6 +288,9 @@ def prepare_scans(ms, scans, args):
         (field name, field id, scan number) per output MS.
     args : dict
         facetselfcal options.
+    channels : (int, int) or None, optional
+        First channel and number of channels to use. By default they are found from the amplitudes, which
+        is for bright flux calibrators. With given channels, scans of less than two time slots are left out.
 
     Returns
     -------
@@ -298,9 +301,20 @@ def prepare_scans(ms, scans, args):
     raws = {out: out[:-3] + '.raw.ms' for out in scans}
     with ThreadPoolExecutor(NSPLIT) as pool:  # the work is done in subprocesses
         list(pool.map(lambda out: split_raw(ms, scans[out][1], scans[out][2], raws[out]), scans))
-    stats = {out: scan_statistics(raw) for out, raw in raws.items()}
+    stats = {}
+    for out, raw in list(raws.items()):
+        try:
+            stats[out] = scan_statistics(raw)
+        except ValueError as error:
+            if channels is None:
+                raise
+            warn(f'{error}, left out')
+            shutil.rmtree(raws.pop(out))
+    if not stats:
+        return dict(scans={})
     freqs = next(iter(stats.values()))['freqs']
-    startchan, nchan = usable_channels(freqs, [s['amplitude'] for s in stats.values()], args['gmrtcal_freqrange'])
+    startchan, nchan = channels or usable_channels(freqs, [s['amplitude'] for s in stats.values()],
+                                                   args['gmrtcal_freqrange'])
     half = abs(freqs[1] - freqs[0]) / 2
     freqrange = [float((freqs[startchan] - half) / 1e6), float((freqs[startchan + nchan - 1] + half) / 1e6)]
     terminal_print(f'Usable band: {freqrange[0]:.1f}-{freqrange[1]:.1f} MHz ({nchan} of {len(freqs)} channels, '
