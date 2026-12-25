@@ -7357,7 +7357,8 @@ def _run_summary_html(run_root, site_dir, config, artifacts, logs, status):
             _summary_band("Reports", _linked_report_facts(run_root, site_dir)),
         ]
         return _run_summary_section(
-            "Calibration settings and fields; full details on the Calibration and Polarisation pages.",
+            "Calibration settings and fields; full details on the {}.".format(
+                "Calibration solutions page" if _calibration_mode(config) == "gmrtcal" else "Calibration and Polarisation pages"),
             bands, logs)
 
     last_cycle = None
@@ -7557,7 +7558,8 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         metrics = [
             (facetselfcal_version, "facetselfcal Version"),
             (len(ms_inputs), "Input MS Datasets"),
-            ("{} {}".format(mode, level if _config_is_set(level) else "").strip(), "Calibration Level"),
+            ("{} {}".format(mode, level if _config_is_set(level) else "").strip(),
+             "Calibration Mode" if mode == "gmrtcal" else "Calibration Level"),
             (_calibration_stage_text(run_root, mode), "Pipeline Stage"),
             (logs["warning_count"] + logs["error_count"], "Warnings and Errors"),
         ]
@@ -10437,6 +10439,171 @@ def _treemf_section(run_root, site_dir, ms_inputs):
     )
 
 
+def _percent(value):
+    value = _float_or_none(value)
+    return "-" if value is None else "{:.1f}%".format(100.0 * value)
+
+
+def _simple_table(headers, rows):
+    """HTML table; the first column of rows (plain text) is the row header, numeric columns start with '#'."""
+    numeric = [h.startswith("#") for h in headers]
+    head = "".join('<th scope="col"{}>{}</th>'.format(' class="numeric"' if n else "", _escape(h.lstrip("#")))
+                   for h, n in zip(headers, numeric))
+    body = "".join("<tr>{}</tr>".format("".join(
+        '<th scope="row"><code>{}</code></th>'.format(_escape(cell)) if i == 0
+        else '<td{}>{}</td>'.format(' class="numeric"' if numeric[i] else "", _escape(cell))
+        for i, cell in enumerate(row))) for row in rows)
+    return ('<div class="table-scroll"><table class="data-table"><thead><tr>{}</tr></thead>'
+            "<tbody>{}</tbody></table></div>".format(head, body))
+
+
+def _noisy_solutions_section(run_root, ms_inputs):
+    """Solutions flagged by --flag-noisy-solutions per measurement set and cycle
+    (solution_plots_<ms>/noisy_solutions_*.json), or '' when absent."""
+    rows = []
+    for path in sorted(run_root.glob("solution_plots_*/noisy_solutions_*.json")):
+        try:
+            data = _mapping(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            continue
+        match = re.search(r"selfcalcycle(\d+)", path.name)
+        if not data or not match:
+            continue
+        partly = _mapping(data.get("antennas_partly"))
+        ranges = [v for v in data.get("freqs") or [] if isinstance(v, (list, tuple)) and len(v) == 2]
+        rows.append((
+            int(match.group(1)), path.parent.name.removeprefix("solution_plots_"),
+            str(data.get("test") or ""), _percent(data.get("new")) if data.get("applied", True) else "nothing (too many)",
+            ", ".join(_string_list(data.get("antennas"))) or "-",
+            ", ".join("{} ({:.0f}%)".format(a, 100.0 * (_float_or_none(f) or 0.0)) for a, f in sorted(partly.items())) or "-",
+            ", ".join("{:.1f}-{:.1f}".format(*v) for v in ranges) or "-",
+        ))
+    if not rows:
+        return ""
+    rows.sort()
+    table = _simple_table(
+        ("Measurement set", "#Cycle", "Test", "#Newly flagged", "Antennas flagged completely",
+         "Antennas flagged part of the time", "Frequencies flagged for all antennas (MHz)"),
+        [(_configured_ms_label(row[1], ms_inputs), str(row[0])) + row[2:] for row in rows])
+    return _section(
+        "Flagged solutions",
+        table + '<p class="page-intro">The flags are applied to the data and stay there, so that later cycles only list '
+        "what is new. The plots noisy_solutions_* on the pages per cycle show the noise and the flags per antenna and "
+        "time.</p>",
+        "Antennas, times and frequencies in which the phase solutions are noise (--flag-noisy-solutions).",
+        section_id="flagged-solutions",
+    )
+
+
+def _gmrtcal_stage(run_root, stage):
+    """Result of a finished --gmrtcal stage, or {}."""
+    try:
+        return _mapping(json.loads((run_root / "misc" / "gmrtcal_{}.done".format(stage)).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+
+
+def _gmrtcal_plots(run_root, site_dir, pattern, caption):
+    """Figures of the plots that match the pattern; caption gets the text at the place of the *."""
+    before, after = pattern.split("*")
+    return "".join(
+        _figure(path, site_dir, caption.format(path.name[len(before):len(path.name) - len(after)]))
+        for path in sorted((run_root / "plots").glob(pattern)))
+
+
+def _gmrtcal_scan_rows(scans, solves):
+    """Table rows of calibrator scans: preparation and the residual of the last solve."""
+    rows = []
+    for ms, item in sorted(scans.items()):
+        item, solve = _mapping(item), _mapping(solves.get(ms))
+        passes = [_mapping(p) for p in solve.get("passes") or []]
+        last = passes[-1] if passes else solve
+        flagged = last.get("flagged_after", last.get("flagged", item.get("flagged")))
+        ranges = [v for v in _mapping(item.get("noisy")).get("ranges") or [] if isinstance(v, (list, tuple)) and len(v) == 2]
+        rows.append((
+            Path(ms).name.removesuffix(".ms"), ", ".join(sorted(_mapping(item.get("antennas")))) or "-",
+            ", ".join("{:.0f}-{:.0f}".format(*v) for v in ranges) or "-", _percent(flagged), _percent(last.get("residual"))))
+    return rows
+
+
+_GMRTCAL_SCAN_HEADERS = ("Scan", "Antennas without signal", "Strong interference (MHz)", "#Flagged", "#Residual / model")
+
+
+def _gmrtcal_sections(run_root, site_dir, report):
+    """Sections of the Calibration page for a --gmrtcal run, from the results of its finished stages."""
+    prepare, fluxcal, phasecal, targets = (
+        _gmrtcal_stage(run_root, stage) for stage in ("prepare", "fluxcal", "phasecal", "targets"))
+    sections = []
+
+    def gallery(html):
+        return '<div class="gallery">{}</div>'.format(html) if html else ""
+
+    def details(title, html):
+        return "<details><summary>{}</summary>{}</details>".format(_escape(title), html) if html else ""
+
+    if prepare:
+        band = [_float_or_none(v) for v in prepare.get("freqrange") or []]
+        text = "Scans of the flux calibrators, from which the bandpass and the flux scale are derived."
+        if len(band) == 2 and None not in band:
+            text += " Used band: {:.1f}-{:.1f} MHz ({} channels).".format(*band, prepare.get("nchan"))
+        content = _simple_table(_GMRTCAL_SCAN_HEADERS, _gmrtcal_scan_rows(
+            _mapping(prepare.get("scans")), _mapping(fluxcal.get("scans"))))
+        changed = sorted({
+            "{} ({}: {:.2f})".format(ant, Path(ms).name.removesuffix(".ms"), ratio)
+            for ms, scan in _mapping(fluxcal.get("scans")).items()
+            for ant, ratio in _mapping(_mapping(scan).get("amplitude_ratios")).items()
+            if _float_or_none(ratio) is not None and abs(ratio - 1) > 0.15})
+        if changed:
+            content += _note_html("Gain amplitude more than 15% different from the first scan: {}.".format(", ".join(changed)))
+        content += gallery(_gmrtcal_plots(run_root, site_dir, "gmrtcal_bandpass*.png", "Combined bandpass"))
+        scans = [Path(ms).name.removesuffix(".ms") for ms in _mapping(prepare.get("scans"))]
+        content += details("Solutions and flags per scan", gallery("".join(
+            _gmrtcal_plots(run_root, site_dir, "gmrtcal_{}_{}*.png".format(kind, scan), label + scan + "{}")
+            for scan in sorted(scans) for kind, label in (
+                ("complexgain_c2", "Bandpass, "), ("phaseonly_c2", "Phases, "), ("flags", "Flags, ")))))
+        sections.append(_section("Flux calibrators and bandpass", content, text, section_id="fluxcal"))
+
+    transfer = str(report.get("transfer") or "none")
+    for name, result in sorted(_mapping(phasecal.get("phasecals")).items()):
+        result = _mapping(result)
+        flux, freq = _float_or_none(result.get("flux_density")), _float_or_none(result.get("frequency"))
+        facts = []
+        if flux is not None and freq is not None:
+            facts.append("Flux density {:.3f} Jy at {:.0f} MHz".format(flux, freq))
+            coefficients = result.get("coefficients") or []
+            if len(coefficients) > 1 and _float_or_none(coefficients[1]) is not None:
+                facts[-1] += ", spectral index {:.2f}".format(coefficients[1])
+        facts.append({"none": "The gains are not applied to the targets (--gmrtcal-transfer none)",
+                      "amplitude": "The amplitudes are applied to the targets",
+                      "full": "The amplitudes and phases are applied to the targets"}.get(transfer, transfer))
+        content = "".join("<p>{}.</p>".format(_escape(fact)) for fact in facts)
+        content += gallery("".join(
+            _gmrtcal_plots(run_root, site_dir, os.path.basename(str(h5)).removesuffix(".h5") + "*.png",
+                           {"amplitude": "Amplitude relative to the flux calibrators", "phase": "Phase"}.get(kind, kind) + "{}")
+            for kind, h5 in sorted(_mapping(result.get("h5")).items())))
+        content += details("Scans", _simple_table(_GMRTCAL_SCAN_HEADERS, _gmrtcal_scan_rows(
+            _mapping(result.get("preparation")), _mapping(result.get("solves")))))
+        sections.append(_section("Phase calibrator {}".format(name), content,
+                                 "Gains against a point source, one set per scan, interpolated in time for the targets."))
+
+    rows, figures = [], ""
+    for name, result in sorted(_mapping(targets.get("targets")).items()):
+        result = _mapping(result)
+        ms = str(result.get("ms") or "")
+        noisy = [v for v in map(_float_or_none, _mapping(result.get("noisy")).values()) if v is not None]
+        rows.append((name, ms, str(len(noisy)), _percent(result.get("flagged")),
+                     "{} to {}".format(_percent(min(noisy)), _percent(max(noisy))) if noisy else "-"))
+        figures += _gmrtcal_plots(run_root, site_dir, "gmrtcal_flags_{}*.png".format(Path(ms).name.removesuffix(".ms")),
+                                  "Flags, " + name + "{}")
+    if rows:
+        sections.append(_section(
+            "Targets", _simple_table(("Target", "Measurement set", "#Scans", "#Flagged", "#Strong interference per scan"), rows)
+            + gallery(figures),
+            "Calibrated data, the input of the self-calibration. The flagged fraction includes antennas without data.",
+            section_id="targets"))
+    return sections
+
+
 def _calibration_page(site_dir, run_root, config, artifacts):
     title = _page_title(config, run_root)
     optional_pages = _optional_pages(config)
@@ -10445,6 +10612,13 @@ def _calibration_page(site_dir, run_root, config, artifacts):
     closure_section = _closure_chi2_section(run_root, ms_inputs)
     closure_section += _treemf_section(run_root, site_dir, ms_inputs)
     closure_section += _polalign_section(run_root, site_dir, ms_inputs)
+    closure_section += _noisy_solutions_section(run_root, ms_inputs)
+    if _config_flag(config, "gmrtcal"):
+        sections = _gmrtcal_sections(run_root, site_dir, _meerkatcal_report(config) or {})
+        body = "\n".join(sections) or '<p class="empty">No calibration stage has finished yet.</p>'
+        _write_page(site_dir / "calibration.html", title, "calibration.html", body,
+                    subtitle="Calibration solutions / {}".format(run_root.name), optional_pages=optional_pages)
+        return
     all_cycles = sorted(
         {cycle for _, cycles in calibration_sets for cycle in cycles},
         key=_cycle_sort_key,

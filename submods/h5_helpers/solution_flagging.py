@@ -1,4 +1,5 @@
 """Flag noisy calibration solutions, in the way one would do by eye on plots of phase against time and frequency."""
+import json
 import os
 
 import numpy as np
@@ -313,7 +314,15 @@ def dead_antenna_slots(noise, present, window, dead=0.15, maxtypical=0.03, maxan
     return flags
 
 
-def flag_dead_antennas(h5parm, minutes=5.):
+def _write_result(plotdir, h5parm, result):
+    """Write the result of a test to noisy_solutions_<h5parm>.json in plotdir, for the HTML report."""
+    if plotdir is None or not os.path.isdir(plotdir):
+        return
+    with open(os.path.join(plotdir, 'noisy_solutions_' + os.path.basename(h5parm)[:-3] + '.json'), 'w') as f:
+        json.dump(result, f, indent=1)
+
+
+def flag_dead_antennas(h5parm, minutes=5., plotdir=None):
     """
     Flag antennas that give only noise, in the phase solutions of one Measurement Set (see dead_antenna_slots).
 
@@ -325,6 +334,8 @@ def flag_dead_antennas(h5parm, minutes=5.):
         Phase solutions without a smoothness constraint, for one direction.
     minutes : float
         Shorter bad periods are left to flag_noisy_solutions.
+    plotdir : str, optional
+        Existing directory for the result in JSON format, for the HTML report.
 
     Returns
     -------
@@ -370,6 +381,8 @@ def flag_dead_antennas(h5parm, minutes=5.):
             ', '.join(f'{a} ({100 * f:.0f}%)' for a, f in dead.items()) + ': flagged'
         terminal_print(message)
         get_logger().info(message)
+        _write_result(plotdir, h5parm, dict(test='antennas without signal', antennas=[a for a, f in dead.items() if f >= 1.],
+                                            antennas_partly={a: f for a, f in dead.items() if f < 1.}))
     return dead
 
 
@@ -385,7 +398,7 @@ def flag_noisy_solutions(h5parms, plotdir=None, maxflag=0.5):
     h5parms : list of str
         Solution files of the solves of one calibration cycle, for one direction.
     plotdir : str, optional
-        Existing directory for a plot of the noise and the flags.
+        Existing directory for a plot of the noise and the flags, and the result in JSON format for the HTML report.
     maxflag : float
         Do not flag anything in a part of the observation (see time_blocks) if more than this fraction of its good
         solutions would be lost.
@@ -481,4 +494,5 @@ def flag_noisy_solutions(h5parms, plotdir=None, maxflag=0.5):
     if plotdir is not None and os.path.isdir(plotdir):
         name = os.path.basename(phasefile)
         _plot(os.path.join(plotdir, 'noisy_solutions_' + name[:-3] + '.png'), noise, (flags | lost) & present, times, ants, name)
+    _write_result(plotdir, phasefile, dict(stats, test='noisy solutions'))
     return stats

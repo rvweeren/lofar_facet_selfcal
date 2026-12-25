@@ -2794,7 +2794,7 @@ def calibrateandapplycal(mslist, selfcalcycle, solint_list, nchan_list,
                         if free and selfcalcycle >= args['flag_noisy_solutions_start']:
                             flag_noisy_solutions(free, plotdir='solution_plots_' + os.path.basename(ms))
                         elif free:  # the model is still poor
-                            flag_dead_antennas(free[0])
+                            flag_dead_antennas(free[0], plotdir='solution_plots_' + os.path.basename(ms))
                     # Reverse solution tables ([::-1]) to switch from corrupt to correct; essential as fulljones and diagonal solutions do not commute
                     applycal(ms, parmdbmergelist[msnumber][::-1], msincol='DATA', msoutcol='CORRECTED_DATA',
                              dysco=args['dysco'], modeldatacolumns=modeldatacolumns)  # Saves disk space
