@@ -7405,8 +7405,6 @@ def main():
     stop_for_early_stopping = False
     stop_fixed_by_request = False  # --stop changed during the run by a misc/stop request
     fullpol_cycle = None  # last cycle with a full-pol image (--makeimage-fullpol)
-    # merged solutions of cycle 0: only their axes are used, for the identity solutions when cycle 0 is the best
-    early_stopping_template_h5 = 'h5_solutions/merged_selfcalcycle000_' + os.path.basename(mslist[0]) + '.h5'
     for i in range(args['start'], 999):  # large number, will break when i >= args['stop']-1
         logger.info('Starting self-calibration cycle %d' % i)
         if get_resource_monitor() is not None:
@@ -7980,8 +7978,7 @@ def main():
                                                      skip_neural_network=args['nn_model_cache'] is None,
                                                      images=images,
                                                      skymodels=skymodels,
-                                                     mergedh5=mergedh5,
-                                                     template_h5=early_stopping_template_h5)
+                                                     mergedh5=mergedh5)
 
         # CHANGE SETTINGS IF REQUESTED (misc/update_settings): continue with the next cycle in a new process
         settings_restart = _settings_update(i, stopping=stop_for_early_stopping or i >= args['stop'] - 1)
@@ -8024,7 +8021,7 @@ def main():
     # with early stopping, keep the best cycle before the calibration diverged
     if args['early_stopping'] and stop_for_noise_divergence and len(mslist) == 1:
         images, skymodels, mergedh5 = get_images_solutions('fits_images', 'h5_solutions')
-        save_best_after_divergence(images, skymodels, mergedh5, i, early_stopping_template_h5)
+        save_best_after_divergence(images, skymodels, mergedh5, i)
 
     # Collect h5 files
     h5s = []
