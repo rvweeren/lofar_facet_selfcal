@@ -17,7 +17,7 @@ FREQS = 400e6 + 0.75e6 * np.arange(NCHAN)
 UMAX = ci.u_limit(np.radians(60.))
 
 
-def make_ms(path, interference=0., sky=0., everywhere=0., seed=1, corrupt=None):
+def make_ms(path, interference=0., sky=0., seed=1, corrupt=None, channels=np.s_[:]):
     """Two-hour observation with unit noise on top of a model; amplitudes in units of the noise."""
     names = ('CORRECTED_DATA', 'MODEL_DATA')
     default_ms(path, maketabdesc([makearrcoldesc(c, 0j, ndim=2) for c in names] +
@@ -36,12 +36,13 @@ def make_ms(path, interference=0., sky=0., everywhere=0., seed=1, corrupt=None):
         return (rng.normal(size=shape) + 1j * rng.normal(size=shape)) / np.sqrt(2)
     u = uvw[:, :1] * FREQS / ci.LIGHT
     v = uvw[:, 1:2] * FREQS / ci.LIGHT
-    # fringes of a signal from the ground, and of a source 0.2 degree from the phase centre
-    fringe = np.exp(2j * np.pi * u * 0.5 * ci.EARTH_ROTATION * time[:, None])[..., None]
+    # fringes of a signal from the ground (smeared within an integration), and of a source 0.2 degree from the phase centre
+    rate = u * 0.5 * ci.EARTH_ROTATION
+    fringe = (np.sinc(rate * STEP) * np.exp(2j * np.pi * rate * time[:, None]))[..., None]
     source = np.exp(2j * np.pi * (u * 0.0025 + v * 0.0025))[..., None]
     model = 5. * np.exp(2j * np.pi * u * 0.001)[..., None] * np.ones(2)
-    near = (np.abs(u) < 3 * UMAX)[..., None]
-    data = model + noise() + interference * fringe + sky * source + everywhere * near
+    data = model + noise() + sky * source
+    data[:, channels] += interference * fringe[:, channels]
     with table(path, readonly=False, ack=False) as t:
         t.addrows(shape[0])
         for name, values in dict(TIME=5e9 + time, INTERVAL=np.full(shape[0], STEP), UVW=uvw,
@@ -72,7 +73,7 @@ def flags_of(path):
 
 
 def test_interference_near_zero_is_flagged(tmp_path):
-    path = make_ms(str(tmp_path / 'a.ms'), interference=0.8)
+    path = make_ms(str(tmp_path / 'a.ms'), interference=1.6)
     result = ci.flag_constant_interference(path, 3, plotdir=str(tmp_path / 'plots'))
     flags, u = flags_of(path)
     assert result['applied'] and result['new'] == pytest.approx(flags.mean())
@@ -95,27 +96,45 @@ def test_data_without_interference_stay_as_they_are(tmp_path, kwargs):
     assert not flags_of(path)[0].any()
 
 
-def test_nothing_is_flagged_if_nearly_everything_is_strong(tmp_path):
-    path = make_ms(str(tmp_path / 'a.ms'), everywhere=3.)
-    result = ci.flag_constant_interference(path, 3)
-    assert result['found'] > ci.MAX_FLAG and not result['applied']
-    assert not flags_of(path)[0].any()
+def test_at_most_half_is_flagged_if_nearly_everything_is_strong():
+    rng = np.random.default_rng(1)
+    u = np.where(np.arange(4000) % 4, 1000., 50.)[:, None]
+    power = rng.exponential(size=u.shape) * np.where(u < 200., 100., 1.)
+    flags, result, ratio = ci.find_interference(power, u, np.full(u.shape, 2000.), np.array([4e8]), 200.)
+    near = u < 200.
+    assert (ratio[near] > ci.THRESHOLDS[0]).mean() > 0.9
+    assert result['applied'] and 0.2 < flags[near].mean() <= ci.MAX_FLAG and not flags[~near].any()
+    assert ratio[flags].min() > ratio[near & ~flags].max()
+
+
+def test_nothing_is_flagged_if_all_blocks_exceed_all_thresholds():
+    u = np.where(np.arange(4000) % 4, 1000., 50.)[:, None]
+    power = np.where(u < 200., 1e6, 1.)
+    flags, result, _ = ci.find_interference(power, u, np.full(u.shape, 2000.), np.array([4e8]), 200.)
+    assert not flags.any() and result['found'] > ci.MAX_FLAG and not result['applied']
+
+
+def test_narrow_interference_is_found(tmp_path):
+    path = make_ms(str(tmp_path / 'a.ms'), interference=3., channels=np.s_[::8])
+    assert ci.flag_constant_interference(path, 3)['applied']
+    flags = flags_of(path)[0].mean((0, 2))
+    assert flags[::8].min() > 5 * flags[4::8].max()
 
 
 def test_invalid_visibilities_do_not_matter(tmp_path):
     corrupt = np.s_[::997, 5, 0]
-    result = ci.flag_constant_interference(make_ms(str(tmp_path / 'a.ms'), interference=0.8, corrupt=corrupt), 3)
+    result = ci.flag_constant_interference(make_ms(str(tmp_path / 'a.ms'), interference=1.6, corrupt=corrupt), 3)
     assert result['applied']
 
 
 def test_only_report(tmp_path):
-    path = make_ms(str(tmp_path / 'a.ms'), interference=0.8)
+    path = make_ms(str(tmp_path / 'a.ms'), interference=1.6)
     assert ci.flag_constant_interference(path, 3, write=False)['applied']
     assert not flags_of(path)[0].any()
 
 
 def test_residual_column_gives_the_same_result(tmp_path):
-    path = make_ms(str(tmp_path / 'a.ms'), interference=0.8)
+    path = make_ms(str(tmp_path / 'a.ms'), interference=1.6)
     first = ci.flag_constant_interference(path, 3, write=False)
     with table(path, readonly=False, ack=False) as t:
         t.putcol('CORRECTED_DATA', t.getcol('CORRECTED_DATA') - t.getcol('MODEL_DATA'))

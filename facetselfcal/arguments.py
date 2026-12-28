@@ -949,7 +949,7 @@ def build_parser():
                                 default=0.667,
                                 type=float)
     flaggingparser.add_argument('--flag-constant-interference',
-                                help='Flag interference that is constant in time. It does not average out on baselines with u close to 0 and gives stripes in the image, also if it is weaker than the noise of one visibility. The residuals are averaged per baseline over blocks of a few minutes and MHz, and blocks near u=0 that are much stronger than blocks at larger u with a similar baseline length are flagged. Nothing is flagged if strong blocks are not clearly more common near u=0. For direction-independent calibration only. The default is False, but True for --auto with uGMRT data.',
+                                help='Flag interference that is constant in time. It does not average out on baselines with u close to 0 and gives stripes in the image, also if it is weaker than the noise of one visibility. The residuals are averaged per baseline over blocks of a few minutes and 0.2 MHz, and blocks near u=0 that are much stronger than blocks at larger u with a similar baseline length are flagged. Nothing is flagged if strong blocks are not clearly more common near u=0. For direction-independent calibration only. The default is False, but True for --auto with uGMRT data.',
                                 action=argparse.BooleanOptionalAction,
                                 default=None)
     flaggingparser.add_argument('--flag-constant-interference-selfcalcycle-list',

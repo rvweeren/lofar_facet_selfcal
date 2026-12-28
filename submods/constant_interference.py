@@ -6,11 +6,11 @@ The fringes of a signal from the ground move with a rate that is proportional to
 constant interference therefore does not average out and gives stripes in the image. It is often weaker than the noise
 of one visibility, so that flagging software does not see it.
 
-The residuals (corrected data minus model) are averaged per baseline over blocks of a few minutes and MHz. The power of
-a block near u=0 is compared with that of blocks at larger u, with the same projected baseline length and frequency.
-Those contain the same noise, calibration errors and emission missing in the model, but no constant interference. Blocks
-are only flagged if strong ones are clearly more common near u=0 than at larger u, so that data without interference
-stay as they are.
+The residuals (corrected data minus model) are averaged per baseline over blocks of a few minutes and a small range in
+frequency, because this interference is often narrower than 0.2 MHz. The power of a block near u=0 is compared with that
+of blocks at larger u, with the same projected baseline length and frequency. Those contain the same noise, calibration
+errors and emission missing in the model, but no constant interference. Blocks are only flagged if strong ones are
+clearly more common near u=0 than at larger u, so that data without interference stay as they are.
 """
 import json
 import logging
@@ -24,17 +24,17 @@ import numpy as np
 LIGHT = 299792458.0
 EARTH_ROTATION = 7.2921e-5  # radian per second
 BLOCK_SECONDS = 300.
-BLOCK_HZ = 3e6
+BLOCK_HZ = 0.2e6
 TURNS = 2.2           # fringes of constant interference per block up to which a baseline is near u=0
 UV_MIN = 500.         # wavelengths: shorter baselines can have extended emission that is missing in the model
 RING = 1.5            # ratio of the largest and smallest baseline length that are compared
 RANGE_HZ = 25e6       # frequency range in which blocks are compared
 MIN_REFERENCE = 100   # blocks at larger u that are needed for a comparison
 MIN_FILL = 0.2        # part of the visibilities of a full block that has to be there
-THRESHOLDS = np.array([3., 3.5, 4., 5., 6., 8., 10., 15., 20., 30., 50., 100.])  # times the typical power
+THRESHOLDS = np.array([5., 6., 8., 10., 15., 20., 30., 50., 100., 200., 500., 1000.])  # times the typical power
 CONTRAST = 3.         # strong blocks have to be this many times as common near u=0 as at larger u
 MIN_STRONG = 20       # number of strong blocks from which there is something to flag
-MAX_FLAG = 0.5        # flag nothing if more than this part of the data near u=0 is found
+MAX_FLAG = 0.5        # never flag more than this part of the data near u=0 in one pass: use a higher threshold
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +74,9 @@ def block_sums(ms, column, output, rows=20000):
     from casacore.tables import table
     grid = _layout(ms)
     nfreq = len(grid['start'])
-    total = np.zeros((grid['nblock'], nfreq, 2), dtype=np.complex128)
-    weight = np.zeros((grid['nblock'], nfreq, 2))
-    count = np.zeros((grid['nblock'], nfreq, 2))
+    total = np.zeros((grid['nblock'], nfreq, 2), dtype=np.complex64)
+    weight = np.zeros((grid['nblock'], nfreq, 2), dtype=np.float32)
+    count = np.zeros((grid['nblock'], nfreq, 2), dtype=np.float32)
     bad = np.zeros((grid['nblock'], nfreq), dtype=bool)
     with table(ms, ack=False) as t:
         for first in range(0, t.nrows(), rows):
@@ -99,6 +99,12 @@ def block_sums(ms, column, output, rows=20000):
                 part = np.logical_or.reduceat(missing.any(-1), grid['start'], axis=1)
                 bad[blocks] |= np.logical_or.reduceat(part[order], starts, axis=0)
     np.savez(output, total=total, weight=weight, count=count, bad=bad)
+
+
+def _load(filename):
+    """All arrays of an npz file; the file is closed again, which is needed to remove it on a network disk."""
+    with np.load(filename) as data:
+        return {name: data[name] for name in data.files}
 
 
 def find_interference(power, u, uv, freqs, umax):
@@ -152,7 +158,7 @@ def find_interference(power, u, uv, freqs, umax):
                           found=float(fractions[0]), applied=bool(fractions[0] <= MAX_FLAG))
             if result['applied']:
                 flags = strong
-            break
+                break
     return flags, result, ratio
 
 
@@ -222,17 +228,18 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
     with table(ms + '::ANTENNA', ack=False) as t:
         names = t.getcol('NAME')
     grid = _layout(ms)
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(ms)), prefix='interference_') as tmp:
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(ms)), prefix='interference_',
+                                     ignore_cleanup_errors=True) as tmp:
         # one process per column: the sums of the residuals are the difference of the sums
         files = [os.path.join(tmp, f'{k}.npz') for k in range(2)]
         jobs = [subprocess.Popen([sys.executable, os.path.abspath(__file__), '--sums', ms, name, output])
                 for name, output in zip((column, model), files) if name]
         if any([job.wait() for job in jobs]):
             raise RuntimeError(f'reading {column} or {model} of {ms} failed')
-        data = np.load(files[0])
+        data = _load(files[0])
         total, good = data['total'], (data['count'].sum(-1) >= MIN_FILL * grid['full']) & ~data['bad']
         if model:
-            pred = np.load(files[1])
+            pred = _load(files[1])
             total = total - pred['total']
             # the sums only belong together if they are of the same visibilities
             good &= ~pred['bad'] & (data['count'] == pred['count']).all(-1)

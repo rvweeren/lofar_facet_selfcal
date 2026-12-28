@@ -441,16 +441,19 @@ stripes in the image. It is often weaker than the noise of a single visibility, 
 
 `--flag-constant-interference` looks for it in the residuals (corrected data minus model):
 
-- The residuals are averaged per baseline over blocks of 5 minutes and 3 MHz. In such a block the interference stays
-  and the noise becomes smaller.
+- The residuals are averaged per baseline over blocks of 5 minutes and 0.2 MHz (or one channel, if that is wider).
+  In such a block the interference stays and the noise becomes smaller. Wider blocks would hide interference that
+  covers only one or a few channels.
 - The power of the blocks near u=0 is compared with that of blocks at larger u, with a similar baseline length and
   frequency. These have the same noise, calibration errors and missing emission in the model, but no constant
   interference. How close to 0 u has to be depends on the declination, because that sets how fast the fringes move.
-- Blocks near u=0 are flagged from the lowest threshold (at least 3 times the typical power) at which strong blocks are
+- Blocks near u=0 are flagged from the lowest threshold (at least 5 times the typical power) at which strong blocks are
   at least 3 times as common near u=0 as at larger u. If there is no such threshold, nothing is flagged.
 - Baselines shorter than 500 wavelengths are left alone, because they can have extended emission that is missing in the
-  model. Nothing is flagged if more than half of the data near u=0 would be lost, or if there are too few data for the
-  comparison, for example in a very short observation.
+  model.
+- At most half of the data near u=0 is flagged in one cycle: if more is found, the threshold goes up and only the
+  strongest blocks are flagged. Nothing is flagged if there are too few data for the comparison, for example in a very
+  short observation.
 
 Only a small part of all data is near u=0, so the loss is small. The result is printed per Measurement Set and is in
 the HTML report. `solution_plots_<MS>/interference_*.png` shows the blocks and what was flagged. To switch it off, use
