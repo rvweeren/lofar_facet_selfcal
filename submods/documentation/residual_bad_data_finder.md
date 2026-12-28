@@ -46,6 +46,9 @@ Useful variants:
 
 # do not overwrite existing plots
 ... --no-overwrite
+
+# look for constant interference near u = 0 (see "Interference near u = 0" in section 2)
+... --u-max 200 --uv-min 800 --uv-max 3500 --coherent --time-bin-seconds 300 --channels-per-bin 16
 ```
 
 ---
@@ -70,6 +73,15 @@ score = sum(w |r|^2) / number of valid complex samples
 ```
 
 so it is the mean weighted residual power per valid sample. If the weights are inverse noise variances and the residuals are pure noise, the score is about 2 (one for the real and one for the imaginary part). In practice the weights are rarely calibrated exactly, so **compare scores between antennas and bins, not with an absolute value**.
+
+### Interference near u = 0
+
+Constant interference from the ground averages out in an image because the fringes of the target field move. The fringe rate is proportional to `u`, so on baselines with `u` close to 0 the interference stays and gives stripes: nearly horizontal ones, with a spacing of `206265 / |v|` arcsec for `v` in wavelengths. Such signals are easily missed in the sum over all baselines of an antenna, for two reasons:
+
+- **Only a few baselines have them, and only for part of the time.** `--u-max` limits the visibilities to `|u|` up to the given value, and `--uv-min` / `--uv-max` limit the projected baseline length. All three are in wavelengths and are applied per channel. For stripes with a known spacing, choose the uv range around `206265 / spacing`.
+- **They can be weaker than the noise of a single visibility.** With `--coherent` the residuals are first averaged per baseline and correlation over each time/frequency bin, and the power is computed after that: `|sum(w r)|^2 / sum(w)`. For pure noise this has the same expected value as the score above, while a constant signal grows with the number of averaged visibilities. The bins must therefore be larger than one integration or one channel.
+
+`--coherent` also raises the score of real sky emission that is missing in the model, mostly near the phase centre, because the residual of a source far from the centre changes quickly within a bin. To separate the two, compare with a run without `--u-max` over the same uv range: missing emission is there at all `u`, constant interference only near `u = 0`. Long time bins select more strictly on low fringe rates. The scores of single cells scatter more with `--coherent`, because each cell has fewer independent values.
 
 ### Time and frequency bins
 
@@ -173,6 +185,14 @@ Run `python submods/residual_bad_data_finder.py -h` for the full list with defau
 | `--ignore-weights` | off | use unweighted `|r|^2`; flags are still applied |
 | `--overwrite` / `--no-overwrite` | overwrite | whether existing plots may be replaced |
 
+**Selection and averaging**
+
+| option | default | meaning |
+|---|---|---|
+| `--u-max` | no limit | use only visibilities with `|u|` up to this value (wavelengths) |
+| `--uv-min`, `--uv-max` | no limits | range of the projected baseline length (wavelengths) |
+| `--coherent` | off | average the residuals per baseline within each time/frequency bin before computing the power; needs `--time-bin-seconds` or `--channels-per-bin` |
+
 **Binning and cell selection**
 
 | option | default | meaning |
@@ -212,6 +232,8 @@ The script is a single file. Function names are given in parentheses.
 
 **Accumulation.** For every chunk and frequency bin the weighted power and the number of valid samples per row are summed over the channels of the bin and the parallel hands, and then added to the time bin and to **both** antennas of the baseline with `np.bincount`. Two arrays of shape `(time bins, frequency bins, antennas)` hold the power sums (float64) and sample counts (int64).
 
+**Coherent averaging.** With `--coherent` the complex sums, the sums of the weights and the sample counts are kept per time bin, baseline, frequency bin and correlation. `coherent_antenna_power` turns them into power and adds it to both antennas, weighted with the number of valid samples. Rows of the same baseline with swapped antennas are conjugated first.
+
 **Consistency checks.** After the pass the script checks that the total sample count equals twice the number of valid samples, and that the total power equals twice the total valid power (every sample is counted once for each endpoint antenna). A failure raises an `AssertionError`; this should not happen and points to a bug.
 
 **Scores and ranking.** The scores, the usable-cell mask and the relative scores are computed per time/frequency bin (section 2). `print_candidate_summary` makes the ranking.
@@ -226,6 +248,7 @@ The script is a single file. Function names are given in parentheses.
 
 - **Run time** is dominated by reading the data column, flags and weights. In addition, the accumulation loops over the frequency bins for every chunk, so many frequency bins (for example thousands of native channels) make the run slower. `--channels-per-bin` reduces this.
 - **Memory:** the accumulation arrays use 16 bytes per cell, `time bins x frequency bins x antennas`. For example 3000 integrations x 2048 channels x 30 antennas needs about 3 GB for these arrays alone, and the scores and relative scores need more of the same size. For long observations with many channels use `--time-bin-seconds` and `--channels-per-bin`. A chunk of data, flags and weights is also in memory (lower `--chunk-rows` if needed).
+- With `--coherent` the arrays have one complex value, one weight and one count (32 bytes) per time bin, baseline, frequency bin and correlation, so use time and frequency bins that are not too small.
 - The figure size grows with the number of antennas (about 2.5 x 2.1 inch per panel). For arrays with many stations (for example LOFAR) the plots become large; use `--columns` and `--dpi` to adjust.
 
 ---

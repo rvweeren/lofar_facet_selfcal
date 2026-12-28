@@ -1010,7 +1010,7 @@ def sanitize_wsclean_command(text: str, ms_basename: str) -> list:
                 k += 1
             continue
         out.append(t)
-    while out and (os.path.basename(out[-1].rstrip("/")) == ms_basename or out[-1].rstrip("/").endswith(".ms") or os.path.isdir(out[-1])):
+    while out and (os.path.basename(out[-1].rstrip("/")) == ms_basename or re.search(r"\.ms($|\.)", os.path.basename(out[-1].rstrip("/")), re.IGNORECASE) or os.path.isdir(out[-1])):
         out.pop()
     return out
 

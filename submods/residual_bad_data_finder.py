@@ -15,6 +15,16 @@ calibrated chi-squared values or automatic flagging decisions. Only parallel-han
 correlations (XX/YY or RR/LL) are included; cross-hands are ignored. The current
 plot requires a single DATA_DESC_ID / spectral window in the MS. Progress bars
 show Measurement Set processing and plot rendering progress.
+
+--u-max, --uv-min and --uv-max select visibilities by their uv coordinates in
+wavelengths, per channel. Constant interference from the ground has almost no
+fringe rate where u is close to 0, so it does not average out there and gives
+stripes in the image. --coherent averages the residuals of every baseline within
+a time/frequency bin before the power is computed, which shows signals that are
+weaker than the noise of a single visibility:
+    python submods/residual_bad_data_finder.py observation.ms --u-max 200 \\
+        --uv-min 800 --uv-max 3500 --coherent --time-bin-seconds 300 \\
+        --channels-per-bin 16
 """
 
 from __future__ import annotations
@@ -61,9 +71,18 @@ class ResidualDiagnostic:
     correlations: tuple[str, ...]
     time_samples_per_bin: int
     integration_width_seconds: float
+    selection: str = ""
+    coherent: bool = False
+    selected_cross_samples: int = 0
 
     @property
     def score_label(self) -> str:
+        if self.coherent:
+            weight = "w" if self.weight_column else "1"
+            return (
+                f"Coherent power |Σ {weight} r|² / Σ {weight} "
+                "per baseline and bin"
+            )
         if self.weight_column is None:
             return "Mean(|residual|²) per valid complex sample"
         return (
@@ -83,6 +102,13 @@ def positive_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError("must be a positive finite number")
+    return parsed
+
+
+def non_negative_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite number of at least 0")
     return parsed
 
 
@@ -128,6 +154,37 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Ignore WEIGHT/WEIGHT_SPECTRUM and compute unweighted residual power; "
             "FLAG and FLAG_ROW are still applied"
+        ),
+    )
+    parser.add_argument(
+        "--u-max",
+        type=positive_float,
+        default=None,
+        help=(
+            "Use only visibilities with |u| up to this value, in wavelengths. "
+            "Constant interference does not average out near u=0 (default: no limit)"
+        ),
+    )
+    parser.add_argument(
+        "--uv-min",
+        type=non_negative_float,
+        default=None,
+        help="Use only projected baselines of at least this length, in wavelengths",
+    )
+    parser.add_argument(
+        "--uv-max",
+        type=positive_float,
+        default=None,
+        help="Use only projected baselines up to this length, in wavelengths",
+    )
+    parser.add_argument(
+        "--coherent",
+        action="store_true",
+        help=(
+            "Average the residuals of every baseline and correlation over each "
+            "time/frequency bin before computing the power, to find signals below "
+            "the noise of one visibility. Needs --time-bin-seconds or "
+            "--channels-per-bin; pure noise gives the same value as without averaging"
         ),
     )
     parser.add_argument(
@@ -337,6 +394,66 @@ def read_weight_chunk(
     return weights
 
 
+def select_uv_samples(
+    uvw: np.ndarray,
+    wavenumbers: np.ndarray,
+    u_max: Optional[float],
+    uv_min: Optional[float],
+    uv_max: Optional[float],
+) -> np.ndarray:
+    """True per row and channel where the uv coordinates in wavelengths are in range."""
+    selected = np.ones((uvw.shape[0], wavenumbers.size), dtype=bool)
+    if u_max is not None:
+        selected &= np.abs(uvw[:, 0])[:, None] * wavenumbers <= u_max
+    distance = np.hypot(uvw[:, 0], uvw[:, 1])[:, None] * wavenumbers
+    if uv_min is not None:
+        selected &= distance >= uv_min
+    if uv_max is not None:
+        selected &= distance <= uv_max
+    return selected
+
+
+def describe_uv_selection(
+    u_max: Optional[float], uv_min: Optional[float], uv_max: Optional[float]
+) -> str:
+    parts = []
+    if u_max is not None:
+        parts.append(f"|u| <= {u_max:g}")
+    if uv_min is not None:
+        parts.append(f"uv >= {uv_min:g}")
+    if uv_max is not None:
+        parts.append(f"uv <= {uv_max:g}")
+    return f"{', '.join(parts)} wavelengths" if parts else ""
+
+
+def coherent_antenna_power(
+    sums: np.ndarray,
+    weights: np.ndarray,
+    counts: np.ndarray,
+    pairs: np.ndarray,
+    ntime: int,
+    nants: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """
+    Power of the averaged residuals per time bin, frequency bin and antenna.
+
+    |sum(w r)|^2 / sum(w) of every baseline and correlation has the expectation of
+    w |r|^2 of one visibility for pure noise. It is weighted with the number of
+    visibilities, so that the scores have the same scale as without averaging.
+    """
+    power = np.zeros(weights.shape)
+    np.divide(np.abs(sums) ** 2, weights, out=power, where=weights > 0)
+    power = (power * counts).sum(axis=2).reshape(ntime, pairs.size, -1)
+    number = counts.sum(axis=2).reshape(ntime, pairs.size, -1)
+    power_sums = np.zeros((ntime, power.shape[2], nants))
+    sample_counts = np.zeros((ntime, power.shape[2], nants), dtype=np.int64)
+    for index, pair in enumerate(pairs):
+        for antenna in divmod(int(pair), nants):
+            power_sums[:, :, antenna] += power[:, index]
+            sample_counts[:, :, antenna] += number[:, index]
+    return power_sums, sample_counts, float(power.sum())
+
+
 def calculate_diagnostic(
     ms_path: Path,
     data_column: str,
@@ -347,6 +464,10 @@ def calculate_diagnostic(
     min_sample_fraction: float,
     chunk_rows: int,
     ignore_weights: bool = False,
+    u_max: Optional[float] = None,
+    uv_min: Optional[float] = None,
+    uv_max: Optional[float] = None,
+    coherent: bool = False,
 ) -> ResidualDiagnostic:
     ms = casacore_table(str(ms_path), readonly=True, ack=False)
     try:
@@ -359,6 +480,9 @@ def calculate_diagnostic(
             "TIME",
             "DATA_DESC_ID",
         }
+        select_uv = any(limit is not None for limit in (u_max, uv_min, uv_max))
+        if select_uv:
+            required_columns.add("UVW")
         missing = sorted(required_columns - columns)
         if missing:
             raise ValueError(f"Missing required MS columns: {', '.join(missing)}")
@@ -484,6 +608,17 @@ def calculate_diagnostic(
         total_cross_samples = 0
         flagged_cross_samples = 0
         valid_cross_samples = 0
+        selected_cross_samples = 0
+        if coherent:
+            # one complex sum per time bin, baseline, frequency bin and correlation
+            pair_keys = np.minimum(ant1, ant2) * nants + np.maximum(ant1, ant2)
+            pairs, pair_ids = np.unique(pair_keys, return_inverse=True)
+            coherent_shape = (
+                ntime * pairs.size, nfrequency, parallel_hand_indices.size
+            )
+            coherent_sums = np.zeros(coherent_shape, dtype=np.complex128)
+            coherent_weights = np.zeros(coherent_shape, dtype=np.float64)
+            coherent_counts = np.zeros(coherent_shape, dtype=np.int64)
         total_valid_power = 0.0
         row_flags_all = (
             ms.getcol("FLAG_ROW").astype(bool, copy=False)
@@ -525,10 +660,22 @@ def calculate_diagnostic(
                     f"FLAG shape {flags.shape} does not match "
                     f"{data_column} shape {residual.shape}"
                 )
+            selected = np.broadcast_to(
+                cross_baseline[:, None], (row_count, channel_count)
+            )
+            if select_uv:
+                uvw = ms.getcol("UVW", startrow=start, nrow=row_count)
+                wavenumbers = channel_frequencies / 299792458.0
+                selected = selected & select_uv_samples(
+                    uvw, wavenumbers, u_max, uv_min, uv_max
+                )
             total_cross_samples += (
                 int(np.count_nonzero(cross_baseline))
                 * channel_count
                 * parallel_hand_indices.size
+            )
+            selected_cross_samples += (
+                int(np.count_nonzero(selected)) * parallel_hand_indices.size
             )
             selected_flags = flags[:, :, parallel_hand_indices]
             selected_residual = residual[:, :, parallel_hand_indices]
@@ -540,19 +687,49 @@ def calculate_diagnostic(
             flagged_cross_samples += int(
                 np.count_nonzero(
                     (selected_flags | row_flags_all[row_slice, None, None])
-                    & cross_baseline[:, None, None]
+                    & selected[:, :, None]
                 )
             )
 
             valid = (
                 ~selected_flags
                 & row_usable[:, None, None]
+                & selected[:, :, None]
                 & np.isfinite(selected_residual.real)
                 & np.isfinite(selected_residual.imag)
             )
             if selected_weights is not None:
                 valid &= np.isfinite(selected_weights) & (selected_weights > 0)
             valid_cross_samples += int(np.count_nonzero(valid))
+
+            if coherent:
+                sample_weights = (
+                    valid.astype(np.float64)
+                    if selected_weights is None
+                    else np.where(valid, selected_weights, 0.0).astype(np.float64)
+                )
+                # the sum of a baseline is conjugated if its antennas are swapped
+                oriented = np.where(
+                    (row_ant1 > row_ant2)[:, None, None],
+                    np.conj(selected_residual),
+                    selected_residual,
+                )
+                weighted = np.where(valid, oriented, 0.0) * sample_weights
+                bin_ids = chunk_time_ids * pairs.size + pair_ids[row_slice]
+                for frequency_bin, channel_indices in enumerate(channel_groups):
+                    np.add.at(
+                        coherent_sums[:, frequency_bin], bin_ids,
+                        weighted[:, channel_indices].sum(axis=1),
+                    )
+                    np.add.at(
+                        coherent_weights[:, frequency_bin], bin_ids,
+                        sample_weights[:, channel_indices].sum(axis=1),
+                    )
+                    np.add.at(
+                        coherent_counts[:, frequency_bin], bin_ids,
+                        valid[:, channel_indices].sum(axis=1),
+                    )
+                continue
 
             with np.errstate(over="ignore", invalid="ignore"):
                 residual_power = (
@@ -592,6 +769,11 @@ def calculate_diagnostic(
                         weights=row_sample_count[cross_baseline],
                         minlength=ntime * nants,
                     ).astype(np.int64).reshape(ntime, nants)
+
+        if coherent:
+            power_sums, sample_counts, total_valid_power = coherent_antenna_power(
+                coherent_sums, coherent_weights, coherent_counts, pairs, ntime, nants
+            )
 
         if int(sample_counts.sum()) != 2 * valid_cross_samples:
             raise AssertionError("Antenna sample counts failed the endpoint consistency check")
@@ -653,6 +835,9 @@ def calculate_diagnostic(
         correlations=correlations,
         time_samples_per_bin=time_samples_per_bin,
         integration_width_seconds=integration_width_seconds,
+        selection=describe_uv_selection(u_max, uv_min, uv_max),
+        coherent=coherent,
+        selected_cross_samples=selected_cross_samples,
     )
 
 
@@ -792,7 +977,8 @@ def create_plot(
     fig.text(
         0.5,
         0.965,
-        f"{ms_name} | Correlations: {', '.join(diagnostic.correlations)}",
+        f"{ms_name} | Correlations: {', '.join(diagnostic.correlations)}"
+        + (f" | {diagnostic.selection}" if diagnostic.selection else ""),
         ha="center",
         fontsize=9,
     )
@@ -815,8 +1001,8 @@ def create_plot(
     )
     colorbar.ax.tick_params(labelsize=7)
     flag_fraction = (
-        diagnostic.flagged_cross_samples / diagnostic.total_cross_samples
-        if diagnostic.total_cross_samples
+        diagnostic.flagged_cross_samples / diagnostic.selected_cross_samples
+        if diagnostic.selected_cross_samples
         else 0.0
     )
     fig.text(
@@ -966,7 +1152,8 @@ def create_aggregated_line_plot(
     fig.text(
         0.5,
         0.965,
-        f"{ms_name} | Correlations: {', '.join(diagnostic.correlations)}",
+        f"{ms_name} | Correlations: {', '.join(diagnostic.correlations)}"
+        + (f" | {diagnostic.selection}" if diagnostic.selection else ""),
         ha="center",
         fontsize=9,
     )
@@ -1014,6 +1201,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         0 <= args.vmin_percentile < args.vmax_percentile <= 100
     ):
         parser.error("color percentiles must satisfy 0 <= vmin < vmax <= 100")
+    if args.uv_min is not None and args.uv_max is not None and args.uv_min >= args.uv_max:
+        parser.error("--uv-min must be smaller than --uv-max")
+    if args.coherent and args.time_bin_seconds is None and args.channels_per_bin == 1:
+        parser.error("--coherent needs --time-bin-seconds or --channels-per-bin")
 
     ms_path = Path(args.ms).expanduser().resolve()
     if not ms_path.exists():
@@ -1059,6 +1250,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_sample_fraction=args.min_sample_fraction,
             chunk_rows=args.chunk_rows,
             ignore_weights=args.ignore_weights,
+            u_max=args.u_max,
+            uv_min=args.uv_min,
+            uv_max=args.uv_max,
+            coherent=args.coherent,
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         vmin, vmax = create_plot(
@@ -1094,13 +1289,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error(str(error))
 
     flag_fraction = (
-        diagnostic.flagged_cross_samples / diagnostic.total_cross_samples
-        if diagnostic.total_cross_samples
+        diagnostic.flagged_cross_samples / diagnostic.selected_cross_samples
+        if diagnostic.selected_cross_samples
         else 0.0
     )
     valid_fraction = (
-        diagnostic.valid_cross_samples / diagnostic.total_cross_samples
-        if diagnostic.total_cross_samples
+        diagnostic.valid_cross_samples / diagnostic.selected_cross_samples
+        if diagnostic.selected_cross_samples
         else 0.0
     )
     validity_description = (
@@ -1110,6 +1305,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(f"Measurement Set: {ms_path}")
     print(f"Correlations included: {', '.join(diagnostic.correlations)}")
+    if diagnostic.selection:
+        share = diagnostic.selected_cross_samples / max(diagnostic.total_cross_samples, 1)
+        print(f"Selected: {diagnostic.selection} ({share:.1%} of all samples)")
+    if diagnostic.coherent:
+        print("Residuals averaged per baseline within each time/frequency bin")
     if diagnostic.weight_column is None:
         print("Weights: ignored (unweighted residual power)")
     else:
