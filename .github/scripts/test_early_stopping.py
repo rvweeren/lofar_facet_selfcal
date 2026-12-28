@@ -9,6 +9,7 @@ import numpy as np
 import tables
 
 from facetselfcal.supervisor import main as facetselfcal
+from submods.h5_helpers.make_template_h5 import set_identity_solutions
 from submods.source_selection import early_stopping
 
 REPO = Path(__file__).resolve().parents[2]
@@ -97,7 +98,7 @@ class TestEarlyStopping(unittest.TestCase):
                             for array in ('val', 'weight'):
                                 f.create_array(st, array, np.full(shape, np.nan, dtype='f4'))
                                 st._f_get_child(array).attrs['AXES'] = ','.join(axes).encode('utf8')
-                    early_stopping._set_identity_solutions(h5)
+                    set_identity_solutions(h5)
                     self.assert_identity(h5)
 
 

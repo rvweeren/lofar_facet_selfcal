@@ -84,6 +84,28 @@ class Template:
         return self
 
 
+def set_identity_solutions(h5: str) -> None:
+    """
+    Overwrite the solutions of an h5parm with solutions that change nothing: amplitudes 1 (0 for the
+    cross-hands XY, YX, RL and LR), all other solutions (phase, tec, rotation, ...) 0, and weights 1.
+    """
+    with tables.open_file(h5, 'r+') as f:
+        for solset in f.root._v_groups.values():
+            for name, soltab in solset._v_groups.items():
+                val = soltab._f_get_child('val')
+                is_amplitude = name.startswith('amplitude')
+                values = np.full(val.shape, 1. if is_amplitude else 0., dtype=val.dtype)
+                axes = val.attrs['AXES']
+                axes = (axes.decode('utf8') if isinstance(axes, bytes) else axes).split(',')
+                if is_amplitude and 'pol' in axes:
+                    pols = [p.decode('utf8') if isinstance(p, bytes) else str(p) for p in soltab._f_get_child('pol')[:]]
+                    crosshands = [n for n, pol in enumerate(pols) if pol in ('XY', 'YX', 'RL', 'LR')]
+                    np.moveaxis(values, axes.index('pol'), 0)[crosshands] = 0.
+                val[:] = values
+                weight = soltab._f_get_child('weight')
+                weight[:] = np.ones(weight.shape, dtype=weight.dtype)
+
+
 def parse_float_list(string):
     # Remove the square brackets and split the string by commas
 

@@ -4,13 +4,14 @@ import shutil
 
 import numpy as np
 import pandas as pd
-import tables
 
 try:
+    from ..h5_helpers.make_template_h5 import set_identity_solutions
     from .selfcal_selection import get_images_solutions, get_minmax, get_rms, main as quality_check
     from .image_score import predict_nn
     from .download_neural_network import get_nn_model
 except ImportError:
+    from submods.h5_helpers.make_template_h5 import set_identity_solutions
     from selfcal_selection import get_images_solutions, get_minmax, get_rms, main as quality_check
     from image_score import predict_nn
     from download_neural_network import get_nn_model
@@ -98,28 +99,6 @@ def _has_diverged(df: pd.DataFrame,
     )
 
 
-def _set_identity_solutions(h5: str) -> None:
-    """
-    Overwrite the solutions of an h5parm with solutions that change nothing: amplitudes 1 (0 for the
-    cross-hands XY, YX, RL and LR), all other solutions (phase, tec, rotation, ...) 0, and weights 1.
-    """
-    with tables.open_file(h5, 'r+') as f:
-        for solset in f.root._v_groups.values():
-            for name, soltab in solset._v_groups.items():
-                val = soltab._f_get_child('val')
-                is_amplitude = name.startswith('amplitude')
-                values = np.full(val.shape, 1. if is_amplitude else 0., dtype=val.dtype)
-                axes = val.attrs['AXES']
-                axes = (axes.decode('utf8') if isinstance(axes, bytes) else axes).split(',')
-                if is_amplitude and 'pol' in axes:
-                    pols = [p.decode('utf8') if isinstance(p, bytes) else str(p) for p in soltab._f_get_child('pol')[:]]
-                    crosshands = [n for n, pol in enumerate(pols) if pol in ('XY', 'YX', 'RL', 'LR')]
-                    np.moveaxis(values, axes.index('pol'), 0)[crosshands] = 0.
-                val[:] = values
-                weight = soltab._f_get_child('weight')
-                weight[:] = np.ones(weight.shape, dtype=weight.dtype)
-
-
 def _save_best(mergedh5: list,
                images: list,
                skymodels: list,
@@ -135,7 +114,7 @@ def _save_best(mergedh5: list,
     if cycle == 0:
         print(f'Best cycle 0 (no solutions applied): phases 0 and amplitudes 1 --> {dst_h5}')
         shutil.copy(mergedh5[0], dst_h5)
-        _set_identity_solutions(dst_h5)
+        set_identity_solutions(dst_h5)
     else:
         print(f'Best cycle {cycle}: {mergedh5[cycle - 1]} --> {dst_h5}')
         shutil.copy(mergedh5[cycle - 1], dst_h5)
