@@ -4,7 +4,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-from facetselfcal.report import _gmrtcal_sections, _noisy_solutions_section  # noqa: E402
+from facetselfcal.report import _constant_interference_section, _gmrtcal_sections, _noisy_solutions_section  # noqa: E402
 
 PREPARE = dict(freqrange=[306., 480.], nchan=1792, scans={
     'cal/3C48.scan001.ms': dict(flagged=0.2, noisy=dict(ranges=[[360., 380.]]), antennas=dict(E04='no signal'))})
@@ -59,3 +59,15 @@ def test_flagged_solutions(tmp_path):
     html = _noisy_solutions_section(tmp_path, [])
     assert html.index('W03') < html.index('S01 (62%)')
     assert '4.5%' in html and '467.0-469.2' in html and 'too many' in html
+
+
+def test_constant_interference_section(tmp_path):
+    assert _constant_interference_section(tmp_path, tmp_path / 'site', []) == ''
+    plots = tmp_path / 'solution_plots_a.ms.copy'
+    plots.mkdir()
+    found = dict(threshold=4., applied=True, strong_near=0.2, strong_away=0.05, new=0.0021, baselines=[['C00-S01', 0.4]])
+    for cycle, result in ((3, found), (5, dict(threshold=None, applied=False, new=0.)),
+                          (6, dict(found, applied=False, new=0.))):
+        (plots / f'interference_selfcalcycle{cycle:03d}.json').write_text(json.dumps(result))
+    html = _constant_interference_section(tmp_path, tmp_path / 'site', [])
+    assert 'C00-S01 (40%)' in html and '0.2%' in html and 'none found' in html and 'nothing (too many)' in html

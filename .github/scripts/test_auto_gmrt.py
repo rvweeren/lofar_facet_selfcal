@@ -34,6 +34,7 @@ def test_gmrtcal_output():
     assert args['aoflagger'] is False and not args['aoflagger_afterbandpassapply']
     assert args['soltype_list'] == ['scalarphase', 'complexgain'] and args['smoothnessconstraint_list'] == [0., 0.]
     assert args['nchan_list'] == ['2.3MHz', '7.0MHz'] and args['flag_noisy_solutions'] and args['doflagging']
+    assert args['flag_constant_interference']
     assert args['startfromsurveys'] and not args['startfromgsm'] and args['multiscale'] and args['stop'] == 8
     assert not args['aoflagger_correcteddata'] and not args['aoflagger_residualdata']
     assert args['compute_weightspectrum'] and args['createresidualdatacolumn']

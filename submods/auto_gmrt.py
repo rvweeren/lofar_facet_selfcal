@@ -213,6 +213,7 @@ def auto_settings(args, freq, applied, defaults, phases=False):
         if args['aoflagger_' + column]:
             setting('aoflagger_strategy_' + column, AOFLAGGER_STRATEGY)
             setting('aoflagger_' + column + '_selfcalcycle_list', [cycle])
+    setting('flag_constant_interference', True)
     if args['start'] == 0:
         setting('stop', NCYCLES)
     # the weights of uGMRT data come from the noise, measured on the residual data after the last cycle

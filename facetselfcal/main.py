@@ -176,6 +176,7 @@ from submods.telescopes import (describe_telescopes, everybeam_telescopes,
                                 single_telescope, telescope_of,
                                 telescopes_of, unique_telescopes)
 from submods import auto_gmrt
+from submods.constant_interference import flag_constant_interference
 from submods.h5_helpers.solution_flagging import flag_dead_antennas, flag_noisy_solutions
 from submods.telescopes import gmrtcal_applied
 from submods.fits_utils import flatten
@@ -6399,6 +6400,8 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         args['aoflagger_correcteddata'] = False
     if args['aoflagger_residualdata'] is None:
         args['aoflagger_residualdata'] = False
+    if args['flag_constant_interference'] is None:
+        args['flag_constant_interference'] = False
     if args['aoflagger_afterbandpassapply'] is None:
         args['aoflagger_afterbandpassapply'] = False
     if args['auto_flag_antennas'] is None:
@@ -7768,6 +7771,15 @@ def main():
             
             aoflagger_column(mslist, aoflagger_strategy=args['aoflagger_strategy_residualdata'], column='RESIDUAL_DATA')
 
+        # FLAG CONSTANT INTERFERENCE NEAR u=0 IF REQUESTED (stripes in the image)
+        if args['flag_constant_interference'] and i in args['flag_constant_interference_selfcalcycle_list']:
+            for ms in mslist:
+                try:
+                    flag_constant_interference(ms, i, plotdir='solution_plots_' + os.path.basename(ms))
+                except Exception as e:  # the calibration can go on without these flags
+                    logger.warning('Constant interference not flagged in %s: %s' % (ms, e))
+                    terminal_print('WARNING: constant interference not flagged in', ms, ':', e)
+
         modeldatacolumns = []
         if args['DDE']:
             if args['auto_directions']: args['facetdirections'] = auto_direction(i, freq=freq, telescope=single_telescope(mslist))
@@ -7856,6 +7868,7 @@ def main():
             update_solve_imaging_weights(
                 mslist, force=args['compute_weightspectrum']
                 or (i in args['aoflagger_residualdata_selfcalcycle_list'] and args['aoflagger_residualdata'])
+                or (i in args['flag_constant_interference_selfcalcycle_list'] and args['flag_constant_interference'])
                 or (i in args['aoflagger_correcteddata_selfcalcycle_list'] and args['aoflagger_correcteddata']))
 
         # --auto for the GMRT: wider solution intervals if the solutions are noisy, smoothness constraint in the last cycles

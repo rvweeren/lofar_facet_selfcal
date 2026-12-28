@@ -359,6 +359,7 @@ The automatic settings for the uGMRT are:
 | Imaging | Multiscale CLEAN. |
 | Flagging of solutions | Amplitudes outside 0.5 to 2, amplitude outliers (cycles 2 to 5), and noisy solutions (`--flag-noisy-solutions`, cycles 2 to 5). |
 | AOFlagger | Not used during the self-calibration, because it can flag a large part of the good data on short baselines. With `--aoflagger-correcteddata` it runs on the corrected data in cycle 3, and with `--aoflagger-residualdata` on the residual data in cycle 4. |
+| Constant interference | Flagged in cycles 3 and 5 (`--flag-constant-interference`, see [below](#flagging-of-constant-interference)). |
 | Antennas | Antennas that are mostly flagged are removed (`--removemostlyflaggedstations`). |
 | Number of cycles | 8 (cycles 0 to 7). |
 | At the end | An extra image with the final solutions, and then the weights (`--compute-weightspectrum`). |
@@ -431,6 +432,32 @@ solutions of the other antennas are too noisy to judge this, or if more than 25%
 The flags are applied to the data and stay there. To switch it off, use `--no-flag-noisy-solutions`. To start at
 another cycle, use `--flag-noisy-solutions-start`. You can also use the option in a manual run. It then needs a
 phase solve with at least 10 solutions in frequency (`--nchan-list`) and without a smoothness constraint.
+
+### Flagging of constant interference
+
+Interference from the ground that is constant in time normally averages out, because the fringes of the target field
+move. On baselines with u close to 0 (nearly north-south) they hardly move, and the interference gives horizontal
+stripes in the image. It is often weaker than the noise of a single visibility, so that AOFlagger does not see it.
+
+`--flag-constant-interference` looks for it in the residuals (corrected data minus model):
+
+- The residuals are averaged per baseline over blocks of 5 minutes and 3 MHz. In such a block the interference stays
+  and the noise becomes smaller.
+- The power of the blocks near u=0 is compared with that of blocks at larger u, with a similar baseline length and
+  frequency. These have the same noise, calibration errors and missing emission in the model, but no constant
+  interference. How close to 0 u has to be depends on the declination, because that sets how fast the fringes move.
+- Blocks near u=0 are flagged from the lowest threshold (at least 3 times the typical power) at which strong blocks are
+  at least 3 times as common near u=0 as at larger u. If there is no such threshold, nothing is flagged.
+- Baselines shorter than 500 wavelengths are left alone, because they can have extended emission that is missing in the
+  model. Nothing is flagged if more than half of the data near u=0 would be lost, or if there are too few data for the
+  comparison, for example in a very short observation.
+
+Only a small part of all data is near u=0, so the loss is small. The result is printed per Measurement Set and is in
+the HTML report. `solution_plots_<MS>/interference_*.png` shows the blocks and what was flagged. To switch it off, use
+`--no-flag-constant-interference`. Other cycles can be set with `--flag-constant-interference-selfcalcycle-list`; the
+model has to be good by then. It works for direction-independent calibration, also in a manual run.
+
+If stripes remain, `submods/ripple_baseline_finder.py` and `submods/residual_bad_data_finder.py` help to find the cause.
 
 Options that you give on the command line win over the automatic settings. The settings that are used are printed at
 the start and written to `full_config.txt`. Examples:

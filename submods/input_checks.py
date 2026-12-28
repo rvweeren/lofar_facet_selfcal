@@ -1313,6 +1313,12 @@ def inputchecker(args, mslist):
         terminal_print('--aoflagger-residualdata-selfcalcycle-list cannot contain 0')
         raise Exception('--aoflagger-residualdata-selfcalcycle-list cannot contain 0') 
 
+    if args.get('flag_constant_interference'):
+        if any(cycle < 1 for cycle in args['flag_constant_interference_selfcalcycle_list']):
+            raise Exception('--flag-constant-interference-selfcalcycle-list cannot contain 0')
+        if args['DDE']:
+            raise Exception('--flag-constant-interference cannot be used together with --DDE')
+
     if type(args['channelsout']) is str:
         if args['channelsout'] != 'auto':
             raise Exception("channelsout needs to be an integer or 'auto'")

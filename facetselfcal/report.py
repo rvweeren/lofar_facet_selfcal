@@ -10495,6 +10495,45 @@ def _noisy_solutions_section(run_root, ms_inputs):
     )
 
 
+def _constant_interference_section(run_root, site_dir, ms_inputs):
+    """Data flagged by --flag-constant-interference per measurement set and cycle
+    (solution_plots_<ms>/interference_*.json), or '' when absent."""
+    rows, figures = [], []
+    for path in sorted(run_root.glob("solution_plots_*/interference_selfcalcycle*.json")):
+        try:
+            data = _mapping(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            continue
+        match = re.search(r"selfcalcycle(\d+)", path.name)
+        if not data or not match:
+            continue
+        label = _configured_ms_label(path.parent.name.removeprefix("solution_plots_"), ms_inputs)
+        pairs = [v for v in data.get("baselines") or [] if isinstance(v, (list, tuple)) and len(v) == 2]
+        found = data.get("threshold") is not None
+        rows.append((
+            label, str(int(match.group(1))), _percent(data.get("strong_near")) if found else "none found",
+            _percent(data.get("strong_away")) if found else "-",
+            "nothing (too many)" if found and not data.get("applied") else _percent(data.get("new")),
+            ", ".join("{} ({:.0f}%)".format(name, 100.0 * (_float_or_none(share) or 0.0)) for name, share in pairs) or "-",
+        ))
+        plot = path.with_suffix(".png")
+        if plot.is_file():
+            figures.append(_figure(plot, site_dir, "{}, cycle {}: averaged residuals per baseline and block".format(
+                label, int(match.group(1)))))
+    if not rows:
+        return ""
+    table = _simple_table(
+        ("Measurement set", "#Cycle", "#Strong near u=0", "#Strong at larger u", "#Newly flagged (all data)",
+         "Strongest baselines"), rows)
+    return _section(
+        "Constant interference",
+        table + "".join(figures),
+        "Residuals averaged per baseline over blocks in time and frequency. Interference that is constant in time stays "
+        "only near u=0, where it gives stripes in the image (--flag-constant-interference).",
+        section_id="constant-interference",
+    )
+
+
 def _gmrtcal_stage(run_root, stage):
     """Result of a finished --gmrtcal stage, or {}."""
     try:
@@ -10613,6 +10652,7 @@ def _calibration_page(site_dir, run_root, config, artifacts):
     closure_section += _treemf_section(run_root, site_dir, ms_inputs)
     closure_section += _polalign_section(run_root, site_dir, ms_inputs)
     closure_section += _noisy_solutions_section(run_root, ms_inputs)
+    closure_section += _constant_interference_section(run_root, site_dir, ms_inputs)
     if _config_flag(config, "gmrtcal"):
         sections = _gmrtcal_sections(run_root, site_dir, _meerkatcal_report(config) or {})
         body = "\n".join(sections) or '<p class="empty">No calibration stage has finished yet.</p>'

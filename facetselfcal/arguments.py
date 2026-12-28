@@ -948,6 +948,14 @@ def build_parser():
                                 help='Flag amplitude solutions below this value, only done if --clipsolutions is set.',
                                 default=0.667,
                                 type=float)
+    flaggingparser.add_argument('--flag-constant-interference',
+                                help='Flag interference that is constant in time. It does not average out on baselines with u close to 0 and gives stripes in the image, also if it is weaker than the noise of one visibility. The residuals are averaged per baseline over blocks of a few minutes and MHz, and blocks near u=0 that are much stronger than blocks at larger u with a similar baseline length are flagged. Nothing is flagged if strong blocks are not clearly more common near u=0. For direction-independent calibration only. The default is False, but True for --auto with uGMRT data.',
+                                action=argparse.BooleanOptionalAction,
+                                default=None)
+    flaggingparser.add_argument('--flag-constant-interference-selfcalcycle-list',
+                                help='List of selfcal cycles in which --flag-constant-interference looks for interference, after the imaging. The model has to be good by then. The default is [3,5].',
+                                type=arg_as_list,
+                                default=[3, 5])
     flaggingparser.add_argument('--flag-noisy-solutions',
                                 help='Flag antennas, time ranges and frequency ranges in which the phase solutions are noise, and isolated solutions with mostly flagged solutions around them. This needs a phase solve with independent solutions in frequency (at least 10 solutions, set with --nchan-list, and no smoothness constraint); it is not done in cycles with a smoothness constraint. The data are flagged when the solutions are applied. For direction-independent solves only. The default is False, but True for --auto with uGMRT data.',
                                 action=argparse.BooleanOptionalAction,
