@@ -6,12 +6,12 @@ import numpy as np
 import pandas as pd
 
 try:
-    from ..h5_helpers.make_template_h5 import make_scalar_identity_h5
+    from ..h5_helpers.make_template_h5 import set_identity_solutions
     from .selfcal_selection import get_images_solutions, get_minmax, get_rms, main as quality_check
     from .image_score import predict_nn
     from .download_neural_network import get_nn_model
 except ImportError:
-    from submods.h5_helpers.make_template_h5 import make_scalar_identity_h5
+    from submods.h5_helpers.make_template_h5 import set_identity_solutions
     from selfcal_selection import get_images_solutions, get_minmax, get_rms, main as quality_check
     from image_score import predict_nn
     from download_neural_network import get_nn_model
@@ -102,19 +102,19 @@ def _has_diverged(df: pd.DataFrame,
 def _save_best(mergedh5: list,
                images: list,
                skymodels: list,
-               cycle: int,
-               template_h5: str) -> None:
+               cycle: int) -> None:
     """
     Save the image and skymodel of a cycle with the solutions that made that image (those of the cycle
-    before) as the best outputs. Cycle 0 had no solutions applied: then save scalar phases 0 and
-    amplitudes 1, on the axes of template_h5.
+    before) as the best outputs. Cycle 0 had no solutions applied: then save a copy of
+    the first merged h5parm with identity solutions.
     """
+    best_image = f'fits_images/best_{images[cycle].split("/")[-1]}'
     source_id = _parse_source_id(mergedh5[0]) + "_"
     dst_h5 = f'h5_solutions/best_{source_id}solutions.h5'
-    best_image = f'fits_images/best_{images[cycle].split("/")[-1]}'
     if cycle == 0:
-        print(f'Best cycle 0 (no solutions applied): scalar phases 0 and amplitudes 1 --> {dst_h5}')
-        make_scalar_identity_h5(template_h5, dst_h5)
+        print(f'Best cycle 0 (no solutions applied): phases 0 and amplitudes 1 --> {dst_h5}')
+        shutil.copy(mergedh5[0], dst_h5)
+        set_identity_solutions(dst_h5)
     else:
         print(f'Best cycle {cycle}: {mergedh5[cycle - 1]} --> {dst_h5}')
         shutil.copy(mergedh5[cycle - 1], dst_h5)
@@ -149,8 +149,7 @@ def early_stopping(station: str = 'international',
                    skip_neural_network: bool = None,
                    images: list = None,
                    skymodels: list = None,
-                   mergedh5: list = None,
-                   template_h5: str = None) -> bool:
+                   mergedh5: list = None) -> bool:
     """
     Determine early-stopping based on Neural Network image validation and image-based metrics.
 
@@ -160,7 +159,6 @@ def early_stopping(station: str = 'international',
     :param end_cycle: end cycle
     :param nn_model_cache: neural network model cache
     :param skip_neural_network: skip use of neural network model
-    :param template_h5: h5parm whose axes are used for the identity solutions when cycle 0 is the best
     :return: True to stop, False to continue
     """
 
@@ -170,7 +168,7 @@ def early_stopping(station: str = 'international',
     # Cycles 0 to 3 always run before early stopping is evaluated
     if cycle <= 3:
         if cycle >= end_cycle - 1:
-            _save_best(mergedh5, images, skymodels, cycle, template_h5)
+            _save_best(mergedh5, images, skymodels, cycle)
         return False
 
     qualitymetrics = quality_check(mergedh5, images, station)
@@ -189,18 +187,18 @@ def early_stopping(station: str = 'international',
 
     if _has_converged(df, cycle, predict_score, rms_ratio, minmax_ratio):
         print(f"Early-stopping at cycle {cycle}, because selfcal converged")
-        _save_best(mergedh5, images, skymodels, cycle, template_h5)
+        _save_best(mergedh5, images, skymodels, cycle)
         return True
 
     if _has_diverged(df, cycle, rms_ratio, minmax_ratio):
         print(f"Early-stopping at cycle {cycle}, because selfcal starts to diverge...")
         _save_best(mergedh5, images, skymodels,
-                   _best_image_cycle(df['rms'][:cycle + 1], df['min/max'][:cycle + 1]), template_h5)
+                   _best_image_cycle(df['rms'][:cycle + 1], df['min/max'][:cycle + 1]))
         return True
 
     print(f"No early-stopping at cycle {cycle}")
     if cycle >= end_cycle - 1:
-        _save_best(mergedh5, images, skymodels, cycle, template_h5)
+        _save_best(mergedh5, images, skymodels, cycle)
 
     return False
 
@@ -208,15 +206,13 @@ def early_stopping(station: str = 'international',
 def save_best_after_divergence(images: list,
                                skymodels: list,
                                mergedh5: list,
-                               diverged_cycle: int,
-                               template_h5: str) -> None:
+                               diverged_cycle: int) -> None:
     """
     Save the best outputs after selfcal stopped because the image noise diverged.
 
     :param diverged_cycle: cycle whose image diverged; the best cycle is chosen from the cycles before it
-    :param template_h5: h5parm whose axes are used for the identity solutions when cycle 0 is the best
     """
     candidates = images[:diverged_cycle]
     best = _best_image_cycle([get_rms(im) for im in candidates], [get_minmax(im) for im in candidates])
     print(f"Calibration diverged at cycle {diverged_cycle}, best earlier cycle: {best}")
-    _save_best(mergedh5, images, skymodels, best, template_h5)
+    _save_best(mergedh5, images, skymodels, best)

@@ -9,6 +9,7 @@ import numpy as np
 import tables
 
 from facetselfcal.supervisor import main as facetselfcal
+from submods.h5_helpers.make_template_h5 import set_identity_solutions
 from submods.source_selection import early_stopping
 
 REPO = Path(__file__).resolve().parents[2]
@@ -30,6 +31,22 @@ def soltab_values(h5):
 
 
 class TestEarlyStopping(unittest.TestCase):
+
+    def assert_identity(self, h5):
+        """Amplitudes 1 (cross-hands 0), other solutions 0 and weights 1."""
+        with tables.open_file(str(h5)) as f:
+            for name, st in f.root.sol000._v_groups.items():
+                self.assertTrue(np.all(st.weight[:] == 1.))
+                if not name.startswith('amplitude'):
+                    self.assertTrue(np.all(st.val[:] == 0.))
+                    continue
+                axes = st.val.attrs['AXES'].decode('utf8').split(',')
+                if 'pol' not in axes:
+                    self.assertTrue(np.all(st.val[:] == 1.))
+                    continue
+                values = np.moveaxis(st.val[:], axes.index('pol'), 0)
+                for pol, val in zip(st.pol[:], values):
+                    self.assertTrue(np.all(val == (0. if pol in (b'XY', b'YX', b'RL', b'LR') else 1.)), pol)
 
     def check_best_outputs(self, run_dir, cycle):
         """The best_ image and skymodel of a cycle, and one best_ h5parm with the config, which is returned."""
@@ -60,14 +77,29 @@ class TestEarlyStopping(unittest.TestCase):
         # the noise check stops at cycle 1, the best earlier cycle is 0: identity solutions
         with tempfile.TemporaryDirectory() as run_dir:
             run_facetselfcal(run_dir, '--stop', '3', '--stop-noise-increase-factor', '0.01')
-            best_h5 = self.check_best_outputs(run_dir, 0)
-            with tables.open_file(str(best_h5)) as f:
-                self.assertEqual(sorted(f.root.sol000._v_groups), ['amplitude000', 'phase000'])
-                for name, value in (('phase000', 0.), ('amplitude000', 1.)):
-                    st = f.get_node('/sol000/' + name)
-                    self.assertEqual(st.val.attrs['AXES'], b'time,freq,ant,dir')
-                    self.assertTrue(np.all(st.val[:] == value))
-                    self.assertTrue(np.all(st.weight[:] == 1.))
+            self.assert_identity(self.check_best_outputs(run_dir, 0))
+
+    def test_identity_solutions_polarizations(self):
+        # amplitudes 1 for the parallel hands and 0 for the cross-hands, also without polarization axis
+        for pols in (None, ['XX', 'YY'], ['XX', 'XY', 'YX', 'YY'], ['RR', 'RL', 'LR', 'LL']):
+            for pol_first in (False, True):
+                with self.subTest(pols=pols, pol_first=pol_first), tempfile.TemporaryDirectory() as run_dir:
+                    h5 = os.path.join(run_dir, 'test.h5')
+                    axes, shape = ['time', 'freq', 'ant', 'dir'], [3, 2, 4, 1]
+                    if pols:
+                        position = 0 if pol_first else len(axes)
+                        axes.insert(position, 'pol')
+                        shape.insert(position, len(pols))
+                    with tables.open_file(h5, 'w') as f:
+                        for name in ('phase000', 'amplitude000', 'tec000'):
+                            st = f.create_group('/sol000', name, createparents=True)
+                            if pols:
+                                f.create_array(st, 'pol', np.array(pols, dtype='S2'))
+                            for array in ('val', 'weight'):
+                                f.create_array(st, array, np.full(shape, np.nan, dtype='f4'))
+                                st._f_get_child(array).attrs['AXES'] = ','.join(axes).encode('utf8')
+                    set_identity_solutions(h5)
+                    self.assert_identity(h5)
 
 
 if __name__ == '__main__':
