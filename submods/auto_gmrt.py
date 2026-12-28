@@ -207,8 +207,9 @@ def auto_settings(args, freq, applied, defaults, phases=False):
     if not applied and args['preapplybandpassH5_list'][0] is not None:
         setting('aoflagger_afterbandpassapply', True)
         setting('aoflagger_strategy_afterbandpassapply', 'defaultGMRT_RRLL.lua')
+    # AOFlagger during the self-calibration only if the user asks for it: it can remove a large part of the good data
+    # on short baselines
     for column, cycle in (('correcteddata', 3), ('residualdata', 4)):  # after the first amplitude solves
-        setting('aoflagger_' + column, True)
         if args['aoflagger_' + column]:
             setting('aoflagger_strategy_' + column, AOFLAGGER_STRATEGY)
             setting('aoflagger_' + column + '_selfcalcycle_list', [cycle])

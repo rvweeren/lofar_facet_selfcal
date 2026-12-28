@@ -35,8 +35,7 @@ def test_gmrtcal_output():
     assert args['soltype_list'] == ['scalarphase', 'complexgain'] and args['smoothnessconstraint_list'] == [0., 0.]
     assert args['nchan_list'] == ['2.3MHz', '7.0MHz'] and args['flag_noisy_solutions'] and args['doflagging']
     assert args['startfromsurveys'] and not args['startfromgsm'] and args['multiscale'] and args['stop'] == 8
-    assert args['aoflagger_correcteddata'] and args['aoflagger_correcteddata_selfcalcycle_list'] == [3]
-    assert args['aoflagger_residualdata'] and args['aoflagger_residualdata_selfcalcycle_list'] == [4]
+    assert not args['aoflagger_correcteddata'] and not args['aoflagger_residualdata']
     assert args['compute_weightspectrum'] and args['createresidualdatacolumn']
     lists = ('soltype_list', 'solint_list', 'nchan_list', 'soltypecycles_list', 'smoothnessconstraint_list')
     assert {len(args[name]) for name in lists} == {2}

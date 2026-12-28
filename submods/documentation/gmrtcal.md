@@ -184,8 +184,9 @@ they change during an observation. In the combined bandpass:
 
 The bandpass is applied to all scans of a target. Antennas and channels without a solution are flagged.
 Then the interference is flagged, first the strong interference per scan and baseline, and then with
-AOFlagger (strategy `defaultGMRT_RRLL.lua`). A scan that is flagged completely is left out, with a
-warning.
+AOFlagger (strategy `targetsGMRT_RRLL.lua`). This strategy does not flag channels because their noise is
+higher than that of the other channels, since the noise of calibrated data increases towards the edges of
+the band. A scan that is flagged completely is left out, with a warning.
 
 The gains of the phase calibrator are applied too, if you ask for it (`--gmrtcal-transfer`). The time-variable gains
 of the target itself are not calibrated here: that is what the self-calibration is for.
@@ -357,7 +358,7 @@ The automatic settings for the uGMRT are:
 | Solves | `scalarphase` from cycle 0 and `complexgain` from cycle 2, first with independent solutions in frequency and in the last cycles with a smoothness constraint (see below). |
 | Imaging | Multiscale CLEAN. |
 | Flagging of solutions | Amplitudes outside 0.5 to 2, amplitude outliers (cycles 2 to 5), and noisy solutions (`--flag-noisy-solutions`, cycles 2 to 5). |
-| AOFlagger | On the corrected data in cycle 3 and on the residual data in cycle 4, with the strategy `spikyGMRT_RRLL.lua`. |
+| AOFlagger | Not used during the self-calibration, because it can flag a large part of the good data on short baselines. With `--aoflagger-correcteddata` it runs on the corrected data in cycle 3, and with `--aoflagger-residualdata` on the residual data in cycle 4. |
 | Antennas | Antennas that are mostly flagged are removed (`--removemostlyflaggedstations`). |
 | Number of cycles | 8 (cycles 0 to 7). |
 | At the end | An extra image with the final solutions, and then the weights (`--compute-weightspectrum`). |
@@ -469,8 +470,9 @@ repeat what was done already. Leave out:
 In a manual run the fixed list of bad frequency ranges for bands 2 and 3 is always flagged, also for
 outputs of `--gmrtcal`.
 
-Keep flagging during the self-calibration (`--aoflagger-correcteddata`,
-`--aoflagger-residualdata`): weak interference is easier to find when the calibration has improved. Add
+AOFlagger can also run during the self-calibration (`--aoflagger-correcteddata`,
+`--aoflagger-residualdata`): weak interference is easier to find when the calibration has improved. Check the
+flagged fraction on the short baselines afterwards, because good data can be flagged as well. Add
 `--compute-weightspectrum` to set the weights at the end.
 
 ### `--auto` for other uGMRT data

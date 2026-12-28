@@ -18,7 +18,7 @@ from submods.ms_fixes import getVarianceRRLL, updateCrosshand
 from submods.runtime_utils import run, terminal_print
 from submods.vla_cal.prepare import quack_slots
 
-AOFLAGGER_STRATEGY = 'defaultGMRT_RRLL.lua'
+AOFLAGGER_STRATEGY = 'targetsGMRT_RRLL.lua'
 APPLIED_KEYWORD = 'GMRTCAL_APPLIED'
 # scans that are split at the same time
 NSCANS = 3
