@@ -620,8 +620,9 @@ def kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgri
     cgrid : numpy.ndarray or None
         C3 grid (Hz^2): along C3 at fgrid[k0] (up from j0, then down), then along f at each C3.
     local : bool
-        The sweeps refine each node from its solution at the neighbouring grid value without the
-        grid search (solver.converge with local).
+        The sweeps along f refine each node from its solution at the neighbouring grid value
+        without the grid search (solver.converge with local). The first sweep at a new C3
+        has the grid search: refinements alone favour the C3 they start from.
 
     Returns
     -------
@@ -639,7 +640,8 @@ def kappa_profile(prob, params0, fitter, sig2, prior, ref_nodes, set_terms, fgri
         for j in cseq:
             fitter.set_c3(cg[j])
             set_terms(fgrid[k0])
-            pc, _ = converge(prob, pc, ref_set, fitter, prior, local=local)
+            pc, _ = converge(prob, pc, ref_set, fitter, prior, local=local,
+                             nsearch=0 if cgrid is None else 1)
             for fseq in (range(k0, len(fgrid)), range(k0 - 1, -1, -1)):
                 pf = pc
                 for k in fseq:

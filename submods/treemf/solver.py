@@ -558,10 +558,13 @@ def treemf(prob, ref_nodes, fitter, sig2, prior=None, nsweep=30, T0=3.0, maxswee
     return converge(prob, params, ref_set, fitter, prior, maxsweeps, tol)
 
 
-def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, local=False):
+def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, local=False,
+             nsearch=0):
     """Gauss-Seidel sweeps of hard coherent fits (step 1) until the phases stop changing.
     local: each fit is the refinement from the node's current parameters only
-    (fitter.refine_local), without the grid search; for profiles continued along a grid."""
+    (fitter.refine_local), without the grid search; for profiles continued along a grid. The first
+    nsearch sweeps have the grid search all the same: for a grid step that moves the optimum far
+    (C3), as a refinement alone would keep the peak, and favour the value, it starts from."""
     nodes = prob["nodes"]
     params = params.copy()
     for k in ref_set:
@@ -575,7 +578,7 @@ def converge(prob, params, ref_set, fitter, prior=None, maxsweeps=30, tol=1e-4, 
     states = [{} for _ in nodes]  # per node, between its fits (fitter.fit_rows)
     for it in range(maxsweeps):
         for k in order:
-            if local:
+            if local and it >= nsearch:
                 f = fitter.refine_local(_z(nodes[k], hflat), a=nodes[k]["ant"], prior=prior,
                                         p0=params[k])
             else:

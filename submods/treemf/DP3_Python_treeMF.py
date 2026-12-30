@@ -368,8 +368,9 @@ TEC, offset and delay with a dir axis. Keys:
   profile_fits          tec3=auto and fr_kappa=auto, one direction: the fits at each grid value
                         of the C3 and kappa-factor profiles. 'local' (default): each station
                         solution is refined from its solution at the neighbouring grid value,
-                        without the grid search over TEC, delay (and RM); 'global': the full
-                        search at every grid value, which costs about one solve per grid value
+                        without the grid search over TEC, delay (and RM), except in the first
+                        sweep at a new C3, which has the search; 'global': the full search in
+                        every sweep, which costs about one solve per grid value
                         and interval (on a wide band with many channel blocks and a fine TEC
                         grid, many times the rest of the run). The profile starts from a full
                         solve either way
@@ -2291,14 +2292,16 @@ def c3_profile_interval(i):
     grid = c3_grid(tm)
     prof = np.zeros(len(grid))
     # continuation along the grid: up from the start value, then down, each grid value starting
-    # from the solution at its neighbour (few sweeps per value)
+    # from the solution at its neighbour (few sweeps per value). The first sweep always has
+    # the grid search: a step of C3 moves the optimum of a long baseline by many radians and to
+    # other peaks, so refinements from the neighbour alone favour the start value.
     j0 = int(np.argmin(np.abs(grid - tm["tec3_start"])))
     for order in (range(j0, len(grid)), range(j0 - 1, -1, -1)):
         params = params0
         for j in order:
             fitter.set_c3(1e12 * grid[j])
             params, _ = converge(prob, params, set(ref_nodes), fitter, prior,
-                                 local=tm["profile_fits"] == "local")
+                                 local=tm["profile_fits"] == "local", nsearch=1)
             prof[j] = array_objective(prob, params, fitter, None, ref_nodes) / sig2
     return i, prof
 
