@@ -16,6 +16,7 @@ from submods.meerkat_cal.prepare import flag_fraction
 from submods.meerkat_cal.solve import nthreads
 from submods.ms_fixes import getVarianceRRLL, updateCrosshand
 from submods.runtime_utils import run, terminal_print
+from submods.target_names import target_basename
 from submods.vla_cal.prepare import quack_slots
 
 AOFLAGGER_STRATEGY = 'targetsGMRT_RRLL.lua'
@@ -24,9 +25,10 @@ APPLIED_KEYWORD = 'GMRTCAL_APPLIED'
 NSCANS = 3
 
 
-def target_ms(name):
-    """Name of the calibrated MS of a target."""
-    return f"targets/{re.sub('[^A-Za-z0-9+_-]', '_', name)}.ms"
+def target_ms(name, info):
+    """Name of the calibrated MS of a target, for example targets/TARGET_20250131_band3.ms (see target_basename)."""
+    base = target_basename(re.sub('[^A-Za-z0-9+_-]', '_', name), info['ms'], 'band' + info['band'])
+    return f'targets/{base}.ms'
 
 
 def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args, transfer=()):
@@ -83,7 +85,7 @@ def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args, transf
     return out
 
 
-def calibrate_target(ms, name, field, channels, chain, args, transfer=()):
+def calibrate_target(info, name, channels, chain, args, transfer=()):
     """
     Calibrated and flagged MS of one target, with all its scans.
 
@@ -91,16 +93,25 @@ def calibrate_target(ms, name, field, channels, chain, args, transfer=()):
     interference per scan and baseline, then AOFlagger. Interference on short baselines leaves the long
     ones as they are.
 
+    Parameters
+    ----------
+    info : dict
+        Result of the discovery.
+    name : str
+        Field name of the target.
+    channels, chain, args, transfer
+        See calibrate_target_scan.
+
     Returns
     -------
     dict
         Output MS, flagged fraction, and per scan the fraction of the baselines and frequencies with strong
         interference.
     """
-    final = target_ms(name)
+    final, field = target_ms(name, info), info['fields'][name]
     scans = {f'{final[:-3]}.scan{scan:03d}.ms': scan for scan in field['scans']}
     with ThreadPoolExecutor(NSCANS) as pool:  # the work is done in subprocesses
-        list(pool.map(lambda out: calibrate_target_scan(ms, field['field_id'], scans[out], out, channels, chain, args,
+        list(pool.map(lambda out: calibrate_target_scan(info['ms'], field['field_id'], scans[out], out, channels, chain, args,
                                                          transfer), scans))
     noisy = {}
     for out in list(scans):

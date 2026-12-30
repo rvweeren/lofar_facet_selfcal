@@ -42,6 +42,7 @@ from submods.meerkat_cal.solve import (combine_xf, concat_h5_time, normalise_amp
 from submods.ms_info import choose_refant_from_ms
 from submods.model_columns import set_constant_model_column
 from submods.runtime_utils import get_logger, run, terminal_print
+from submods.target_names import target_basename
 from submods.vla_cal.discover import CIRCULAR_CORR, choose_level, discover
 from submods.vla_cal.dqu import solve_leakage
 from submods.vla_cal.prepare import VLACAL_SNAPSHOT_STAGES, clip_residuals, refresh_fake_crosshands, split_scan_spw
@@ -718,7 +719,7 @@ def stage_targets(info, args):
     Apply the solutions to every target scan per spectral window (after quack, flagging and the gain
     curve as for the calibrators), correct the parallactic angle (sky frame), optionally average in time,
     flag (robust clipper on Stokes V and the cross-hands, AOFlagger for many channels), and concatenate the
-    scans into one MS per target and spectral window.
+    scans into one MS per target and spectral window (targets/<target>_<date>_<band>_spwN.ms).
 
     Weights: importvla writes WEIGHT = 1/sigma^2 from the nominal sensitivity (system temperatures) of
     the online system; they are scaled with the applied gain amplitudes (DP3 updateweights, as CASA
@@ -727,9 +728,10 @@ def stage_targets(info, args):
     os.makedirs('targets', exist_ok=True)
     outputs = []
     for name in info['roles']['targets']:
+        base = target_basename(_safe(name), info['ms'], info['band'])
         for spw in info['spws']:
             s = spw['spw']
-            final = f'targets/{_safe(name)}_spw{s}.ms'
+            final = f'targets/{base}_spw{s}.ms'
             chain = target_chain(info, name, s)
             if os.path.isfile(final + '.done') and \
                     os.path.getmtime(final + '.done') > max(os.path.getmtime(h) for h in chain):
@@ -737,8 +739,8 @@ def stage_targets(info, args):
                 continue
             scanms = []
             for scan in _field_scans(info, name, s):
-                view = f'targets/{_safe(name)}.scan{scan:03d}.spw{s}.split.ms'
-                out = f'targets/{_safe(name)}.scan{scan:03d}.spw{s}.cal.ms'
+                view = f'targets/{base}.scan{scan:03d}.spw{s}.split.ms'
+                out = f'targets/{base}.scan{scan:03d}.spw{s}.cal.ms'
                 split_scan_spw(info['ms'], info['fields'][name]['field_id'], scan, spw, view,
                                quack=args['vlacal_quack'], flag_mixed=args['vlacal_flag_mixed_baselines'],
                                gaincurve=args['vlacal_gaincurve'])

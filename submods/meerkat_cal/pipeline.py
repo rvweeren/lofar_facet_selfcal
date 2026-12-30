@@ -47,6 +47,7 @@ from submods.ms_fixes import fix_uvw
 from submods.ms_info import choose_refant_from_ms
 from submods.model_columns import predictsky
 from submods.runtime_utils import get_logger, run, terminal_print
+from submods.target_names import target_basename
 from submods.skymodels import set_MeerKAT_bandpass_skymodel
 
 STAGES = ['discover', 'prepare', 'bandpass', 'leakage', 'phasecal', 'polangle', 'polcheck', 'targets']
@@ -1058,14 +1059,15 @@ def stage_targets(info, args, h5chain):
     for name in info['roles']['targets']:
         rmh5 = _rm_h5(info, args, name) if info['level'] == 'full' else None
         chain = list(h5chain) + ([rmh5] if rmh5 is not None else [])
-        final = target_ms(name)
+        base = target_base(info, name)
+        final = f'targets/{base}.cal.ms'
         if args['meerkatcal_target_concat'] and os.path.isfile(final + '.done') and \
                 os.path.getmtime(final + '.done') > max(os.path.getmtime(h) for h in chain):
             outputs.append(final)
             continue
         for scan in info['fields'][name]['scans']:
-            view = f'targets/{name}.scan{scan:03d}.split.ms'  # temporary copy of the scan, removed below
-            out = f'targets/{name}.scan{scan:03d}.cal.ms'
+            view = f'targets/{base}.scan{scan:03d}.split.ms'  # temporary copy of the scan, removed below
+            out = f'targets/{base}.scan{scan:03d}.cal.ms'
             # resume only when no applied table changed since the scan was done (a rerun of an earlier stage)
             if os.path.isfile(out + '.done') and \
                     os.path.getmtime(out + '.done') > max(os.path.getmtime(h) for h in chain):
@@ -1117,14 +1119,15 @@ def stage_targets(info, args, h5chain):
     return dict(outputs=outputs, flagged={o: flag_fraction(o) for o in outputs}, h5chain=h5chain)
 
 
-def target_ms(name):
-    """The calibrated MS of a target with its scans concatenated in time (--meerkatcal-target-concat)."""
-    return f'targets/{name}.cal.ms'
+def target_base(info, name):
+    """Start of the file names of a target, for example TARGET_20250131_UHF (see target_basename)."""
+    ms, _ = scan_location(info, name, info['fields'][name]['scans'][0])
+    return target_basename(name, ms, info['band'])
 
 
 def concat_target(name, scanms):
     """
-    Concatenate the calibrated scan MSs of a target in time into target_ms(name) and remove the scan MSs.
+    Concatenate the calibrated scan MSs of a target in time into <target>.cal.ms and remove the scan MSs.
 
     A casacore concatenation of the scans (in scan order, so the time axis is increasing), deep-copied
     with the storage managers of the scans, so Dysco compressed scans give a Dysco compressed MS (the data
@@ -1137,7 +1140,7 @@ def concat_target(name, scanms):
     name : str
         Target field name.
     scanms : list of str
-        Calibrated scan MSs of the target (targets/<name>.scanNNN.cal.ms).
+        Calibrated scan MSs of the target (targets/<target>_<date>_<band>.scanNNN.cal.ms).
 
     Returns
     -------
@@ -1145,7 +1148,7 @@ def concat_target(name, scanms):
         The concatenated MS.
     """
     scanms = sorted(scanms)  # scan numbers are zero padded
-    final = target_ms(name)
+    final = re.sub(r'\.scan\d+\.cal\.ms$', '.cal.ms', scanms[0])
     if os.path.isdir(final):
         shutil.rmtree(final)
     terminal_print(f'Concatenating {len(scanms)} scans of {name} into {final}')
@@ -1177,11 +1180,13 @@ def concat_target_outputs(info, outputs):
     """
     new = []
     for name in info['roles']['targets']:
-        scans = [o for o in outputs if os.path.basename(o).startswith(f'{name}.scan') and os.path.isdir(o)]
+        base = target_base(info, name)
+        final = f'targets/{base}.cal.ms'
+        scans = [o for o in outputs if os.path.basename(o).startswith(f'{base}.scan') and os.path.isdir(o)]
         if scans:
             new.append(concat_target(name, scans))
-        elif target_ms(name) in outputs or os.path.isfile(target_ms(name) + '.done'):
-            new.append(target_ms(name))
+        elif final in outputs or os.path.isfile(final + '.done'):
+            new.append(final)
         else:
             terminal_print(f'WARNING: no calibrated scans of {name} found to concatenate')
     return new

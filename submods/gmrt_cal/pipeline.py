@@ -16,7 +16,7 @@ from submods.gmrt_cal.discover import ROLES, discover
 from submods.gmrt_cal.fluxcal import TELESCOPE, calibrate
 from submods.gmrt_cal.phasecal import calibrate_phasecals, check_pairing
 from submods.gmrt_cal.prepare import prepare_scans
-from submods.gmrt_cal.targets import calibrate_target, target_ms
+from submods.gmrt_cal.targets import calibrate_target
 from submods.h5_helpers.h5_info import set_refant
 from submods.ms_info import choose_refant_from_ms
 from submods.runtime_utils import terminal_print
@@ -141,12 +141,11 @@ def _targets(info, prepared, fluxcal, args, phasecal=None):
         result = dict(request=request, targets={})
     os.makedirs('targets', exist_ok=True)
     for name in info['roles']['targets']:
-        if name in result['targets'] and os.path.isdir(target_ms(name)):
+        if name in result['targets'] and os.path.isdir(result['targets'][name]['ms']):
             terminal_print(f'gmrtcal: target {name} was finished before')
             continue
-        result['targets'][name] = calibrate_target(info['ms'], name, info['fields'][name],
-                                                   (prepared['startchan'], prepared['nchan']), chain, args,
-                                                   transfer[name])
+        result['targets'][name] = calibrate_target(info, name, (prepared['startchan'], prepared['nchan']),
+                                                   chain, args, transfer[name])
         with open(TARGETS, 'w') as f:
             json.dump(result, f, indent=1, default=str)
     _finish('targets', result)

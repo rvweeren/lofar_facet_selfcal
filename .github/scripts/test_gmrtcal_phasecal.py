@@ -240,10 +240,10 @@ def made(tmp_path, monkeypatch):
         h5 = {k: touch(phasecal.transfer_h5('P', k)) for k in ('amplitude', 'phase')}
         return {'P': dict(h5=h5, flux_density=5., frequency=400.)}
 
-    def target(ms, name, field, channels, chain, args, transfer):
+    def target(info, name, channels, chain, args, transfer):
         calls.append([os.path.basename(h) for h in transfer])
-        os.makedirs(targets.target_ms(name), exist_ok=True)
-        return dict(ms=targets.target_ms(name))
+        os.makedirs(f'targets/{name}.ms', exist_ok=True)
+        return dict(ms=f'targets/{name}.ms')
     monkeypatch.setattr(pipeline, '_discover', lambda ms, args: json.loads(json.dumps(INFO)))
     monkeypatch.setattr(pipeline, 'prepare_scans', prepare)
     monkeypatch.setattr(pipeline, 'calibrate', flux)

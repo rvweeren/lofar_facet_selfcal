@@ -10,7 +10,7 @@ facetselfcal.py --gmrtcal /path/to/observation.ms
 
 # 2. DI self-calibration of a target, in a new directory
 mkdir ../DI_TARGET; cd ../DI_TARGET
-facetselfcal.py --auto -i TARGET ../cal_run/targets/TARGET.ms
+facetselfcal.py --auto -i TARGET ../cal_run/targets/TARGET_20250131_band3.ms
 ```
 
 Run both in the [FLoCs](https://tikk3r.github.io/flocs/) container. Each step needs its own run
@@ -147,9 +147,10 @@ the other calibrators if there is a choice, for example
 | `prepare` | Splits the flux calibrator scans, selects the channels and flags. | `cal/<field>.scanNNN.ms`, `plots/gmrtcal_flags_<field>.scanNNN.png` |
 | `fluxcal` | Solves for the bandpass and the flux scale. | `h5_solutions/gmrtcal_bandpass.h5`, `plots/gmrtcal_bandpass.png`, and plots per scan |
 | `phasecal` | Solves for the gains of the phase calibrators. Only with `--gmrtcal-transfer amplitude` or `full`, or `--gmrtcal-stopafter phasecal`. | `h5_solutions/gmrtcal_transfer_<amplitude,phase>_<field>.h5`, plots with the same names |
-| `targets` | Applies the solutions, flags, and joins the scans. | `targets/<target>.ms`, `plots/gmrtcal_flags_<target>.png` |
+| `targets` | Applies the solutions, flags, and joins the scans. | `targets/<target>_<date>_band<N>.ms`, `plots/gmrtcal_flags_<target>_<date>_band<N>.png` |
 
-In file names, characters other than letters, digits, `+`, `-` and `_` are replaced by `_`.
+In file names, characters other than letters, digits, `+`, `-` and `_` are replaced by `_`. `<date>` is the date of
+the first scan of the observation (for example 20250131), and `<N>` the uGMRT band.
 
 ### `prepare`
 
@@ -258,7 +259,7 @@ To repeat a stage by hand, delete these files, and give the command again:
 | `fluxcal` | `misc/gmrtcal_fluxcal.done` |
 | `phasecal` | `misc/gmrtcal_phasecal.done` |
 | `targets`, all | `misc/gmrtcal_targets.json` |
-| `targets`, one target | The directory `targets/<target>.ms` |
+| `targets`, one target | The directory `targets/<target>_<date>_band<N>.ms` |
 
 When `prepare`, `fluxcal` or `phasecal` is repeated, the stages after it are repeated too. Deleting
 `misc/gmrtcal_targets.done` alone does not repeat anything.
@@ -338,11 +339,14 @@ The values per scan and antenna are in `misc/gmrtcal_phasecal.done`.
 ### With `--auto`
 
 ```bash
-facetselfcal.py --auto -i TARGET /path/to/targets/TARGET.ms
+facetselfcal.py --auto -i TARGET /path/to/targets/TARGET_20250131_band3.ms
 ```
 
 Run it in a new directory. `-i` sets the name of the images. facetselfcal works on a copy, so the MS in
 `targets/` stays as it is.
+
+Observations of the same target on different days can be used in one run: give all their MSs. Each MS gets its own
+solutions, and they are imaged together. The names of the MSs must differ, also if they are in different directories.
 
 facetselfcal recognises the output of `--gmrtcal` by the keyword in the MS, and leaves out what was done
 already: the fixed list of bad frequency ranges and the first AOFlagger pass. If you give `--aoflagger`,
