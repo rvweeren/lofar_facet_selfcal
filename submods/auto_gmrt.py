@@ -1,4 +1,5 @@
 """Settings of --auto for direction-independent self-calibration of uGMRT data."""
+import copy
 import math
 import os
 import re
@@ -6,7 +7,7 @@ import re
 import numpy as np
 
 from submods.h5_helpers.solution_flagging import typical_noise
-from submods.runtime_utils import terminal_print
+from submods.runtime_utils import get_logger, terminal_print
 
 AUTO_IMSIZE = 9600  # with the default pixel scales a bit more than twice the FWHM of the primary beam
 NCYCLES = 8
@@ -133,6 +134,21 @@ def cycle_settings(cycle, args, nchan_list, smoothnessconstraint_list):
     args['doflagging'] = False
     _SMOOTH['done'] = True
     terminal_print(f'--auto: from cycle {cycle} the solves have a smoothness constraint of {_SMOOTH["smoothness"]} MHz')
+
+
+def update_solves(cycle, mslist, bandwidth, args, nchan_list, solint_list, smoothnessconstraint_list):
+    """
+    Settings of the solves of a cycle of an --auto uGMRT run: adapt_intervals and cycle_settings.
+
+    Lists that changed are written to the log in the form that the HTML report reads (as in submods/solints.py).
+    """
+    settings = dict(solint=solint_list, nchan=nchan_list, smoothnessconstraint=smoothnessconstraint_list)
+    before = copy.deepcopy(settings)
+    adapt_intervals(cycle, mslist, bandwidth, nchan_list, solint_list)
+    cycle_settings(cycle, args, nchan_list, smoothnessconstraint_list)
+    for name, values in settings.items():
+        if values != before[name]:
+            get_logger().info('%s: %s', name, values)
 
 
 def auto_settings(args, freq, applied, defaults, phases=False):

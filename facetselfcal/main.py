@@ -177,6 +177,8 @@ from submods.telescopes import (describe_telescopes, everybeam_telescopes,
                                 telescopes_of, unique_telescopes)
 from submods import auto_gmrt
 from submods.constant_interference import flag_constant_interference
+from submods.data_quality import record as record_data_quality
+from submods.image_stripes import record as record_image_stripes
 from submods.h5_helpers.solution_flagging import flag_dead_antennas, flag_noisy_solutions
 from submods.telescopes import gmrtcal_applied
 from submods.fits_utils import flatten
@@ -785,6 +787,17 @@ def _plot_final_image(cycle, args, stackstr, mask, facetregionfile):
         terminal_print('Could not plot image of cycle ' + str(cycle) + ': ' + str(e))
         return
     _refresh_html_overview()  # show the new image
+
+
+def _record_stripes(cycle, args, final=False):
+    """Measure the stripes in the residual image of a cycle, for the HTML report (not with --stack)."""
+    if args['stack'] or args['imager'] != 'WSCLEAN':
+        return
+    for suffix in ('-MFS-residual.fits', '-residual.fits'):
+        filename = args['imagename'] + str(cycle).zfill(3) + suffix
+        if os.path.isfile(filename):
+            record_image_stripes(filename, cycle, final=final)
+            return
 
 
 def _reset_run_control_records(args):
@@ -6931,7 +6944,7 @@ def main():
     shutil.copy(submodpath + '/blcal.py', '.')
     shutil.copy(submodpath + '/closurechi2.py', '.')
 
-    facetselfcal_version = '24.4.0'
+    facetselfcal_version = '25.0.0'
     print_title(facetselfcal_version)
     _write_html_overview(
         Path.cwd(), status="running", announce_browser=True
@@ -7351,6 +7364,7 @@ def main():
     # reports the total percentage of data flagged in the MS and list the antennas that are fully flagged
     if args['start'] == 0:
         compute_flagging_statistics(mslist)
+        record_data_quality(mslist, 'start')
 
     # Insert MS history from facetselfcal
     for ms in mslist:
@@ -7753,6 +7767,7 @@ def main():
 
         # HOW DEEP THE IMAGE WAS CLEANED: WSCLEAN STOP REASON AND NEEDED NITER (next niter with --auto-niter)
         niter_check(i, mslist, args)
+        _record_stripes(i, args)
 
         # STOP IF THE CALIBRATION DIVERGED, before the solve and flagging of this cycle
         if stop_for_noise_divergence:
@@ -7872,8 +7887,8 @@ def main():
                 or (i in args['aoflagger_correcteddata_selfcalcycle_list'] and args['aoflagger_correcteddata']))
 
         # --auto for the GMRT: wider solution intervals if the solutions are noisy, smoothness constraint in the last cycles
-        auto_gmrt.adapt_intervals(i, mslist, np.ptp(get_chan_freqs(mslist[0])), nchan_list, solint_list)
-        auto_gmrt.cycle_settings(i, args, nchan_list, smoothnessconstraint_list)
+        auto_gmrt.update_solves(i, mslist, np.ptp(get_chan_freqs(mslist[0])), args, nchan_list, solint_list,
+                                smoothnessconstraint_list)
 
         # CALIBRATE AND APPLYCAL
         wsclean_h5list = calibrateandapplycal(mslist, i, solint_list, nchan_list, 
@@ -8079,6 +8094,7 @@ def main():
                   fulljones_h5_facetbeam=not args['single_dual_speedup'],
                   forced_imcol=None if wrnnls_xs is None else 'WRNNLS_DATA', wrnnls_model=wrnnls_xs)
         niter_check(i + 1, mslist, args, images=[args['imagename'] + str(i + 1).zfill(3)])
+        _record_stripes(i + 1, args, final=True)
         _plot_final_image(i + 1, args, '', fitsmask, facetregionfile)
 
         # create RESIDUAL_DATA column if requested
@@ -8099,7 +8115,7 @@ def main():
                         # with the new weights and the final solutions weaker interference can be found
                         try:
                             flag_constant_interference(ms, i + 1, plotdir='solution_plots_' + os.path.basename(ms),
-                                                       column='RESIDUAL_DATA', model=None)
+                                                       column='RESIDUAL_DATA', model=None, final=True)
                         except Exception:
                             logger.warning('Search for constant interference in %s failed', ms, exc_info=True)
                     
@@ -8127,6 +8143,9 @@ def main():
             compress_fits_images(args['imagename'] + str(i + 1).zfill(3), quantize_level=args['channel_image_quantize_level'])
         if args['compress_h5']:  # solution files written after the merge (lossless)
             compress_h5_directory('h5_solutions')
+
+    # flagged data and weights at the end, for the HTML report
+    record_data_quality(mslist, 'end')
 
     # REMOVE MODEL_DATA type columns after selfcal
     if not args['keepmodelcolumns']:

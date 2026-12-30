@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lofar_facet_selfcal"
-version = "24.4.0"
+version = "25.0.0"
 description = "LOFAR facet selfcal"
 requires-python = ">=3.9"
 license = "GPL-3.0-or-later"

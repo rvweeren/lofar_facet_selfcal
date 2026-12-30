@@ -4,7 +4,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-from facetselfcal.report import _constant_interference_section, _gmrtcal_sections, _noisy_solutions_section  # noqa: E402
+from facetselfcal.report import (_calibration_steps_section, _constant_interference_section, _data_quality_charts,  # noqa: E402
+                                 _data_quality_entry, _gmrtcal_overview_plots, _gmrtcal_sections, _noisy_solutions_section,
+                                 _page_title, _stripes_content)
 
 PREPARE = dict(freqrange=[306., 480.], nchan=1792, scans={
     'cal/3C48.scan001.ms': dict(flagged=0.2, noisy=dict(ranges=[[360., 380.]]), antennas=dict(E04='no signal'))})
@@ -70,4 +72,58 @@ def test_constant_interference_section(tmp_path):
                           (6, dict(found, applied=False, new=0.))):
         (plots / f'interference_selfcalcycle{cycle:03d}.json').write_text(json.dumps(result))
     html = _constant_interference_section(tmp_path, tmp_path / 'site', [])
-    assert 'C00-S01 (40%)' in html and '0.2%' in html and 'none found' in html and 'nothing (too many)' in html
+    assert 'C00-S01 (40%)' in html and '0.21%' in html and 'none found' in html and 'nothing (too many)' in html
+
+
+def test_interference_at_the_end_of_the_run(tmp_path):
+    plots = tmp_path / 'solution_plots_a.ms.copy'
+    plots.mkdir()
+    result = dict(threshold=5., strong_near=0.14, strong_away=0.016, new=0.001, applied=True, sparse=1234, final=True,
+                  baselines=[['C09-C12', 0.06]])
+    (plots / 'interference_selfcalcycle008.json').write_text(json.dumps(result))
+    html = _constant_interference_section(tmp_path, tmp_path / 'html_overview', ['a.ms'])
+    assert '>end<' in html and '1234' in html and '0.10%' in html and '>8<' not in html
+
+
+def test_stripes(tmp_path):
+    assert _stripes_content(tmp_path) is None
+    (tmp_path / 'misc').mkdir()
+    state = dict(scales=[[800., 1300.], [1300., 2900.]], cycles={'10': [2.5, None], '9': [1.1, 0.8]}, stronger=[0])
+    (tmp_path / 'misc' / 'image_stripes.json').write_text(json.dumps(state))
+    html = _stripes_content(tmp_path)
+    assert 'image of cycle 10' in html and 'notice' in html and '<svg' in html
+    assert html.index('<code>9</code>') < html.index('<code>10</code>')
+    state['stronger'] = []
+    (tmp_path / 'misc' / 'image_stripes.json').write_text(json.dumps(state))
+    assert 'class="notice"' not in _stripes_content(tmp_path)
+    (tmp_path / 'misc' / 'image_stripes.json').write_text('{"cycles": 3}')
+    assert _stripes_content(tmp_path) is None
+
+
+def test_data_quality():
+    stage = dict(flagged=0.2, edges=[100., 1000., 10000.], flagged_length=[0.3, None], freqs=[400., 401.],
+                 flagged_freq=[0.1, 0.3], antennas=['C00', 'W01'], weight_antenna=[1., 3.], weight_freq=[None, 2.])
+    end = dict(stage, flagged=0.25, antennas=['W01'], weight_antenna=[4.])
+    state = {'/x/a.ms.copy': dict(start=stage, end=end)}
+    html = _data_quality_charts(_data_quality_entry(state, '/y/a.ms'))
+    assert html.count('<svg') == 4 and '20.0% \u2192 25.0%' in html
+    assert 'End, 0.1-1 k\u03bb: 30.0%' in html and ': nan' not in html and '"nan' not in html
+    assert _data_quality_charts(_data_quality_entry(state, '/y/b.ms')) == ''
+    assert 'at the end of the run' in _data_quality_charts(dict(end=dict(end, weight_antenna=[None], weight_freq=[])))
+
+
+def test_overview_page(tmp_path):
+    run = make_run(tmp_path, targets=TARGETS)
+    html = _gmrtcal_overview_plots(run, run / 'html_overview')
+    assert html.count('<figure') == 2 and 'gmrtcal_bandpass.png' in html and 'gmrtcal_flags_TARGET.png' in html
+    config = dict(gmrtcal=True, imagename='image_', gmrtcal_targets=['A', 'B', 'C', 'D'])
+    assert _page_title(config, run) == 'A, B, C and 1 more'
+    assert _page_title(dict(config, imagename='my_image'), run) == 'my_image'
+    assert _page_title(dict(config, gmrtcal_targets=None), run) == run.name
+    assert _page_title(dict(imagename='image'), run) == 'image'
+
+
+def test_calibration_steps():
+    step = dict(kind='solve', name='Solve', command='DP3 msin=a.ms', timestamp=None, duration='1m', ms_key='a.ms', ms_name='a.ms')
+    html = _calibration_steps_section(dict(setup_step_details=[step], setup_start_str='01/02/2026 03:04:05', setup_duration_str='5m'))
+    assert 'Started 01/02/2026 03:04:05' in html and 'duration 5m' in html and 'Smoothness' not in html

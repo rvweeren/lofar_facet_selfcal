@@ -14,7 +14,6 @@ clearly more common near u=0 than at larger u, so that data without interference
 found, blocks near u=0 with too few data left for the comparison are flagged as well.
 """
 import json
-import logging
 import os
 import subprocess
 import sys
@@ -36,8 +35,6 @@ THRESHOLDS = np.array([5., 6., 8., 10., 15., 20., 30., 50., 100., 200., 500., 10
 CONTRAST = 3.         # strong blocks have to be this many times as common near u=0 as at larger u
 MIN_STRONG = 20       # number of strong blocks from which there is something to flag
 MAX_FLAG = 0.5        # never flag more than this part of the data near u=0 in one pass: use a higher threshold
-
-logger = logging.getLogger(__name__)
 
 
 def u_limit(declination, seconds=BLOCK_SECONDS):
@@ -203,7 +200,8 @@ def _write_flags(ms, grid, flags):
         return new / (t.nrows() * float(np.prod(shape)))
 
 
-def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA', model='MODEL_DATA', write=True):
+def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA', model='MODEL_DATA', write=True,
+                               final=False):
     """
     Flag constant interference near u=0 in one MS, found in the difference of two columns.
 
@@ -219,6 +217,8 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
         Calibrated data and model. Without a model (None) the column has the residuals.
     write : bool
         False to only report what would be flagged.
+    final : bool
+        Search at the end of the run, after the last cycle; only used to label the result.
 
     Returns
     -------
@@ -254,7 +254,7 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
     u, v = (np.abs(m)[:, None] * freqs / LIGHT for m in mean)
     umax = u_limit(grid['declination'])
     flags, result, ratio = find_interference(power, u, np.hypot(u, v), freqs, umax)
-    result.update(cycle=cycle, umax=float(umax), new=0., sparse=0)
+    result.update(cycle=cycle, umax=float(umax), new=0., sparse=0, final=final)
     if flags.any():
         excess = np.where(flags, np.nan_to_num(ratio), 0.)
         share = excess.sum(1).reshape(-1, len(grid['ant1'])).sum(0)
@@ -267,12 +267,13 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
         if write:
             result['new'] = _write_flags(ms, grid, flags | sparse)
     label = os.path.basename(ms.rstrip('/'))
+    moment = 'end of the run' if final else f'cycle {cycle}'
     if plotdir is not None:
         os.makedirs(plotdir, exist_ok=True)
         base = os.path.join(plotdir, f'interference_selfcalcycle{cycle:03d}')
         with open(base + '.json', 'w') as f:
             json.dump(result, f, indent=1)
-        _plot(base + '.png', u, ratio, flags, umax, f'{label}, cycle {cycle}')
+        _plot(base + '.png', u, ratio, flags, umax, f'{label}, {moment}')
     if result['threshold'] is None:
         message = 'none found'
     elif not result['applied']:
@@ -283,7 +284,9 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
         message = (f"{done} ({100 * result['found']:.0f}% of the data near u=0, "
                    f"more than {result['threshold']:g} times the typical power); strongest on "
                    + ', '.join(f'{name} ({100 * f:.0f}%)' for name, f in result['baselines']))
-    logger.info('Constant interference in %s (|u| < %.0f wavelengths): %s', label, umax, message)
+    if __name__ != '__main__':
+        from submods.runtime_utils import get_logger
+        get_logger().info('Constant interference in %s (|u| < %.0f wavelengths): %s', label, umax, message)
     print(f'Constant interference in {label} (|u| < {umax:.0f} wavelengths): {message}')
     return result
 

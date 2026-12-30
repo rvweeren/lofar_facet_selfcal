@@ -281,6 +281,31 @@ class WorkflowLogTests(unittest.TestCase):
         return [(step["kind"], step.get("solver"), step.get("runs"), step["duration"], step["outcome"])
                 for step in details if step["kind"] in ("imaging", "predict")]
 
+    def test_image_after_the_last_cycle(self):
+        def events(number):
+            command = "wsclean -name fits_images/im_12_{:03d} a.ms".format(number)
+            return [("WSCLEAN IMAGING: " + command, 0), (command, 10, 0),
+                    ("fits_images/im_12_{:03d}-MFS-image.fits RMS noise: 1e-05".format(number), 1)]
+
+        scanned = self.scan([6, *events(6), 7, *events(7), ("DP3 solve: DP3 msin=a.ms msout=. ddecal.type=ddecal", 5),
+                             *events(8)])
+        self.assertEqual([(c["cycle"], bool(c.get("after_last_cycle")), c["duration_str"]) for c in scanned["cycle_timeline"]],
+                         [("006", False, report._format_duration(660)), ("007", False, report._format_duration(960)),
+                          ("008", True, report._format_duration(600))])
+        self.assertEqual([m["cycle"] for m in scanned["image_metrics"]], ["006", "007", "008"])
+        # a run continued later with --start=8 --stop=12: 008 becomes a normal cycle, and 012 is the last image
+        first = [6, *events(6), 7, *events(7), *events(8)]
+        restart = [("facetselfcal -i img --start=8 --stop=12 a.ms", 1)]
+        cycles = [event for k in range(8, 12) for event in (k, *events(k))]
+        later = self.scan([*first, *restart, *cycles, *events(12)])["cycle_timeline"]
+        self.assertEqual([(c["cycle"], bool(c.get("after_last_cycle"))) for c in later],
+                         [(str(k).zfill(3), k == 12) for k in range(6, 13)])
+        self.assertEqual(later[1]["duration_str"], report._format_duration(660))  # cycle 7 did not get longer
+        # also before the new cycle 8 has started, the image of the earlier run is no longer listed
+        waiting = self.scan([*first, *restart])["cycle_timeline"]
+        started = report._log_timestamp_epoch(waiting[-1]["start_str"]) + 3600
+        self.assertEqual([c["cycle"] for c in report._filter_restart_cycle_timeline(waiting, started, 8)], ["006", "007"])
+
     def test_wsclean_runs(self):
         scanned = self.scan([
             ("wsclean -name cal a.ms", 3, 0), 0,
@@ -339,6 +364,17 @@ class PerMsSettingTests(unittest.TestCase):
         self.assertIn("solint 1–2", cards)
         self.assertIn('title="solint per measurement set: 1, 2"', cards)
         self.assertIn("from cycle 3", cards)
+
+    def test_settings_that_change_during_the_run(self):
+        first = {"soltype_list": ["scalarphase", "complexgain"], "soltypecycles_list": [0, 2],
+                 "solint_list": ["16s", "1min"], "nchan_list": ["2.3MHz", "7.0MHz"], "smoothnessconstraint_list": [0.0, 0.0]}
+        last = dict(first, solint_list=[["32s"], ["2min"]], nchan_list=[[1], [1]], smoothnessconstraint_list=[[30.0], [30.0]])
+        timeline = [{"cycle": str(k).zfill(3), "config": last if k > 5 else first} for k in range(8)]
+        cards = report._solve_chain_html(last, True, 7, timeline)
+        self.assertIn("no smoothness constraint, smoothness 30 MHz from cycle 6", cards)
+        self.assertIn("nchan 2.3MHz, 1 from cycle 6", cards)
+        self.assertIn("solint 1 min, 2 min from cycle 6", cards)
+        self.assertNotIn("from cycle 6", report._solve_chain_html(first, True, 5, timeline[:6]))
 
 
 class DataBandTests(unittest.TestCase):

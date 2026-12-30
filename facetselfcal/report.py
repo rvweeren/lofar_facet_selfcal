@@ -268,17 +268,17 @@ html.run-live .live-pill { display: inline-flex; }
 .notice p { margin: 4px 0 0; }
 .data-table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .data-table.progression-table { table-layout: fixed; min-width: 1200px; }
-.data-table.progression-table thead th:nth-child(1) { width: 8%; }
-.data-table.progression-table thead th:nth-child(2) { width: 12%; }
+.data-table.progression-table thead th:nth-child(1) { width: 10%; }
+.data-table.progression-table thead th:nth-child(2) { width: 10%; }
 .data-table.progression-table thead th:nth-child(3) { width: 7%; white-space: nowrap; }
 .data-table.progression-table thead th:nth-child(4) { width: 8%; }
-.data-table.progression-table thead th:nth-child(5) { width: 8%; }
+.data-table.progression-table thead th:nth-child(5) { width: 9%; white-space: nowrap; }
 .data-table.progression-table thead th:nth-child(6) { width: 6%; }
 .data-table.progression-table thead th:nth-child(7) { width: 11%; }
 .data-table.progression-table thead th:nth-child(8) { width: 12%; }
 .data-table.progression-table thead th:nth-child(9) { width: 7%; }
 .data-table.progression-table thead th:nth-child(10) { width: 10%; white-space: nowrap; }
-.data-table.progression-table thead th:nth-child(11) { width: 11%; }
+.data-table.progression-table thead th:nth-child(11) { width: 10%; }
 .wrnnls-facts { margin: 4px 0 12px; padding-left: 20px; }
 .wrnnls-facts li { margin: 3px 0; }
 .wrnnls-figure { margin: 12px 0; }
@@ -296,6 +296,21 @@ html.run-live .live-pill { display: inline-flex; }
 .niter-chart-point-earlier { fill: #cbd5e1; stroke: var(--surface); stroke-width: 2; }
 .niter-chart-point-latest { fill: var(--teal-dark); stroke: var(--surface); stroke-width: 2; }
 .niter-chart-target { fill: var(--surface); stroke: var(--teal-dark); stroke-width: 2; }
+.run-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap: 14px; }
+.run-chart { width: fit-content; }
+.run-chart-line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.run-chart-point { stroke: var(--surface); stroke-width: 1; }
+.run-chart-point-dense { fill: transparent; stroke: none; }
+.run-chart-line-start { stroke: #94a3b8; }
+.run-chart-point-start { fill: #94a3b8; }
+.run-chart-line-end { stroke: var(--teal-dark); }
+.run-chart-point-end { fill: var(--teal-dark); }
+.run-chart-line-a { stroke: #257de0; }
+.run-chart-point-a { fill: #257de0; }
+.run-chart-line-b { stroke: #f47230; }
+.run-chart-point-b { fill: #f47230; }
+.run-chart-line-c { stroke: #00b894; }
+.run-chart-point-c { fill: #00b894; }
 .niter-chart-legend { fill: var(--ink-secondary); font-size: 11px; }
 .niter-rule { display: block; min-width: 11em; color: var(--muted); font-size: 12px; }
 .ddpsf-mismatch { display: inline-block; white-space: nowrap; padding: 0 6px; border-radius: 4px; color: #78350f; background: var(--amber-pale); border: 1px solid var(--amber-border); }
@@ -311,6 +326,7 @@ html.run-live .live-pill { display: inline-flex; }
 .data-table.progression-table thead th:nth-child(9),
 .data-table.progression-table thead th:nth-child(10) { text-align: right; }
 .data-table.progression-table td.numeric { white-space: normal; }
+.data-table.progression-table .niter-limit { max-width: 100%; box-sizing: border-box; white-space: normal; overflow-wrap: normal; text-align: right; }
 /* one line per solve in the soltype/solint/smoothness cells, so the lines
    of the three columns stay aligned; overlong values are cut with an ellipsis */
 .data-table.progression-table td.cycle-config { overflow-wrap: normal; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -3186,8 +3202,13 @@ def _section(title, content, note=None, section_id=None, live=False):
 
 
 def _page_title(config, run_root):
-    """Image name of the run without the directory and separator facetselfcal adds to it."""
+    """Image name of the run without the directory and separator facetselfcal adds to it; for --gmrtcal without
+    an image name the targets."""
     name = os.path.basename(str(config.get("imagename") or "")).rstrip("_")
+    if _config_flag(config, "gmrtcal") and name in ("", "image"):
+        roles = _mapping((_meerkatcal_report(config) or {}).get("roles"))
+        targets = _string_list(roles.get("targets")) or _string_list(_as_list(config.get("gmrtcal_targets")))
+        name = ", ".join(targets[:3]) + (" and {} more".format(len(targets) - 3) if len(targets) > 3 else "")
     return name or run_root.name
 
 
@@ -4577,6 +4598,23 @@ def _scan_logs(run_root, stack_mode=False, stack_groups=None):
                                 command_cycle = _image_cycle_identity(
                                     output_name, stack_mode
                                 ) or current_cycle
+                                if (
+                                    current_cycle in cycles and ts_obj is not None
+                                    and str(command_cycle).isdigit()
+                                    and int(command_cycle) == int(current_cycle) + 1
+                                ):
+                                    # after the last cycle: the image with its solutions gets an entry of its own
+                                    cycles[current_cycle]["invocation_end_time"] = ts_obj
+                                    current_cycle = str(int(command_cycle)).zfill(3)
+                                    cycles[current_cycle] = {
+                                        "cycle": current_cycle,
+                                        "after_last_cycle": True,
+                                        "start_time": ts_obj,
+                                        "start_str": timestamp or "",
+                                        "end_time": None,
+                                        "steps": [],
+                                        "config": {},
+                                    }
                                 command_record = {
                                     "cycle": command_cycle,
                                     "output_name": output_name,
@@ -7104,7 +7142,41 @@ def _summary_calibration_band(run_root, config, artifacts, telescope_names):
     return facts, [_escape(chip) for chip in chips]
 
 
-def _solve_chain_html(config, resolved, last_cycle):
+def _setting_history(cycle_timeline, key, index, start):
+    """
+    Values of a solve setting that differ between cycles.
+
+    Parameters
+    ----------
+    cycle_timeline : list of dict
+        Cycles with the solve settings they used ("config").
+    key : str
+        Setting, for example "smoothnessconstraint_list".
+    index : int
+        Number of the solve.
+    start : float or None
+        First cycle of the solve.
+
+    Returns
+    -------
+    list of (int, object)
+        First cycle and value for each change, starting with the first value; empty if it did not change.
+    """
+    history = []
+    for cycle in cycle_timeline or ():
+        values = _mapping(cycle.get("config")).get(key)
+        if not str(cycle.get("cycle")).isdigit() or not isinstance(values, (list, tuple)) or not values:
+            continue
+        number = int(cycle["cycle"])
+        if start is not None and number < start:
+            continue
+        value = _collapse_per_ms(values[index] if index < len(values) else values[0])
+        if not history or str(history[-1][1]) != str(value):
+            history.append((number, value))
+    return history if len(history) > 1 else []
+
+
+def _solve_chain_html(config, resolved, last_cycle, cycle_timeline=None):
     """Solves of the run as linked step cards; solves that never start are left out."""
     if not resolved:
         return ('<p class="summary-pending">Set at the end of preparation, after facetselfcal '
@@ -7137,17 +7209,27 @@ def _solve_chain_html(config, resolved, last_cycle):
             unused.append(soltype)
             continue
         details = []
+
+        def changes(key, value, text):
+            # "16 s, 32 s from cycle 3" if the setting changed during the run
+            history = _setting_history(cycle_timeline, key, index, start)
+            if not history:
+                return text(value)
+            return ", ".join([text(history[0][1])] + ["{} from cycle {}".format(text(v), c) for c, v in history[1:]])
         solint = value_at("solint_list", index)
         if _config_is_set(solint):
-            details.append("solint {}".format(_format_overview_interval(str(solint).strip("'\""))))
+            details.append("solint " + changes(
+                "solint_list", solint, lambda v: _format_overview_interval(str(v).strip("'\""))))
         nchan = value_at("nchan_list", index)
         if _config_is_set(nchan):
-            details.append("nchan {}".format(_summary_number(nchan)))
+            details.append("nchan " + changes("nchan_list", nchan, lambda v: str(_summary_number(v))))
         smoothness = value_at("smoothnessconstraint_list", index)
         if not isinstance(smoothness, _PerMsSetting):
             smoothness = _summary_float(smoothness)
-        smooth_text = ("smoothness {} MHz".format(_summary_number(smoothness))
-                       if smoothness else "no smoothness constraint")
+        smooth_text = changes(
+            "smoothnessconstraint_list", smoothness,
+            lambda v: "smoothness {} MHz".format(_summary_number(v))
+            if (v if isinstance(v, _PerMsSetting) else _summary_float(v)) else "no smoothness constraint")
         # per-solve options that change what the solve does
         options = []
         for key, label in (("antennaconstraint_list", "antennaconstraint {}"),
@@ -7245,6 +7327,21 @@ _CALIBRATION_ROLE_LABELS = (
 def _calibration_mode(config):
     """Name of the calibration mode of a run for which _meerkatcal_enabled is true."""
     return next((key for key in ("meerkatcal", "gmrtcal") if _config_flag(config, key)), "vlacal")
+
+
+def _calibration_steps_section(logs):
+    """Section of the Overview page with the processing steps of a calibration run without self-calibration cycles."""
+    steps = logs["setup_step_details"]
+    duration = logs.get("setup_duration_str")
+    facts = [_escape(text) for text in (
+        "Started {}".format(logs["setup_start_str"]) if logs.get("setup_start_str") else "",
+        "duration {}".format(duration) if duration and duration != "-" else "",
+        _workflow_steps_summary(steps)) if text]
+    note = "Processing steps of the calibration, from the first DP3 step."
+    if any(step.get("shared_command_duration") for step in steps):
+        note += " DP3 steps in a combined command share its full duration."
+    return _section("Calibration steps", '<p>{}</p>{}'.format(
+        " &middot; ".join(facts), _workflow_steps_html(steps, "setup", "Workflow steps")), note)
 
 
 def _calibration_mode_bands(config, ms_records, telescope_names):
@@ -7366,7 +7463,7 @@ def _run_summary_html(run_root, site_dir, config, artifacts, logs, status):
     if resolved and stop is not None:
         last_cycle = stop - 1
         logged = [int(c["cycle"]) for c in logs.get("cycle_timeline", [])
-                  if str(c.get("cycle", "")).isdigit()]
+                  if str(c.get("cycle", "")).isdigit() and not c.get("after_last_cycle")]
         if status not in ("running", None, "unknown") and logged:
             last_cycle = min(last_cycle, max(logged))
 
@@ -7383,7 +7480,8 @@ def _run_summary_html(run_root, site_dir, config, artifacts, logs, status):
         _summary_band("Data", data_facts, data_chips),
         _summary_band("Imaging", imaging_facts, imaging_chips),
         _summary_band("Calibration", calibration_facts, calibration_chips),
-        _summary_band("Solves", [], extra=_solve_chain_html(config, resolved, last_cycle)),
+        _summary_band("Solves", [], extra=_solve_chain_html(
+            config, resolved, last_cycle, logs.get("cycle_timeline"))),
         _summary_band("Host", _host_summary_facts(logs)),
         _summary_band("Live", [], extra=_resource_live_frame(site_dir)),
         _run_control_band(run_root, status),
@@ -7650,7 +7748,9 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         cycle = image_metric.get("cycle")
         if cycle is not None:
             image_metrics_by_cycle[cycle].append(image_metric)
-    if cycle_timeline or setup_step_details:
+    if setup_step_details and not cycle_timeline and _meerkatcal_enabled(config):
+        body_parts.append(_calibration_steps_section(logs))
+    elif cycle_timeline or setup_step_details:
         row_groups = []
         if setup_step_details:
             preparation_steps_html = _workflow_steps_html(
@@ -7701,10 +7801,20 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 {**progression_config, **(cdata.get("config") or {})}, c_int
             )
             cycle_step_details = cdata.get("step_details", [])
+            entry_label = "Cycle {}".format(cdata["cycle"])
+            solve_settings = [
+                _cycle_config_values_html(c_cfg["soltype"]),
+                _cycle_config_values_html(c_cfg["solint"], _format_overview_interval),
+                _cycle_config_values_html(c_cfg["smoothness"], _format_overview_smoothness),
+            ]
+            if cdata.get("after_last_cycle"):
+                entry_label = "{} {}".format(
+                    "Extraction" if _extraction_enabled(config) else "Final image", cdata["cycle"])
+                solve_settings = ["&mdash;"] * 3
             steps_html = _workflow_steps_html(
                 cycle_step_details,
                 "cycle-{}".format(cdata["cycle"]),
-                "Workflow steps for Cycle {}".format(cdata["cycle"]),
+                "Workflow steps for {}".format(entry_label),
             )
             cycle_metric_records = image_metrics_by_cycle.get(cdata["cycle"], [])
             metric_cells = "".join(
@@ -7715,7 +7825,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             )
             cycle_rows = [
                 '<tr class="progression-summary-row">'
-                '<th scope="row"><span class="cycle-label">Cycle {}</span></th>'
+                '<th scope="row"><span class="cycle-label">{}</span></th>'
                 '<td>{}</td>'
                 '<td class="numeric"><span class="cycle-duration">{}</span></td>'
                 '{}'
@@ -7726,15 +7836,13 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
                 '<td class="numeric cycle-config">{}</td>'
                 '<td>{}</td>'
                 '</tr>'.format(
-                    _escape(cdata["cycle"]),
+                    _escape(entry_label),
                     _escape(cdata["start_str"]),
                     _escape(cdata["duration_str"]),
                     metric_cells,
                     _ddpsfgrid_cycle_cell(ddpsfgrid_suggestions.get(c_int)),
                     _niter_cycle_cell(niter_checks.get(c_int)),
-                    _cycle_config_values_html(c_cfg["soltype"]),
-                    _cycle_config_values_html(c_cfg["solint"], _format_overview_interval),
-                    _cycle_config_values_html(c_cfg["smoothness"], _format_overview_smoothness),
+                    *solve_settings,
                     _escape(_workflow_steps_summary(cycle_step_details)),
                 )
             ]
@@ -7755,7 +7863,7 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
             '<th scope="col">Start Time</th>'
             '<th scope="col">Duration</th>'
             '<th scope="col">RMS noise</th>'
-            '<th scope="col">Max / |Min|</th>'
+            '<th scope="col" class="nowrap">Max / |Min|</th>'
             '<th scope="col">DD PSF grid</th>'
             '<th scope="col">Niter</th>'
             '<th scope="col">Solution Type</th>'
@@ -7766,8 +7874,12 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         )
         timeline_note = (
             "Timing, parameters, and logged image statistics per calibration cycle. "
-            "Preparation lists DP3 work before the first self-calibration cycle when recorded."
+            "Preparation lists DP3 work before the first self-calibration cycle when recorded. "
+            "The image of a cycle is made before its solves."
         )
+        if any(cdata.get("after_last_cycle") for cdata in cycle_timeline):
+            timeline_note += " The last entry is the image made with the solutions of the last cycle{}.".format(
+                ", and the extraction of the target from it" if _extraction_enabled(config) else "")
         if stack_mode:
             timeline_note += (
                 " In stack mode, WSClean steps and image statistics are identified "
@@ -7824,7 +7936,9 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
         )
 
     overview_plots = artifacts.get("all_overview_plots", artifacts["overview_plots"])
-    if overview_plots:
+    if _config_flag(config, "gmrtcal"):
+        body_parts.append(_gmrtcal_overview_plots(run_root, site_dir))
+    elif overview_plots:
         selected = [p for p in overview_plots if p.name.lower().startswith("im_")]
         if not selected:
             selected = overview_plots
@@ -7857,8 +7971,9 @@ def _overview_page(site_dir, run_root, config, artifacts, logs, status, error):
     errors_content = _render_log_events(logs["errors"], logs["error_count"], is_error=True)
     body_parts.append(_section("Recent errors", errors_content))
     body_parts.append(
-        '<div class="page-links"><a href="calibration.html">Calibration plots: {} files</a><a href="datasets.html">Measurement-set details</a><a href="run-details.html">Full configuration and logs</a></div>'.format(
-            sum(len(paths) for _, cycles in artifacts["calibration_sets"] for paths in cycles.values())
+        '<div class="page-links"><a href="calibration.html">{}</a><a href="datasets.html">Measurement-set details</a><a href="run-details.html">Full configuration and logs</a></div>'.format(
+            "Calibration solutions" if _config_flag(config, "gmrtcal") else "Calibration plots: {} files".format(
+                sum(len(paths) for _, cycles in artifacts["calibration_sets"] for paths in cycles.values()))
         )
     )
 
@@ -8003,6 +8118,226 @@ def _niter_chart(cycles):
         x += 40 + 7 * len(label)
     parts.append("</svg></div>")
     return "".join(parts)
+
+
+def _line_chart(label, x_label, y_label, series, x_log=False, y_log=False, categories=None, reference=None,
+                width=560, height=290):
+    """
+    Small SVG line chart with the values as hover text.
+
+    Parameters
+    ----------
+    label : str
+        Title.
+    x_label, y_label : str
+        Axis labels.
+    series : list of (str, str, list of (x, y, str))
+        Name, CSS class suffix (run-chart-line-*, run-chart-point-*) and points with their hover text; y can be None,
+        which breaks the line.
+    x_log, y_log : bool
+        Logarithmic axes.
+    categories : list of str, optional
+        Names along x at 0, 1, 2, ...; the points are not connected.
+    reference : float, optional
+        Value of a dotted horizontal line.
+    """
+    def finite(value, log):
+        return value is not None and math.isfinite(value) and (value > 0 or not log)
+    series = [(name, css, [(x, y if finite(y, y_log) else None, text) for x, y, text in points if finite(x, x_log)])
+              for name, css, points in series]
+    xs = [x for _, _, points in series for x, y, _ in points if y is not None]
+    ys = [y for _, _, points in series for _, y, _ in points if y is not None]
+    if not ys:
+        return ""
+    if reference is not None:
+        ys.append(reference)
+    if categories:
+        xs = [-0.5, len(categories) - 0.5]
+        width = max(width, 80 + 15 * len(categories))
+
+    def limits(values, log, zero):
+        low, high = min(values), max(values)
+        if log:
+            low, high = math.log10(low), math.log10(high)
+        elif zero:
+            low = min(low, 0.0)
+        pad = 0.05 * (high - low) or 0.5
+        return (low if zero and not log and low == 0 else low - pad), high + pad
+    x_low, x_high = limits(xs, x_log, False) if not categories else xs
+    y_low, y_high = limits(ys, y_log, True)
+    left, right, top, bottom = 62, width - 14, 56, height - (72 if categories else 44)
+
+    def px(x):
+        return left + ((math.log10(x) if x_log else x) - x_low) / (x_high - x_low) * (right - left)
+
+    def py(y):
+        return bottom - ((math.log10(y) if y_log else y) - y_low) / (y_high - y_low) * (bottom - top)
+
+    def ticks(low, high, log):
+        if log:
+            found = _log_ticks(10 ** low, 10 ** high)
+            return [v for v in found if low <= math.log10(v) <= high]
+        raw = (high - low) / 5.0
+        step = 10 ** math.floor(math.log10(raw))
+        step *= next(m for m in (1, 2, 5, 10) if m * step >= raw)
+        return [round(k * step, 10) for k in range(math.ceil(low / step), math.floor(high / step) + 1)]
+    parts = ['<div class="image-metrics-chart run-chart"><svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{1}" '
+             'viewBox="0 0 {0} {1}" role="img" aria-label="{2}">'.format(width, height, _escape(label)),
+             '<text x="10" y="18" class="metric-chart-title">{}</text>'.format(_escape(label))]
+    for y in ticks(y_low, y_high, y_log):
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="metric-chart-grid"/>'.format(left, py(y), right))
+        parts.append('<text x="{}" y="{:.1f}" text-anchor="end" dominant-baseline="middle" class="metric-chart-axis">{:g}</text>'
+                     .format(left - 7, py(y), y))
+    if categories:
+        for k, name in enumerate(categories):
+            parts.append('<text transform="translate({:.1f} {}) rotate(-60)" text-anchor="end" class="metric-chart-axis">{}</text>'
+                         .format(px(k) + 4, bottom + 12, _escape(name)))
+    else:
+        for x in ticks(x_low, x_high, x_log):
+            parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">{:g}</text>'.format(
+                px(x), bottom + 16, x))
+    parts.append('<text x="{:.1f}" y="{}" text-anchor="middle" class="metric-chart-axis">{}</text>'.format(
+        (left + right) / 2, height - 8, _escape(x_label)))
+    parts.append('<text x="14" y="{0:.1f}" text-anchor="middle" transform="rotate(-90 14 {0:.1f})" class="metric-chart-axis">'
+                 '{1}</text>'.format((top + bottom) / 2, _escape(y_label)))
+    if reference is not None:
+        parts.append('<line x1="{0}" y1="{1:.1f}" x2="{2}" y2="{1:.1f}" class="niter-chart-niter"/>'.format(
+            left, py(reference), right))
+    # many points: a plain line, with invisible points for the hover text
+    dense = max(len(points) for _, _, points in series) > 80 and not categories
+    legend = left
+    for name, css, points in series:
+        if not any(y is not None for _, y, _ in points):
+            continue
+        runs = [[]]
+        for x, y, _ in points:
+            if y is None:
+                runs.append([])
+            else:
+                runs[-1].append("{:.1f},{:.1f}".format(px(x), py(y)))
+        if not categories:
+            parts.extend('<polyline points="{}" class="run-chart-line run-chart-line-{}"/>'.format(" ".join(run), css)
+                         for run in runs if len(run) > 1)
+        parts.extend('<circle cx="{:.1f}" cy="{:.1f}" r="4" class="run-chart-point run-chart-point-{}"><title>{}</title></circle>'
+                     .format(px(x), py(y), "dense" if dense else css, _escape(text)) for x, y, text in points if y is not None)
+        if len(series) > 1:
+            parts.append('<circle cx="{}" cy="36" r="4" class="run-chart-point run-chart-point-{}"/>'.format(legend + 4, css))
+            parts.append('<text x="{}" y="40" class="niter-chart-legend">{}</text>'.format(legend + 14, _escape(name)))
+            legend += 34 + 6.6 * len(name)
+    parts.append("</svg></div>")
+    return "".join(parts)
+
+
+def _stripes_content(run_root):
+    """Imaging-page section: stripes near u=0 in the residual image per cycle; None without data."""
+    try:
+        state = json.loads((run_root / "misc" / "image_stripes.json").read_text(encoding="utf-8"))
+        scales = [(float(low), float(high)) for low, high in state["scales"]]
+        cycles = {int(cycle): state["cycles"][cycle] for cycle in sorted(state["cycles"], key=int)}
+        worse = [int(k) for k in state.get("stronger") or []]
+        if not cycles or any(len(values) != len(scales) for values in cycles.values()) or max(worse, default=0) >= len(scales):
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    names = ["{:g}-{:g} wavelengths".format(*scale) for scale in scales]
+    # distance between the stripes on the sky
+    spacing = ["{:.0f}-{:.0f}\u2033".format(206265.0 / high, 206265.0 / low) for low, high in scales]
+    series = [("{} ({})".format(name.replace("wavelengths", "\u03bb"), size), css, [
+        (cycle, values[k], "Cycle {}, {}: {}".format(cycle, name, "-" if values[k] is None else "{:.2f}".format(values[k])))
+        for cycle, values in cycles.items()]) for k, (name, size, css) in enumerate(zip(names, spacing, "abc"))]
+    latest = max(cycles)
+    notice = "" if not worse else (
+        '<p class="notice">The stripes in the image of cycle {} are clearly stronger than in an earlier cycle ({}). '
+        "Look for interference on baselines with u close to 0.</p>".format(
+            latest, _escape(", ".join(names[k] for k in worse))))
+    table = _simple_table(
+        ["Cycle"] + ["#{}".format(name) for name in names],
+        [[str(cycle)] + ["-" if v is None else "{:.2f}".format(v) for v in values] for cycle, values in cycles.items()])
+    note = (
+        '<p class="page-intro">Power of the residual image near u=0 (|u| below 200 wavelengths) divided by the power at '
+        "larger u (above 600 wavelengths), for three ranges of the baseline length; the distance between the stripes is given "
+        "in arcseconds. 1 means that there is no excess, and higher values mean horizontal stripes, for example from "
+        "interference that is constant in time. The values also depend on the uv-coverage, so compare the cycles of one run "
+        "and not different observations. Weights and flags that are set after the last image, at the end of the run, are "
+        "not included.</p>")
+    return note + notice + _line_chart("Horizontal stripes per cycle", "Self-calibration cycle",
+                                       "Power near u=0 / larger u", series, reference=1.0, width=680) + table
+
+
+def _read_data_quality(run_root):
+    """misc/data_quality.json (submods/data_quality.py), or {}."""
+    try:
+        return _mapping(json.loads((run_root / "misc" / "data_quality.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+
+
+def _data_quality_entry(state, path):
+    """Entry of misc/data_quality.json for a measurement set, by path or else by a unique name."""
+    if path in state:
+        return _mapping(state[path])
+    found = [entry for name, entry in state.items() if _ms_identity_name(Path(name).name) == _ms_identity_name(Path(path).name)]
+    return _mapping(found[0]) if len(found) == 1 else {}
+
+
+def _data_quality_charts(entry):
+    """Charts of the flagged data and the weights at the start and the end of the run for one measurement set."""
+    stages = [(name, css, _mapping(entry.get(name.lower()))) for name, css in (("Start", "start"), ("End", "end"))]
+    stages = [(name, css, stage) for name, css, stage in stages if stage]
+    if not stages:
+        return ""
+
+    def series(positions, key, describe, percent):
+        result = []
+        for name, css, stage in stages:
+            values = stage.get(key) or []
+            if percent:
+                values = [None if v is None else 100.0 * v for v in values]
+            else:
+                known = sorted(v for v in values if v)
+                median = known[len(known) // 2] if known else None
+                values = [None if not v or not median else v / median for v in values]
+            result.append((name, css, [
+                (x, y, "{}, {}: {}".format(name, describe(k, stage),
+                                           "-" if y is None else ("{:.1f}%" if percent else "{:.2f}").format(y)))
+                for k, (x, y) in enumerate(zip(positions(stage), values))]))
+        return result
+
+    def lengths(stage):
+        edges = stage.get("edges") or []
+        return [math.sqrt(a * b) / 1e3 for a, b in zip(edges[:-1], edges[1:])]
+
+    def length_text(k, stage):
+        return "{:.3g}-{:.3g} k\u03bb".format(stage["edges"][k] / 1e3, stage["edges"][k + 1] / 1e3)
+
+    def freqs(stage):
+        return stage.get("freqs") or []
+
+    def freq_text(k, stage):
+        return "{:.2f} MHz".format(stage["freqs"][k])
+    names = (stages[-1][2].get("antennas")) or []
+
+    def antennas(stage):
+        return [names.index(name) if name in names else None for name in stage.get("antennas") or []]
+
+    def antenna_text(k, stage):
+        return stage["antennas"][k]
+    charts = [
+        _line_chart("Flagged data by baseline length", "Projected baseline length (k\u03bb)", "Flagged (%)",
+                    series(lengths, "flagged_length", length_text, True), x_log=True),
+        _line_chart("Flagged data by frequency", "Frequency (MHz)", "Flagged (%)",
+                    series(freqs, "flagged_freq", freq_text, True)),
+        _line_chart("Average weight per antenna", "Antenna", "Weight / median",
+                    series(antennas, "weight_antenna", antenna_text, False), categories=names, reference=1.0),
+        _line_chart("Average weight by frequency", "Frequency (MHz)", "Weight / median",
+                    series(freqs, "weight_freq", freq_text, False), reference=1.0),
+    ]
+    lost = " \u2192 ".join("{:.1f}%".format(100.0 * stage["flagged"]) for _, _, stage in stages)
+    return ('<h4>Flagged data and weights{}</h4><p class="caption-detail">Flagged: {}. From a sample of the time slots, '
+            "without autocorrelations. The weights are of the unflagged data, divided by their median.</p>"
+            '<div class="run-chart-grid">{}</div>'.format(
+                " at the start and the end of the run" if len(stages) > 1 else " at the {} of the run".format(
+                    stages[0][0].lower()), lost, "".join(charts)))
 
 
 def _format_seconds(value):
@@ -9002,6 +9337,7 @@ def _imaging_page(site_dir, run_root, config, artifacts, logs):
         )
     depth_content = _deconvolution_depth_content(run_root, site_dir)
     wrnnls_content = _wrnnls_content(site_dir, run_root, logs.get("wrnnls"))
+    stripes_content = _stripes_content(run_root)
     difference_content = _cycle_differences_content(site_dir, artifacts, stack_groups)
     body = (
         '<p class="page-intro">{}</p>\n'.format(_escape(page_intro))
@@ -9013,6 +9349,8 @@ def _imaging_page(site_dir, run_root, config, artifacts, logs):
             _image_metrics_content(logs.get("image_metrics", [])),
             "Maximum/minimum image values and RMS noise parsed from selfcal.log.",
         ) + "\n"
+        + (_section("Horizontal stripes", stripes_content, section_id="stripes") + "\n"
+           if stripes_content else "")
         + (_section("WR-NNLS-CLEAN", wrnnls_content, section_id="wrnnls") + "\n"
            if wrnnls_content else "")
         + (_section("Deconvolution depth (niter)", depth_content, section_id="deconvolution-depth") + "\n"
@@ -10447,6 +10785,11 @@ def _percent(value):
     return "-" if value is None else "{:.1f}%".format(100.0 * value)
 
 
+def _percent2(value):
+    value = _float_or_none(value)
+    return "-" if value is None else "{:.2f}%".format(100.0 * value)
+
+
 def _simple_table(headers, rows):
     """HTML table; the first column of rows (plain text) is the row header, numeric columns start with '#'."""
     numeric = [h.startswith("#") for h in headers]
@@ -10513,24 +10856,28 @@ def _constant_interference_section(run_root, site_dir, ms_inputs):
         label = _configured_ms_label(path.parent.name.removeprefix("solution_plots_"), ms_inputs)
         pairs = [v for v in data.get("baselines") or [] if isinstance(v, (list, tuple)) and len(v) == 2]
         found = data.get("threshold") is not None
+        final = bool(data.get("final"))
+        leftover = _float_or_none(data.get("sparse"))
         rows.append((
-            label, str(int(match.group(1))), _percent(data.get("strong_near")) if found else "none found",
+            label, "end" if final else str(int(match.group(1))), _percent(data.get("strong_near")) if found else "none found",
             _percent(data.get("strong_away")) if found else "-",
-            "nothing (too many)" if found and not data.get("applied") else _percent(data.get("new")),
+            "nothing (too many)" if found and not data.get("applied") else _percent2(data.get("new")),
+            "-" if leftover is None or not found else "{:.0f}".format(leftover),
             ", ".join("{} ({:.0f}%)".format(name, 100.0 * (_float_or_none(share) or 0.0)) for name, share in pairs) or "-",
         ))
         plot = path.with_suffix(".png")
         if plot.is_file():
-            figures.append(_figure(plot, site_dir, "{}, cycle {}: averaged residuals per baseline and block".format(
-                label, int(match.group(1)))))
+            figures.append(_figure(plot, site_dir, "{}, {}: averaged residuals per baseline and block".format(
+                label, "end of the run" if final else "cycle {}".format(int(match.group(1))))))
     if not rows:
         return ""
     table = _simple_table(
         ("Measurement set", "#Cycle", "#Strong near u=0", "#Strong at larger u", "#Newly flagged (all data)",
-         "Strongest baselines"), rows)
+         "#Leftover blocks flagged", "Strongest baselines"), rows)
     return _section(
         "Constant interference",
-        table + "".join(figures),
+        table + '<p class="page-intro">Leftover blocks: blocks near u=0 that are mostly flagged already, with too few data '
+        'left to test. "end" is the search after the final weights are set.</p>' + "".join(figures),
         "Residuals averaged per baseline over blocks in time and frequency. Interference that is constant in time stays "
         "only near u=0, where it gives stripes in the image (--flag-constant-interference).",
         section_id="constant-interference",
@@ -10551,6 +10898,18 @@ def _gmrtcal_plots(run_root, site_dir, pattern, caption):
     return "".join(
         _figure(path, site_dir, caption.format(path.name[len(before):len(path.name) - len(after)]))
         for path in sorted((run_root / "plots").glob(pattern)))
+
+
+def _gmrtcal_overview_plots(run_root, site_dir):
+    """Section of the Overview page with the main plots of a --gmrtcal run: combined bandpass and flags of the targets."""
+    figures = _gmrtcal_plots(run_root, site_dir, "gmrtcal_bandpass*.png", "Combined bandpass")
+    for ms in (_mapping(target).get("ms") for target in _mapping(_gmrtcal_stage(run_root, "targets").get("targets")).values()):
+        figures += _gmrtcal_plots(run_root, site_dir, "gmrtcal_flags_{}*.png".format(Path(str(ms)).name.removesuffix(".ms")),
+                                  "Flags, " + Path(str(ms)).name.removesuffix(".ms"))
+    if not figures:
+        return ""
+    return _section("Calibration plots", '<div class="gallery">{}</div>'.format(figures),
+                    "The plots per scan are on the Calibration solutions page.")
 
 
 def _gmrtcal_scan_rows(scans, solves):
@@ -13281,6 +13640,7 @@ def _datasets_page(site_dir, run_root, config, artifacts, logs=None):
     all_ms_plot_files = artifacts.get("all_ms_plot_files") or ms_plot_files
     ms_json_files = artifacts.get("ms_json_files", [])
 
+    data_quality = _read_data_quality(run_root)
     for entry in dataset_entries:
         path = entry["path"]
         canonical = entry["canonical_path"]
@@ -13429,7 +13789,7 @@ def _datasets_page(site_dir, run_root, config, artifacts, logs=None):
                 percentage_value = "Not recorded"
             meta_items.extend(
                 (
-                    '<div class="dataset-meta-item"><strong>Flagged visibility</strong><span>{}</span></div>'.format(
+                    '<div class="dataset-meta-item"><strong>Flagged visibility at the start</strong><span>{}</span></div>'.format(
                         _escape(percentage_value)
                     ),
                     '<div class="dataset-meta-item"><strong>Fully flagged antennas</strong><span>{}</span></div>'.format(
@@ -13526,13 +13886,14 @@ def _datasets_page(site_dir, run_root, config, artifacts, logs=None):
             '<span class="dataset-role">{}</span></div>'
             '{}'
             '<h4>Data Quality & Observation Coverage Plots</h4>'
-            '{}'
+            '{}{}'
             '</div>'.format(
                 _escape(path),
                 _escape(ms_display_name),
                 _escape(entry["role"]),
                 metadata_content,
                 plots_content,
+                _data_quality_charts(_data_quality_entry(data_quality, path)),
             )
         )
 

@@ -462,6 +462,11 @@ the HTML report. `solution_plots_<MS>/interference_*.png` shows the blocks and w
 `--no-flag-constant-interference`. Other cycles can be set with `--flag-constant-interference-selfcalcycle-list`; the
 model has to be good by then. It works for direction-independent calibration, also in a manual run.
 
+The imaging page of the HTML report shows per cycle how strong the horizontal stripes in the residual image are, for
+three ranges of the baseline length. A value of 1 means no excess; there is a warning if the last image is clearly
+worse than an earlier one. The last image is made before the final weights and the last search. The page with the
+Measurement Sets compares the flagged data and the weights at the start and at the end of the run.
+
 If stripes remain, `submods/ripple_baseline_finder.py` and `submods/residual_bad_data_finder.py` help to find the cause.
 
 Options that you give on the command line win over the automatic settings. The settings that are used are printed at

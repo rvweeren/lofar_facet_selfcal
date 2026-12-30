@@ -10,7 +10,7 @@ sys.path[:0] = [REPO, os.path.join(REPO, 'facetselfcal')]
 from casacore.tables import makescacoldesc, maketabdesc, table  # noqa: E402
 
 from arguments import build_parser, option_parser  # noqa: E402,F401
-from submods.auto_gmrt import adapt_intervals, auto_settings, cycle_settings, report, smooth_start, smoothness_mhz  # noqa: E402
+from submods.auto_gmrt import adapt_intervals, auto_settings, cycle_settings, report, smooth_start, smoothness_mhz, update_solves  # noqa: E402
 from submods.telescopes import gmrtcal_applied  # noqa: E402
 
 PARSER = build_parser()
@@ -98,6 +98,18 @@ def test_noisy_solutions_get_wider_intervals(monkeypatch, tmp_path):
     nchan, solint = [['5.8MHz'], ['17.4MHz']], [['32s'], ['2min']]
     found['noise'] = (0.01, 64.4, 0.1e6)
     assert adapt(7) is None and nchan == [['5.8MHz'], ['17.4MHz']] and solint == [['64s'], ['4min']]
+
+
+def test_changed_settings_are_logged_for_the_report(caplog):
+    args = options()
+    run(args)
+    nchan, solint, smoothness = [['2.3MHz'], ['7.0MHz']], [['16s'], ['1min']], [[0.], [0.]]
+    with caplog.at_level('INFO'):
+        update_solves(5, [], 170e6, args, nchan, solint, smoothness)
+        assert not caplog.messages
+        update_solves(6, [], 170e6, args, nchan, solint, smoothness)
+    assert 'nchan: [[1], [1]]' in caplog.messages and 'smoothnessconstraint: [[30.0], [30.0]]' in caplog.messages
+    assert not any(message.startswith('solint') for message in caplog.messages)
 
 
 def test_other_data_are_flagged(capsys):
