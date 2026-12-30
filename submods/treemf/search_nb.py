@@ -1,9 +1,9 @@
 """
-Compiled kernels of the start-up search (search.py): the posterior of one station over its
-(TEC, delay) cells given the gains of the others. Importing this module fails without numba.
+Compiled kernels of the start-up search (search.py): the posterior of one node (a station's solution)
+over its (TEC, delay) cells given the gains of the others. Importing this module fails without numba.
 
 Channel blocks are summed in groups after the TEC phase of a grid row is taken out (`grp`: group of
-each channel block); only the delay phase within a group is neglected. Single precision.
+each channel block; RR and LL of a block share a group); only the delay phase within a group is neglected. Single precision.
 """
 import math
 
@@ -55,19 +55,18 @@ def seed(s):
 
 
 @nb.njit(**OPT)
-def coherent_sum(Y, g, a, given, z):
-    """z = sum over the stations b in `given` of Y[a, b] g[b]"""
-    z[:] = 0
-    for b in given:
-        if b != a:
+def coherent_sum(Yk, pk, g, on, z):
+    """z += sum over the rows j of a node whose partner node pk[j] is placed (on) of Yk[j] g[pk[j]]"""
+    for j in range(len(pk)):
+        if on[pk[j]]:
             for n in range(len(z)):
-                z[n] += Y[a, b, n] * g[b, n]
+                z[n] += Yk[j, n] * g[pk[j], n]
 
 
 @nb.njit(**OPT)
 def station(z, isig, tecs, mu, prec, lpd, E, W, Wg, WgH, grp, mode, g):
     """
-    One station given its coherent sum z: TEC prior N(mu, 1 / prec), log prior lpd per delay bin.
+    One node given its coherent sum z: TEC prior N(mu, 1 / prec), log prior lpd per delay bin.
     SAMPLE: g = a draw from the posterior; returns (its TEC, log evidence).
     MEAN: g = the posterior mean gain; returns (the posterior mean TEC, 0).
     BEST: g = the cell of highest posterior; returns (its TEC, log prior of its delay).
@@ -155,12 +154,11 @@ def station(z, isig, tecs, mu, prec, lpd, E, W, Wg, WgH, grp, mode, g):
 
 
 @nb.njit(**OPT)
-def loglike(Y, g, idx, isig):
-    """log likelihood of unit-modulus gains up to a constant: sum_(a<b) Re conj(g_a) Y_ab g_b / sigma^2"""
+def loglike(Yk, pk, g, k, on):
+    """Re sum over the placed partners of conj(g_k) Yk[j] g[pk[j]] of node k"""
     t = 0.0
-    for i in range(len(idx)):
-        for j in range(i):
-            a, b = idx[i], idx[j]
-            for n in range(Y.shape[2]):
-                t += (np.conj(g[a, n]) * Y[a, b, n] * g[b, n]).real
-    return t * isig
+    for j in range(len(pk)):
+        if on[pk[j]]:
+            for n in range(Yk.shape[1]):
+                t += (np.conj(g[k, n]) * Yk[j, n] * g[pk[j], n]).real
+    return t

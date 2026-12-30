@@ -844,11 +844,12 @@ def check_treemf_per_solve(args):
         if a['treemf_search'] not in ('none', 'auto', 'always'):
             raise Exception("--treemf-search" + sol + " should be 'none', 'auto' or 'always', got " + a['treemf_search'])
         if a['treemf_search'] != 'none':
-            if a['treemf_model'] != 'tec+phase+delay' or a['treemf_tecprior'] != 'geometric':
-                raise Exception('--treemf-search' + sol + ' needs --treemf-model tec+phase+delay and --treemf-tecprior '
-                                'geometric')
-            if a['treemf_fr'] != 'none' or a['treemf_tec3'] not in ('0', '0.0', ''):
-                raise Exception('--treemf-search' + sol + ' cannot be combined with --treemf-fr or --treemf-tec3')
+            if a['treemf_model'] not in ('tec+phase+delay', 'tec+phase') or a['treemf_tecprior'] != 'geometric':
+                raise Exception('--treemf-search' + sol + ' needs --treemf-model tec+phase+delay or tec+phase and '
+                                '--treemf-tecprior geometric')
+            if a['treemf_fr'] == 'free' or a['treemf_tec3'] == 'auto':
+                raise Exception('--treemf-search' + sol + ' cannot be combined with --treemf-fr free or '
+                                '--treemf-tec3 auto')
             if a['treemf_propagate']:
                 raise Exception('--treemf-search' + sol + ' cannot be combined with --treemf-propagate')
             if args.get('DDE', False):

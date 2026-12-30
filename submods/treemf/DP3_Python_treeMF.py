@@ -177,20 +177,28 @@ treeMF keys (<step>.treemf.*):
                         although the array as a whole has the S/N. 'auto' searches the intervals
                         where that can happen: the strongest baseline has a band-integrated S/N below
                         search_blsnr and the median station one above search_stsnr (from the model
-                        and the noise), and the solution of the interval fits the data less well
-                        than a right one should (search_excess). The solution found replaces that
+                        and the noise), and the solution of the interval does not fit the data
+                        better than most right ones do (search_excess). The solution found replaces that
                         of the interval when its posterior is higher. A searched interval takes
-                        several times longer. For one direction, the model tec+phase+delay with the
-                        geometric TEC prior and one solution per station and interval; needs numba
+                        several times longer. With solutions of different lengths in an interval
+                        (solutions_per_direction and antenna averaging factors) every solution is a
+                        node of the search, and the TEC prior also links the solutions of a station
+                        in time. With fr=tied the search runs in the first tied pass (in every pass
+                        without fr_warmstart). For one direction and the models tec+phase+delay and
+                        tec+phase, with the geometric TEC prior; not with fr=free, tec3=auto or
+                        propagate; needs numba. Intervals with fewer than four stations to solve
+                        cannot be searched; the log gives their number
   search_npart          configurations per population of the search (512); more find the right
                         solution more often at low S/N, in proportionally more time
-  search_blsnr          strongest-baseline S/N below which 'auto' searches (3.5)
+  search_blsnr          strongest-baseline S/N below which 'auto' searches (7.5)
   search_stsnr          median station S/N above which 'auto' searches (3); below it a single
                         interval does not determine the solution
   search_excess         'auto' searches an interval when (L - E) / sqrt(E) of its solution is below
-                        this (2.5): L the log likelihood of the solution and E its expected value
+                        this (3.5): L the log likelihood of the solution and E its expected value
                         for the true gains, sum |model|^2 / sigma^2 over the baselines. About
-                        2 +- 1 for a right solution, lower for a wrong one
+                        2 +- 1 for a right solution of 25 stations, lower for a wrong one; the
+                        threshold grows as the square root of the number of solutions in an
+                        interval above 25
   tecstep               TEC grid step (TECU; default 0.01, or finer where a grid cell would move
                         the phase by more than 0.5 rad across the band: 0.5 / (K_TEC (1/nu_min -
                         1/nu_max)) TECU, which matters below about 100 MHz; fr=tied and polalign
@@ -687,7 +695,7 @@ TREEMF_DEFAULTS = dict(model="tec+phase+delay", maxmem=None, readahead="auto", d
                        tecsig100=0.25, tecsigmin=0.02, priorcal=None, height=300.0,
                        propagate=False, propagate_tecsigma=0.1, propagate_delaysigma=5.0,
                        nchunk=None, tiecore=True, ref="core", nsweep=30, T0=3.0, tecstep=None,
-                       search="none", search_npart=512, search_blsnr=3.5, search_stsnr=3.0, search_excess=2.5,
+                       search="none", search_npart=512, search_blsnr=7.5, search_stsnr=3.0, search_excess=3.5,
                        timetrack=False, timetrack_iter=3, timetrack_slow=300.0,
                        timetrack_maxwindow=1800.0, timetrack_window=0, timetrack_tecrange=2.0,
                        timetrack_ratemax=3e-3, timetrack_delaywin=10.0, timetrack_delaymodel="auto", timetrack_nchan="auto",
@@ -1404,11 +1412,12 @@ def configure(kv):
     if tm["search"] != "none":
         if len(cols) > 1:
             raise ValueError("treemf.search is for one direction")
-        if tm["model"] != "tec+phase+delay" or tm["tecprior"] != "geometric" or tm["priorcal"] is not None:
-            raise ValueError("treemf.search needs the model tec+phase+delay and the geometric TEC prior "
-                             "(tecprior=geometric, without priorcal)")
-        if str(tm["fr"]).lower() != "none" or str(tm["tec3"]) == "auto" or float(tm["tec3"]) != 0:
-            raise ValueError("treemf.search does not support treemf.fr or treemf.tec3")
+        if tm["model"] not in ("tec+phase+delay", "tec+phase") or tm["tecprior"] != "geometric" \
+                or tm["priorcal"] is not None:
+            raise ValueError("treemf.search needs the model tec+phase+delay or tec+phase and the geometric TEC "
+                             "prior (tecprior=geometric, without priorcal)")
+        if str(tm["fr"]).strip().lower() == "free" or str(tm["tec3"]).strip().lower() == "auto":
+            raise ValueError("treemf.search does not support treemf.fr=free or treemf.tec3=auto")
         if as_bool(tm["propagate"]):
             raise ValueError("treemf.search does not support treemf.propagate")
         if tm["search_npart"] < 2:
@@ -1927,8 +1936,10 @@ def solve_interval(i, prev):
         params, nsw = converge(prob, p0, set(ref_nodes), fitter, prior)
     else:
         params, nsw = treemf(prob, ref_nodes, fitter, sig2, prior, tm["nsweep"], tm["T0"])
-        if tm["search"] != "none":
-            params, out["searched"] = search_start(i, P, ref_nodes, prior, params)
+    # with Faraday rotation: in a tied pass, and only when it does not start from a searched one
+    if tm["search"] != "none" and (not fr or (G.get("fr_mode") == "tied" and
+                                              (p0 is None or G.get("fr_pass") == 1))):
+        params, out["searched"] = search_start(i, P, ref_nodes, prior, params)
     ndet = 0
     if tm["kind"] in ("rm", "polalign") and tm["minsnr"] != 0:
         thr = S["minsnr"] if tm["minsnr"] == "auto" else tm["minsnr"]
@@ -1971,21 +1982,39 @@ def solve_interval(i, prev):
 def search_start(i, P, ref_nodes, prior, params):
     """
     The start-up search of interval i (treemf.search) after its solve: the parameters, and None when
-    the interval was not searched, else the gain in log posterior (0: solution kept).
+    the interval did not need the search, 'few' when it has too few stations for one, else the gain in
+    log posterior (0: solution kept).
     """
-    tm, prob, sig2 = G["c"]["treemf"], P["prob"], P["sig2"]
-    ants = [nd["ant"] for nd in prob["nodes"]]
-    if len(ref_nodes) != 1 or len(set(ants)) < len(ants):
-        return params, None  # more than one solution per station in the interval
-    if sum(nd["sens"] > 0 for nd in prob["nodes"]) <= srch.NUCLEUS:
-        return params, None
+    tm, prob, sig2, S = G["c"]["treemf"], P["prob"], P["sig2"], G["S"]
+    nodes, fitter = prob["nodes"], S["fitter"]
+    nsolved = sum(nd["sens"] > 0 for k, nd in enumerate(nodes) if k not in ref_nodes)
+    if len({nd["ant"] for k, nd in enumerate(nodes) if k not in ref_nodes and nd["sens"] > 0}) < srch.NUCLEUS:
+        return params, "few" if nsolved else None
     if tm["search"] == "auto":
         bl, st = srch.start_snr(prob, ref_nodes, sig2)
         if bl >= tm["search_blsnr"] or st <= tm["search_stsnr"] or srch.likelihood_excess(
-                prob, params, G["S"]["fitter"], sig2, ref_nodes) >= tm["search_excess"]:
+                prob, params, fitter, sig2, ref_nodes) >= tm["search_excess"] * max(1.0, (nsolved / 25) ** 0.5):
             return params, None
-    cov = srch.tec_covariance(P["x"], P["ref"], tm["tecsig100"], tm["tecsigmin"])
-    return srch.search(prob, ref_nodes, G["S"]["fitter"], sig2, prior, cov, params, tm["search_npart"], seed=i)
+    # the time blocks of every node, for the TEC prior between solutions at different times
+    nant, solint, nsub = S["nant"], S["solint"], S["nsub"]
+    blocks = np.zeros((len(nodes), nsub), bool)
+    for k, nd in enumerate(nodes):
+        blocks[k, (nd["members"] // nant) * nsub // solint] = True
+    cov = srch.tec_covariance(P["x"], P["ref"], tm["tecsig100"], tm["tecsigmin"], [nd["ant"] for nd in nodes],
+                              blocks, S["info"].dt * solint / nsub)
+    return srch.search(prob, ref_nodes, fitter, sig2, prior, cov, params, tm["search_npart"], seed=i)
+
+
+def search_summary(found):
+    """What the summary says about the start-up search, from the second value of search_start per interval."""
+    if G["c"]["treemf"]["search"] == "none":
+        return ""
+    gain, few = [v for v in found if v is not None and v != "few"], found.count("few")
+    out = f"; start-up search: {len(gain)} of {len(found)} intervals searched, {sum(v > 0 for v in gain)} improved"
+    if few:
+        out += (f"; WARNING: {few} intervals not searched (treemf.search needs at least {srch.NUCLEUS} stations "
+                "to solve)")
+    return out
 
 
 def fr_interval_terms(i, ref):
@@ -3208,7 +3237,11 @@ def fr_run(t_start, frinfo):
     warm = tm["fr_warmstart"] and c["ndir"] == 1
     for p in range(1, tm["fr_npass"] + 1):
         G["fr_p0"] = [results[i].get("params") for i in ints] if warm else None
+        G["fr_pass"] = p
+        searched = {i: r["searched"] for i, r in results.items() if r.get("searched") is not None}
         results = run_intervals(ints, t_start, f"intervals (tied, pass {p})")
+        for i, gain in searched.items():  # for the summary: the gain of the search in an earlier pass
+            results[i].setdefault("searched", gain)
         G["fr_p0"] = None
         if p == tm["fr_npass"]:
             break
@@ -4707,8 +4740,7 @@ def main(argv=None):
           f"fewer channel blocks than free parameters); "
           f"{sum(r.get('isolated', 0) for r in results.values())} not solved (no baselines with "
           f"data that link them to the reference)"
-          + (lambda v: f"; start-up search: {len(v)} intervals, {sum(x > 0 for x in v)} improved" if v else "")(
-              [r["searched"] for r in results.values() if r.get("searched") is not None])
+          + search_summary([r.get("searched") for r in results.values()])
           + (f"; {sum(r.get('undetected', 0) for r in results.values())} station solutions not "
              f"detected (coherent S/N below {S['minsnr'] if tm['minsnr'] == 'auto' else tm['minsnr']:.2f}; "
              f"set to no correction)" if tm["kind"] in ("rm", "polalign") else ""))

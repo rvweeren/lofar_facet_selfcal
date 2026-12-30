@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 
 from submods.treemf import search as srch
+from submods.treemf.faraday import FrFitter
 from submods.treemf.fitter import FftFitter
 from submods.treemf.prior import Prior
 from submods.treemf.solver import build_nodes, treemf
@@ -33,6 +34,48 @@ def problem(snr, seed, centre=None):
     prob = build_nodes([dict(a1=a1, a2=a2, d=d, m=m)], NANT, 1, 1, np.ones(NANT, int), np.arange(NANT),
                        np.arange(len(NU)))
     prior = Prior(NANT, 0, sig ** 2, NU[0], tec_sigma=np.sqrt(np.diag(cov)), delay_mean=cen)
+    return prob, fitter, prior, sig ** 2, cov, g
+
+
+def variant(seed, snr=2.6, delay=True, tied=False, c3=0.0, factors=None, nslot=1):
+    """As problem, for the other models: tec+phase, RR and LL with the tied rotation, a third-order term,
+    and solutions of different lengths (factors per station, in slots) with a TEC that changes in time."""
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(-300, 300, (NANT, 2))
+    x[0] = 0
+    ants, times = np.tile(np.arange(NANT), nslot), np.eye(nslot, dtype=bool).repeat(NANT, 0)
+    full = srch.tec_covariance(x, 0, S100, 0.02, ants, times, 1.0)
+    act = np.flatnonzero(ants > 0)
+    tec = np.zeros(NANT * nslot)
+    tec[act] = np.linalg.cholesky(full[np.ix_(act, act)]) @ rng.standard_normal(len(act))
+    factors = np.ones(NANT, int) if factors is None else np.asarray(factors)
+    kw = dict(tec_range=2.5, tec_step=0.01, nfft=1024, delay_max=20e-9 if delay else 0.0, fit_delay=delay)
+    fitter = FrFitter(NU, mode="tied", **kw) if tied else FftFitter(NU, **kw)
+    if tied:
+        fitter.set_fr(fitter.eta_from_kappa(np.r_[0, rng.uniform(0.5, 2.0, NANT - 1)]),
+                      np.r_[0, rng.uniform(-0.3, 0.3, NANT - 1)])
+    fitter.set_c3(c3)
+    a1, a2 = np.triu_indices(NANT, 1)
+    params = np.zeros((nslot * NANT, fitter.npar))
+    params[:, 0] = fitter.scale * tec
+    params[:, 1] = np.tile(np.r_[0, rng.uniform(-np.pi, np.pi, NANT - 1)], nslot)
+    if delay:
+        params[:, 2] = 2 * np.pi * NU[0] * np.tile(np.r_[0, rng.uniform(-18e-9, 18e-9, NANT - 1)], nslot)
+    g = fitter.gains(params, ants).reshape((nslot, NANT) + fitter.gshape)
+    sig = np.sqrt(len(NU) * nslot * (2 if tied else 1)) / snr
+    slots = []
+    for t in range(nslot):
+        m = np.ones(fitter.gshape[:-1] + (len(a1), len(NU)), complex)
+        h = np.moveaxis(g[t], 0, -2)
+        d = h[..., a1, :] * np.conj(h[..., a2, :])
+        d = d + sig * (rng.standard_normal(m.shape) + 1j * rng.standard_normal(m.shape))
+        slots.append(dict(a1=a1, a2=a2, d=d, m=m))
+    prob = build_nodes(slots, NANT, nslot, nslot, factors, np.arange(NANT), np.arange(len(NU)))
+    blocks = np.zeros((len(prob["nodes"]), nslot), bool)
+    for k, nd in enumerate(prob["nodes"]):
+        blocks[k, nd["members"] // NANT] = True
+    cov = srch.tec_covariance(x, 0, S100, 0.02, [nd["ant"] for nd in prob["nodes"]], blocks, 1.0)
+    prior = Prior(NANT, 0, sig ** 2, NU[0], tec_sigma=np.sqrt(np.diag(srch.tec_covariance(x, 0, S100, 0.02))))
     return prob, fitter, prior, sig ** 2, cov, g
 
 
@@ -70,8 +113,8 @@ class Search(unittest.TestCase):
         prob, fitter, prior, sig2, cov, g = problem(2.4, 3)
         s = srch.Search(prob, 0, fitter, sig2, prior, cov)
         h, t = g.astype(np.complex64), np.zeros(NANT)
-        s.kern.coherent_sum(s.Y, h, 4, s.all, s.z)
-        w, prec = s.conditional(4, s.all)
+        s.kern.coherent_sum(s.Y[4], s.pk[4], h, s.solved, s.z)
+        w, prec = s.conditional(4, None)
         F = np.einsum("in,n,nq->iq", s.E[4], s.z, s.Wg[s.grp])
         k = np.abs(F) * s.isig
         L = np.log(i0e(k)) + k - 0.5 * prec * (s.tecs[4] - w @ t)[:, None] ** 2
@@ -79,7 +122,7 @@ class Search(unittest.TestCase):
         P /= P.sum()
         want = np.conj(np.einsum("in,nq,iq->n", s.E[4], s.Wg[s.grp],
                                  np.conj(P * i1e(k) / i0e(k) * np.exp(1j * np.angle(F)))))
-        s.update(h, t, 4, s.all, s.kern.MEAN)
+        s.update(h, t, 4, None, s.kern.MEAN)
         self.assertLess(np.abs(h[4] - want).max(), 1e-2)
         self.assertAlmostEqual(t[4], P.sum(1) @ s.tecs[4], 3)
 
@@ -124,6 +167,86 @@ class Search(unittest.TestCase):
             right += ncorrect(fitter, p1, g)
         self.assertGreaterEqual(right, before)
         self.assertGreater(right, 0.8 * 4 * (NANT - 1))
+
+    def recovers(self, npart=64, nseed=3, **kw):
+        right = before = total = 0
+        for s in range(nseed):
+            prob, fitter, prior, sig2, cov, g = variant(s, **kw)
+            refs = sorted(set(prob["node_of"][:, 0]))
+            ants = [nd["ant"] for nd in prob["nodes"]]
+            truth = np.array([g[nd["members"] // NANT, nd["ant"]].mean(axis=0) for nd in prob["nodes"]])
+            p0, _ = treemf(prob, refs, fitter, sig2, prior)
+            p1, gain = srch.search(prob, refs, fitter, sig2, prior, cov, p0, npart=npart, seed=s)
+            self.assertGreaterEqual(gain, 0)
+            for p, first in ((p0, True), (p1, False)):
+                q = np.real(fitter.gains(p, ants) * np.conj(truth))
+                n = int(np.sum(np.delete(q.reshape(len(q), -1).mean(axis=1), refs) > 0.8))
+                before, right = before + n * first, right + n * (not first)
+            total += len(ants) - len(refs)
+        self.assertGreaterEqual(right, before)
+        self.assertGreater(right, 0.8 * total, str((before, right, total)))
+
+    def test_tec_phase(self):
+        self.recovers(delay=False)
+
+    def test_third_order(self):
+        self.recovers(c3=(40e6) ** 2)
+
+    def test_tied_rotation(self):
+        self.recovers(tied=True)
+
+    def test_several_solutions_per_station(self):
+        factors = np.where(np.arange(NANT) % 3 == 0, 1, np.where(np.arange(NANT) % 3 == 1, 2, 4))
+        self.recovers(snr=5.0, factors=factors, nslot=4)
+
+    def test_tied_with_several_solutions(self):
+        self.recovers(snr=5.0, tied=True, factors=np.where(np.arange(NANT) % 2, 2, 1), nslot=2)
+
+    def test_group_move(self):
+        """Two neighbours displaced together, which moves of one node cannot undo"""
+        prob, fitter, prior, sig2, cov, g = problem(6.0, 1)
+        s = srch.Search(prob, 0, fitter, sig2, prior, cov)
+        self.assertEqual(len(s.groups()), NANT - 2)
+        self.assertEqual(sorted(s.groups()[-1]), list(range(1, NANT)))
+        p, _ = s.polish(g.astype(complex))
+        h, t = (fitter.gains(p) * np.conj(s.rot)).astype(np.complex64), p[:, 0] / fitter.scale
+        h[0] = 1
+        best = s.settle(h, t)[0]
+        pair = s.groups()[0]
+        h[pair] *= np.exp(1j * fitter.scale * 0.8 / fitter.x).astype(np.complex64)
+        t[pair] += 0.8
+        s.move_group(h, t, pair)
+        self.assertAlmostEqual(s.harden(h, t)[0], best, delta=1.0)
+
+    def test_summary(self):
+        from submods.treemf import DP3_Python_treeMF as drv
+        saved = drv.G.get("c")
+        try:
+            drv.G["c"] = dict(treemf=dict(search="none"))
+            self.assertEqual(drv.search_summary([None]), "")
+            drv.G["c"]["treemf"]["search"] = "auto"
+            self.assertNotIn("WARNING", drv.search_summary([None, 0.0, 2.0]))
+            self.assertIn("2 of 3 intervals searched, 1 improved", drv.search_summary([None, 0.0, 2.0]))
+            self.assertIn("WARNING: 1 intervals not searched", drv.search_summary(["few", 0.0]))
+        finally:
+            drv.G["c"] = saved
+
+    def test_covariance_in_time(self):
+        x = np.random.default_rng(1).uniform(-500, 500, (5, 2))
+        one = srch.tec_covariance(x, 0, S100, 0.02)
+        ants, blocks = np.repeat(np.arange(5), 3), np.tile(np.eye(3, dtype=bool), (5, 1))
+        C = srch.tec_covariance(x, 0, S100, 0.02, ants, blocks, 8.0)
+        self.assertGreater(np.linalg.eigvalsh(C).min(), 0)
+        i = ants > 0
+        self.assertTrue(np.allclose(C[::3, ::3], one + srch.SMIN_TIME ** 2 * np.eye(5)))
+        # the TEC of a station changes less over 8 s than over 16 s
+        v = [C[3, 3] + C[3 + k, 3 + k] - 2 * C[3, 3 + k] for k in (1, 2)]
+        self.assertTrue(0 < v[0] < v[1] < C[3, 3] and np.all(np.diag(C)[i] > 0))
+        # whole-interval nodes: the average over the times
+        A = srch.tec_covariance(x, 0, S100, 0.02, np.arange(5), np.ones((5, 3), bool), 8.0)
+        P = np.kron(np.eye(5), np.ones(3) / 3)
+        self.assertTrue(np.allclose(A - srch.SMIN_TIME ** 2 * np.eye(5),
+                                    P @ (C - srch.SMIN_TIME ** 2 * np.eye(15)) @ P.T))
 
     def test_high_snr_with_delay_centres(self):
         cen = np.r_[0, np.linspace(-150e-9, 150e-9, NANT - 1)]

@@ -131,9 +131,11 @@ class TestSolveSettings(unittest.TestCase):
         self.assertEqual(parse('--treemf-search', 'always')['treemf_search'], 'always')
         with self.assertRaises(ValueError):
             treemf_command('DP3 msin=x.ms', a, dirs=[[0.1, 0.2], [0.3, 0.4]], soltypenumber=0)
-        for kw in (dict(treemf_search='yes'), dict(treemf_model='tec+phase'), dict(treemf_tecprior='none'),
+        for kw in (dict(treemf_model='tec+phase'), dict(treemf_tec3='12.5'), dict(treemf_fr=['tied', 'none', 'none'])):
+            check_treemf_per_solve(self.args(**{'treemf_search': ['auto', None, 'none'], **kw}))
+        for kw in (dict(treemf_search='yes'), dict(treemf_model='tec'), dict(treemf_tecprior='none'),
                    dict(treemf_tec3='auto'), dict(treemf_propagate=True), dict(DDE=True),
-                   dict(treemf_fr=['tied', 'none', 'none'])):
+                   dict(treemf_fr=['free', 'none', 'none'])):
             with self.assertRaises(Exception, msg=str(kw)):
                 check_treemf_per_solve(self.args(**{'treemf_search': ['auto', None, 'none'], **kw}))
 
