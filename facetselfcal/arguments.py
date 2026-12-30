@@ -949,11 +949,11 @@ def build_parser():
                                 default=0.667,
                                 type=float)
     flaggingparser.add_argument('--flag-constant-interference',
-                                help='Flag interference that is constant in time. It does not average out on baselines with u close to 0 and gives stripes in the image, also if it is weaker than the noise of one visibility. The residuals are averaged per baseline over blocks of a few minutes and 0.2 MHz, and blocks near u=0 that are much stronger than blocks at larger u with a similar baseline length are flagged. Nothing is flagged if strong blocks are not clearly more common near u=0. For direction-independent calibration only. The default is False, but True for --auto with uGMRT data.',
+                                help='Flag interference that is constant in time. It does not average out on baselines with u close to 0 and gives stripes in the image, also if it is weaker than the noise of one visibility. The residuals are averaged per baseline over blocks of a few minutes and 0.2 MHz, and blocks near u=0 that are much stronger than blocks at larger u with a similar baseline length are flagged. Nothing is flagged if strong blocks are not clearly more common near u=0. If interference is found, blocks near u=0 with too few data left for the comparison are flagged as well. For direction-independent calibration only. The default is False, but True for --auto with uGMRT data.',
                                 action=argparse.BooleanOptionalAction,
                                 default=None)
     flaggingparser.add_argument('--flag-constant-interference-selfcalcycle-list',
-                                help='List of selfcal cycles in which --flag-constant-interference looks for interference, after the imaging. The model has to be good by then. The default is [3,5].',
+                                help='List of selfcal cycles in which --flag-constant-interference looks for interference, after the imaging. The model has to be good by then. With --compute-weightspectrum the search is done once more at the end, with the final weights. The default is [3,5].',
                                 type=arg_as_list,
                                 default=[3, 5])
     flaggingparser.add_argument('--flag-noisy-solutions',

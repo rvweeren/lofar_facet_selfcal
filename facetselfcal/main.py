@@ -8095,6 +8095,13 @@ def main():
                 for ms in mslist:
                     cmdw = ['python', f'{submodpath}/uGMRTSetWeights.py', '-f', '12', ms]
                     subprocess.run(cmdw, check=True) 
+                    if args['flag_constant_interference']:
+                        # with the new weights and the final solutions weaker interference can be found
+                        try:
+                            flag_constant_interference(ms, i + 1, plotdir='solution_plots_' + os.path.basename(ms),
+                                                       column='RESIDUAL_DATA', model=None)
+                        except Exception:
+                            logger.warning('Search for constant interference in %s failed', ms, exc_info=True)
                     
         if args['remove_outside_center']:
             remove_outside_box(mslist, args['imagename'] + str(i + 1).zfill(3), 

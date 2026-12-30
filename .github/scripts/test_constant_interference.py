@@ -121,6 +121,25 @@ def test_narrow_interference_is_found(tmp_path):
     assert flags[::8].min() > 5 * flags[4::8].max()
 
 
+@pytest.mark.parametrize('interference', [0., 1.5])
+def test_rest_of_mostly_flagged_blocks_is_only_flagged_with_interference(tmp_path, interference):
+    path = make_ms(str(tmp_path / 'a.ms'), interference=interference)
+    before, u = flags_of(path)
+    before[np.arange(len(before)) % 11 != 0, :8] = True
+    before[:, :8, 1] = True  # leaves less than MIN_FILL in these channels
+    with table(path, readonly=False, ack=False) as t:
+        uv = np.hypot(*t.getcol('UVW')[:, :2].T)[:, None] * FREQS / ci.LIGHT
+        t.putcol('FLAG', before)
+    result = ci.flag_constant_interference(path, 1)
+    after, _ = flags_of(path)
+    rest = (u < 0.8 * UMAX) & (uv > 1.2 * ci.UV_MIN)
+    rest[:, 8:] = False
+    rest = rest[..., None] & ~before
+    assert rest.any() and result['applied'] == (interference > 0)
+    assert after[rest].mean() == (1. if interference else 0.)
+    assert not (after & ~before)[u > 1.5 * UMAX].any()
+
+
 def test_invalid_visibilities_do_not_matter(tmp_path):
     corrupt = np.s_[::997, 5, 0]
     result = ci.flag_constant_interference(make_ms(str(tmp_path / 'a.ms'), interference=1.6, corrupt=corrupt), 3)

@@ -359,10 +359,10 @@ The automatic settings for the uGMRT are:
 | Imaging | Multiscale CLEAN. |
 | Flagging of solutions | Amplitudes outside 0.5 to 2, amplitude outliers (cycles 2 to 5), and noisy solutions (`--flag-noisy-solutions`, cycles 2 to 5). |
 | AOFlagger | Not used during the self-calibration, because it can flag a large part of the good data on short baselines. With `--aoflagger-correcteddata` it runs on the corrected data in cycle 3, and with `--aoflagger-residualdata` on the residual data in cycle 4. |
-| Constant interference | Flagged in cycles 3 and 5 (`--flag-constant-interference`, see [below](#flagging-of-constant-interference)). |
+| Constant interference | Flagged in cycles 3 and 5 and at the end (`--flag-constant-interference`, see [below](#flagging-of-constant-interference)). |
 | Antennas | Antennas that are mostly flagged are removed (`--removemostlyflaggedstations`). |
 | Number of cycles | 8 (cycles 0 to 7). |
-| At the end | An extra image with the final solutions, and then the weights (`--compute-weightspectrum`). |
+| At the end | An extra image with the final solutions, then the weights (`--compute-weightspectrum`) and a last search for constant interference. |
 
 The starting model sets the positions in all later images: the self-calibration keeps the astrometry of the model
 that it starts from. `--startfromsurveys` downloads the source components for the field:
@@ -449,6 +449,8 @@ stripes in the image. It is often weaker than the noise of a single visibility, 
   interference. How close to 0 u has to be depends on the declination, because that sets how fast the fringes move.
 - Blocks near u=0 are flagged from the lowest threshold (at least 5 times the typical power) at which strong blocks are
   at least 3 times as common near u=0 as at larger u. If there is no such threshold, nothing is flagged.
+- If interference is found, blocks near u=0 with less than 10% of their data left are flagged as well. That is too little
+  for the comparison, and what is left on a mostly flagged baseline is often interference too.
 - Baselines shorter than 500 wavelengths are left alone, because they can have extended emission that is missing in the
   model.
 - At most half of the data near u=0 is flagged in one cycle: if more is found, the threshold goes up and only the

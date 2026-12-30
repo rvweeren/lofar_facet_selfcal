@@ -10,7 +10,8 @@ The residuals (corrected data minus model) are averaged per baseline over blocks
 frequency, because this interference is often narrower than 0.2 MHz. The power of a block near u=0 is compared with that
 of blocks at larger u, with the same projected baseline length and frequency. Those contain the same noise, calibration
 errors and emission missing in the model, but no constant interference. Blocks are only flagged if strong ones are
-clearly more common near u=0 than at larger u, so that data without interference stay as they are.
+clearly more common near u=0 than at larger u, so that data without interference stay as they are. If interference is
+found, blocks near u=0 with too few data left for the comparison are flagged as well.
 """
 import json
 import logging
@@ -30,7 +31,7 @@ UV_MIN = 500.         # wavelengths: shorter baselines can have extended emissio
 RING = 1.5            # ratio of the largest and smallest baseline length that are compared
 RANGE_HZ = 25e6       # frequency range in which blocks are compared
 MIN_REFERENCE = 100   # blocks at larger u that are needed for a comparison
-MIN_FILL = 0.2        # part of the visibilities of a full block that has to be there
+MIN_FILL = 0.1        # part of the visibilities of a full block that has to be there
 THRESHOLDS = np.array([5., 6., 8., 10., 15., 20., 30., 50., 100., 200., 500., 1000.])  # times the typical power
 CONTRAST = 3.         # strong blocks have to be this many times as common near u=0 as at larger u
 MIN_STRONG = 20       # number of strong blocks from which there is something to flag
@@ -66,7 +67,7 @@ def _layout(ms):
     slot = ((time - time[0]) // BLOCK_SECONDS).astype(np.int64)
     return dict(ant1=pairs // number, ant2=pairs % number, freqs=freqs, start=np.arange(0, len(freqs), step), uvw=uvw,
                 key=slot * len(pairs) + baseline, slot=slot, nblock=(int(slot[-1]) + 1) * len(pairs), time=time,
-                declination=declination, full=max(1., BLOCK_SECONDS / interval) * step)
+                declination=declination, full=2. * max(1., BLOCK_SECONDS / interval) * step)
 
 
 def block_sums(ms, column, output, rows=20000):
@@ -253,15 +254,18 @@ def flag_constant_interference(ms, cycle, plotdir=None, column='CORRECTED_DATA',
     u, v = (np.abs(m)[:, None] * freqs / LIGHT for m in mean)
     umax = u_limit(grid['declination'])
     flags, result, ratio = find_interference(power, u, np.hypot(u, v), freqs, umax)
-    result.update(cycle=cycle, umax=float(umax), new=0.)
+    result.update(cycle=cycle, umax=float(umax), new=0., sparse=0)
     if flags.any():
         excess = np.where(flags, np.nan_to_num(ratio), 0.)
         share = excess.sum(1).reshape(-1, len(grid['ant1'])).sum(0)
         top = np.argsort(share)[::-1][:6]
         result['baselines'] = [[f"{names[grid['ant1'][k]]}-{names[grid['ant2'][k]]}", float(share[k] / share.sum())]
                                for k in top if share[k] > 0]
+        # what is left of blocks that are mostly flagged is too little to compare, and is often interference as well
+        sparse = ~good & (data['count'].sum(-1) > 0) & (u <= umax) & (np.hypot(u, v) >= UV_MIN)
+        result['sparse'] = int(sparse.sum())
         if write:
-            result['new'] = _write_flags(ms, grid, flags)
+            result['new'] = _write_flags(ms, grid, flags | sparse)
     label = os.path.basename(ms.rstrip('/'))
     if plotdir is not None:
         os.makedirs(plotdir, exist_ok=True)
