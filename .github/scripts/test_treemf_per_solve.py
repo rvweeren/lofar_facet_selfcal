@@ -123,6 +123,20 @@ class TestSolveSettings(unittest.TestCase):
                 with self.assertRaises(Exception, msg=str(kw)):
                     check_treemf_per_solve(self.args(**kw))
 
+    def test_search_per_solve(self):
+        a = self.args(treemf_search="['AUTO',None,'none']")
+        check_treemf_per_solve(a)
+        self.assertEqual(keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=0))['ddecal.treemf.search'], 'auto')
+        self.assertNotIn('ddecal.treemf.search', keys(treemf_command('DP3 msin=x.ms', a, soltypenumber=2)))
+        self.assertEqual(parse('--treemf-search', 'always')['treemf_search'], 'always')
+        with self.assertRaises(ValueError):
+            treemf_command('DP3 msin=x.ms', a, dirs=[[0.1, 0.2], [0.3, 0.4]], soltypenumber=0)
+        for kw in (dict(treemf_search='yes'), dict(treemf_model='tec+phase'), dict(treemf_tecprior='none'),
+                   dict(treemf_tec3='auto'), dict(treemf_propagate=True), dict(DDE=True),
+                   dict(treemf_fr=['tied', 'none', 'none'])):
+            with self.assertRaises(Exception, msg=str(kw)):
+                check_treemf_per_solve(self.args(**{'treemf_search': ['auto', None, 'none'], **kw}))
+
     def test_tiecore_per_solve(self):
         for value, want in ((True, ('True', 'True')), (False, ('False', 'False')),
                             ([True, None, False], ('True', 'False')), ('[False,None,None]', ('False', 'True'))):

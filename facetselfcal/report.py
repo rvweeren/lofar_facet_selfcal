@@ -9991,6 +9991,9 @@ def _treemf_setting_rows(data):
             number("treemf.tec3_block", "min") or "-", number("treemf.tec3_max", "MHz²") or "-") \
             if tec3 == "auto" else "C3 fixed at {} MHz²".format(tec3)
         rows.append(("Third-order term", _escape(value)))
+    if text("treemf.search") in ("auto", "always"):
+        rows.append(("Start-up search", "faint intervals without a strong baseline" if text("treemf.search") == "auto"
+                     else "all intervals"))
     if text("treemf.bandpass"):
         bandpass = text("treemf.bandpass")
         value = "measured from the data" if bandpass == "measure" else "template " + Path(bandpass).name

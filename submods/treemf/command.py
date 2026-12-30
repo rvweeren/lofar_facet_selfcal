@@ -46,7 +46,7 @@ TREEMF_PER_SOLVE = {
     'treemf_clocksplit': False, 'treemf_clock_sigma': 5.0, 'treemf_clock_ratemax': 60.0, 'treemf_clock_minseg': 30.0,
     'treemf_tec3': '0', 'treemf_tec3_block': 15.0, 'treemf_tec3_max': 40.0,
     'treemf_tec3_maxstep': 10.0, 'treemf_tec3_fof2file': None, 'treemf_tec3_ddprofile': 'bright',
-    'treemf_bandpass': 'none', 'treemf_bandpass_intl': 1.0,
+    'treemf_bandpass': 'none', 'treemf_bandpass_intl': 1.0, 'treemf_search': 'none',
     'treemf_timetrack': False, 'treemf_timetrack_iter': 3, 'treemf_timetrack_slow': 300.0,
     'treemf_timetrack_maxwindow': 1800.0, 'treemf_timetrack_delaywin': 10.0,
     'treemf_timetrack_delaymodel': 'auto', 'treemf_timetrack_flagtime': 0.0,
@@ -126,6 +126,7 @@ def treemf_solve_settings(args, soltypenumber):
     out['treemf_bandpass'] = str(out['treemf_bandpass']).strip()
     if out['treemf_bandpass'].lower() in ('none', 'measure'):
         out['treemf_bandpass'] = out['treemf_bandpass'].lower()
+    out['treemf_search'] = str(out['treemf_search']).strip().lower()
     out['treemf_tec3_ddprofile'] = str(out['treemf_tec3_ddprofile']).strip().lower()
     if not model_fits_delay(out['treemf_model']):
         out['treemf_delaycentre'], out['treemf_delayadapt'], out['treemf_delaysigma'] = 'zero', 0, None
@@ -240,6 +241,10 @@ def treemf_command(cmd, args, dirs=None, soltypenumber=0):
         new += "ddecal.treemf.bandpass=" + os.path.abspath(a["treemf_bandpass"]) + " "
         if float(a["treemf_bandpass_intl"]) != 1.0:
             new += "ddecal.treemf.bandpass_intl=" + str(a["treemf_bandpass_intl"]) + " "
+    if a["treemf_search"] != "none":
+        if dirs is not None:
+            raise ValueError("--treemf-search is for a direction-independent solve")
+        new += "ddecal.treemf.search=" + a["treemf_search"] + " "
     if a["treemf_delaysigma"] is not None:
         new += "ddecal.treemf.delaysigma=" + str(a["treemf_delaysigma"]) + " "
     new += "ddecal.treemf.propagate=" + str(bool(a["treemf_propagate"])) + " "

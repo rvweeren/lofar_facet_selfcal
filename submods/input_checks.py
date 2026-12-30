@@ -841,6 +841,18 @@ def check_treemf_per_solve(args):
             if a['treemf_timetrack_delaymodel'] not in ('auto', 'median', 'clock'):
                 raise Exception("--treemf-timetrack-delaymodel" + sol + " should be 'auto', 'median' or 'clock', got "
                                 + str(a['treemf_timetrack_delaymodel']))
+        if a['treemf_search'] not in ('none', 'auto', 'always'):
+            raise Exception("--treemf-search" + sol + " should be 'none', 'auto' or 'always', got " + a['treemf_search'])
+        if a['treemf_search'] != 'none':
+            if a['treemf_model'] != 'tec+phase+delay' or a['treemf_tecprior'] != 'geometric':
+                raise Exception('--treemf-search' + sol + ' needs --treemf-model tec+phase+delay and --treemf-tecprior '
+                                'geometric')
+            if a['treemf_fr'] != 'none' or a['treemf_tec3'] not in ('0', '0.0', ''):
+                raise Exception('--treemf-search' + sol + ' cannot be combined with --treemf-fr or --treemf-tec3')
+            if a['treemf_propagate']:
+                raise Exception('--treemf-search' + sol + ' cannot be combined with --treemf-propagate')
+            if args.get('DDE', False):
+                raise Exception('--treemf-search' + sol + ' is not supported with --DDE')
         if a['treemf_tecprior'] not in ('geometric', 'none'):
             raise Exception("--treemf-tecprior" + sol + " should be 'geometric' or 'none', got " + a['treemf_tecprior'])
         if a['treemf_bandpass'] not in ('none', 'measure') and not os.path.isfile(a['treemf_bandpass']):

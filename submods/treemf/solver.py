@@ -255,9 +255,9 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
     -------
     dict
         nodes: list of dicts (ant: antenna for the prior, members: flat (slot, antenna) indices,
-        pidx: flat partner indices, Y, M2: per-row terms summed over channel blocks (Y of shape
-        (nterm, nblk), or (nterm, 2, nblk) with the RR and LL axis), sens, nblk: number of
-        channel blocks with data, link: the nodes it has baselines with data to);
+        pidx: flat partner indices, Y: per-row terms summed over channel blocks (of shape
+        (nterm, nblk), or (nterm, 2, nblk) with the RR and LL axis), power: |m|^2 per row, sens,
+        nblk: number of channel blocks with data, link: the nodes it has baselines with data to);
         node_of: (solint, nant) node index of each (slot, antenna); nflat = solint * nant.
     """
     keys, node_of = {}, np.zeros((solint, nant), int)
@@ -304,7 +304,8 @@ def build_nodes(slots, nant, solint, nsub, factors, group_of, blocks):
         link = np.unique(node_of.ravel()[pidx[M2.sum(axis=1) > 0]])
         Yc, pc = _collapse(Y, pidx, node_of)
         nodes.append(dict(ant=ant_of[k], members=members, pidx=pidx, Y=Y, sens=float(M2.sum()),
-                          nblk=int(np.sum(M2.sum(axis=0) > 0)), link=link, Yc=Yc, pc=pc))
+                          nblk=int(np.sum(M2.sum(axis=0) > 0)), link=link, Yc=Yc, pc=pc,
+                          power=M2.sum(axis=1)))
     return dict(nodes=nodes, node_of=node_of, nflat=solint * nant)
 
 
