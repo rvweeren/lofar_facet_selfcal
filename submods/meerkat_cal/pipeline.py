@@ -33,7 +33,8 @@ from submods.h5_helpers.h5_info import set_refant
 from submods.h5_helpers.solution_qa import (fix_leakage_gauge, flag_hard_failures, freq_ranges, merge_bandpasses,
                                             qa_crosshand, qa_gains, qa_leakage, qa_real)
 from submods.meerkat_cal import diode, plots, polcheck, weightgain
-from submods.meerkat_cal.discover import (UNPOLARISED_CALIBRATORS, check_receptor_angle, discover, field_locations,
+from submods.meerkat_cal.discover import (STANDARD_RANGES, UNPOLARISED_CALIBRATORS, channels_in_range,
+                                          check_receptor_angle, discover, field_locations,
                                           input_mslist, scan_location, split_input)
 from submods.meerkat_cal.ionosphere import make_rm_h5
 from submods.meerkat_cal.prepare import (dysco_args, dysco_args_target, flag_fraction, flag_residual, freq_factor, nchan_divisible, preflag_parset,
@@ -1036,6 +1037,26 @@ def stage_polcheck(info, args, pre_h5):
     return results
 
 
+def target_channels(ms, band, freqrange=None):
+    """
+    First channel and number of channels of a target scan that are kept: the standard range of the band
+    (STANDARD_RANGES), or freqrange (MHz). Observations on different days then have the same range.
+    """
+    with table(ms + '::SPECTRAL_WINDOW', ack=False) as t:
+        freqs = t.getcol('CHAN_FREQ')[0]
+    if freqrange is not None and len(freqrange) != 2:
+        raise ValueError('--meerkatcal-freqrange should be "[lowest,highest]" in MHz')
+    low, high = freqrange or STANDARD_RANGES[band]
+    startchan, nchan = channels_in_range(freqs, (low, high))
+    width = abs(freqs[1] - freqs[0])
+    if freqrange is None and (freqs[0] - width > low * 1e6 or freqs[-1] + width < high * 1e6):
+        message = (f'{ms} has {freqs[0] / 1e6:.1f}-{freqs[-1] / 1e6:.1f} MHz and does not cover the standard range of '
+                   f'band {band}, {low:.0f}-{high:.0f} MHz')
+        terminal_print('WARNING: ' + message)
+        get_logger().warning(message)
+    return startchan, nchan
+
+
 def stage_targets(info, args, h5chain):
     """
     Apply the solutions to every target scan with ionospheric Faraday rotation (towards the target) and
@@ -1085,18 +1106,20 @@ def stage_targets(info, args, h5chain):
                                              updateweights=True)
             with table(view + '::SPECTRAL_WINDOW', ack=False) as t:
                 nchan = len(t.getcol('CHAN_FREQ')[0])
-            # the top band-edge channels that do not fill a whole averaging group are left out
+            # the top channels that do not fill a whole averaging group are left out
             freqstep = freq_factor(nchan, args['meerkatcal_nchan'])
-            nread = nchan_divisible(nchan, freqstep)
+            startchan, nused = target_channels(view, info['band'], args['meerkatcal_freqrange'])
+            nused = nchan_divisible(nused, freqstep)
             timestep = time_factor(view, args['meerkatcal_timeres'])
-            steps = swapsteps + pfsteps + ['ac%d' % i for i in range(nac)] + ['pa', 'avg']
+            # cut after the flagging, which counts the channels of the band edges from the start of the scan
+            steps = swapsteps + pfsteps + ['cut'] + ['ac%d' % i for i in range(nac)] + ['pa', 'avg']
             if os.path.isdir(out):
                 shutil.rmtree(out)
             dysco = dysco_args() if args['meerkatcal_target_exactweights'] else dysco_args_target()
             cmd = (f'DP3 numthreads={nthreads()} msin={view} msin.datacolumn=DATA msin.weightcolumn=WEIGHT_SPECTRUM '
-                   + (f'msin.nchan={nread} ' if nread != nchan else '')
-                   + f'msout={out} ' + dysco + 'msout.uvwcompression=False msout.antennacompression=False '
-                   'msout.scalarflags=False ' + swapargs + pfargs + acargs
+                   f'msout={out} ' + dysco + 'msout.uvwcompression=False msout.antennacompression=False '
+                   'msout.scalarflags=False ' + swapargs + pfargs + f'cut.type=filter cut.startchan={startchan} cut.nchan={nused} '
+                   + acargs
                    + 'pa.type=PythonDPPP pa.python.module=parang pa.python.class=ParAng pa.mode=correct pa.receptorangle=0 '
                    + f'avg.type=averager avg.timestep={timestep} avg.freqstep={freqstep} '
                    + 'steps=[' + ','.join(steps) + ']')

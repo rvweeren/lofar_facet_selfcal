@@ -1257,6 +1257,8 @@ def build_parser():
                                   help="Static RFI mask flagged before AOFlagger on baselines shorter than 1 km (not on autocorrelations): 'sdp' (the MeerKAT SDP pipeline static mask: GSM 935-960 MHz, GNSS 1146-1301 MHz, 1519-1608 MHz), 'caracal' (the more aggressive caracal L-band mask, about 40%% of L-band on those baselines, adding the aviation lines at 1030-1141 MHz, 1462-1492 MHz and Iridium) or 'none'. The band edges and the band-specific ranges are flagged on all baselines regardless. The default is 'sdp'.")
     meerkatcalparser.add_argument('--meerkatcal-flagcycles', default=2, type=int,
                                   help='Number of solve and flag cycles on the calibrators (the bandpass calibrator delays are solved in the first cycle only). The default is 2.')
+    meerkatcalparser.add_argument('--meerkatcal-freqrange', default=None, type=arg_as_list,
+                                  help='Lowest and highest frequency (MHz) of the calibrated target MSs, for example "[600,1040]". By default the range that --auto also uses: 595-1049 (UHF), 906-1655 (L), 1900-2500 (S0), 2046-2773 (S1), 2250-2950 (S2), 2450-3150 (S3) and 2650-3350 MHz (S4). Observations on different days then have the same range, and separate images of them the same output channels.')
     meerkatcalparser.add_argument('--meerkatcal-edgefraction', default=0.05, type=float,
                                   help='Fraction of the band flagged at each edge. The default is 0.05.')
     meerkatcalparser.add_argument('--meerkatcal-leakage-bandwidth', default=0., type=float,
@@ -1333,7 +1335,7 @@ def build_parser():
     gmrtcalparser.add_argument('--gmrtcal-targets', default=None, type=arg_as_list,
                                help='Target field name(s). By default all fields that are not a calibrator.')
     gmrtcalparser.add_argument('--gmrtcal-freqrange', default=None, type=arg_as_list,
-                               help='Lowest and highest frequency (MHz) to use, for example "[310,480]". By default the range where the flux calibrator amplitudes are not too low compared with the rest of the band.')
+                               help='Lowest and highest frequency (MHz) to use, for example "[310,480]". By default 307.4-482.4 MHz in band 3 and 558.0-723.6 MHz in band 4, so that observations on different days have the same range. If the flux calibrator amplitudes are too low in a part of it, and in the other bands, the range where they are not too low compared with the rest of the band.')
     gmrtcalparser.add_argument('--gmrtcal-flag-antennas', default=None, type=arg_as_list,
                                help='Antennas to flag in all fields, for example "[\'E04\',\'W03\']". Antennas without signal on a flux calibrator are found and flagged automatically, per scan.')
     gmrtcalparser.add_argument('--gmrtcal-quack', default=10., type=float,

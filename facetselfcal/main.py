@@ -160,6 +160,7 @@ from submods.runtime_utils import (_log_machine_info, _run_predict_command,
 # step names for the live status text and the resource chart (functions of standalone modules)
 merge_h5 = _track_resource_step("Merge solutions")(merge_h5)
 compress_h5parms = _track_resource_step("Compress solutions")(compress_h5parms)
+from submods.meerkat_cal.discover import STANDARD_RANGES, meerkat_band
 from submods.ms_fixes import (changes_ms_in_place, check_equidistant_times, fix_antenna_info_gmrt, fix_antenna_positions_gmrt, fix_bad_weightspectrum,
                               fix_equidistant_times, fix_GMRT_weights,
                               fix_decreasing_frequencies, fix_interval_mismatch,
@@ -6186,28 +6187,7 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
         # set the start and end frequencies for the self-calibration based on the central frequency of the observation, so we can determine the channels to use for self-calibration if not set by user
         # channels outside these ranges will be removed from the MS
         if not args['DDE']:
-            if (freq >= 1.0e9) and (freq < 1.6e9):  # L-band
-                startfreq = 906e6
-                endfreq = 1655e6
-            elif freq < 1.0e9:  # UHF-band 
-                startfreq = 595e6
-                endfreq = 1049e6
-            # for S0 to S4 bands
-            elif freq < 2.3e9:  # S0 
-                startfreq = 1.90e9 # might need some tuning
-                endfreq   = 2.50e9 # might need some tuning
-            elif freq < 2.52e9:  # S1
-                startfreq = 2.046e9 # tuning done
-                endfreq   = 2.773e9 # tuning done
-            elif freq < 2.73e9:  # S2
-                startfreq = 2.25e9 # might need some tuning
-                endfreq   = 2.95e9 # might need some tuning
-            elif freq < 2.95e9:  # S3
-                startfreq = 2.45e9 # might need some tuning
-                endfreq   = 3.15e9 # might need some tuning
-            else:  # S4
-                startfreq = 2.65e9 # might need some tuning
-                endfreq   = 3.35e9 # might need some tuning
+            startfreq, endfreq = (1e6 * f for f in STANDARD_RANGES[meerkat_band(freqs)])
             args['msinstartchan'], args['msinnchan'] = get_startchan_nchan(freqs, startfreq, endfreq)
         
         

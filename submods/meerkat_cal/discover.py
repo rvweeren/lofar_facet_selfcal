@@ -48,6 +48,36 @@ def meerkat_band(freqs):
     return 'S4'
 
 
+# Frequency range (MHz) that is used per band, without the edges where the receiver is not sensitive. S0, S2, S3 and
+# S4 might need some tuning.
+STANDARD_RANGES = {'UHF': (595., 1049.), 'L': (906., 1655.), 'S0': (1900., 2500.), 'S1': (2046., 2773.),
+                   'S2': (2250., 2950.), 'S3': (2450., 3150.), 'S4': (2650., 3350.)}
+
+
+def channels_in_range(freqs, freqrange):
+    """
+    First channel and number of channels in a frequency range.
+
+    Parameters
+    ----------
+    freqs : array_like
+        Channel frequencies (Hz), increasing.
+    freqrange : (float, float)
+        Lowest and highest frequency (MHz) for the centres of the channels.
+
+    Returns
+    -------
+    (int, int)
+        First channel and number of channels.
+    """
+    freqs, (low, high) = np.asarray(freqs), freqrange
+    inside = np.flatnonzero((freqs >= low * 1e6) & (freqs <= high * 1e6))
+    if not low < high or len(inside) == 0:
+        raise ValueError(f'no channels between {low} and {high} MHz: the data have {freqs.min() / 1e6:.1f}-'
+                         f'{freqs.max() / 1e6:.1f} MHz')
+    return int(inside[0]), len(inside)
+
+
 def _match_position(direction, catalogue, tolerance=0.05):
     """Name of the catalogue source within tolerance (deg) of direction (rad), or None."""
     coord = SkyCoord(direction[0]*units.radian, direction[1]*units.radian, frame='icrs')

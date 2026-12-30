@@ -77,7 +77,7 @@ All options are optional. Lists need quotes on the command line.
 | `--gmrtcal-fluxcal` | from the positions | Flux calibrator field(s), for example `"['3C48','3C147']"`. They are also the bandpass calibrators. |
 | `--gmrtcal-phasecal` | from the positions | Phase calibrator field(s). |
 | `--gmrtcal-targets` | all other fields | Target field(s). |
-| `--gmrtcal-freqrange` | from the data | Lowest and highest frequency to use, in MHz, for example `"[310,480]"`. |
+| `--gmrtcal-freqrange` | a standard range (bands 3 and 4), or from the data | Lowest and highest frequency to use, in MHz, for example `"[310,480]"`. |
 | `--gmrtcal-flag-antennas` | none | Antennas to flag in all fields, for example `"['E04','W03']"`. |
 | `--gmrtcal-quack` | 10 | Seconds to flag at the start of every scan, rounded up to whole time slots. 0 flags nothing. |
 | `--gmrtcal-transfer` | `none` | Phase calibrator gains to apply to the targets: `none`, `amplitude` or `full`. See [Phase calibrator](#phase-calibrator). |
@@ -154,10 +154,14 @@ the first scan of the observation (for example 20250131), and `<N>` the uGMRT ba
 
 ### `prepare`
 
-- **Frequency range.** Channels are used where the smoothed amplitude of the flux calibrators is at
-  least 0.3 times its median over the band. The outer 3% on each side is left out. The number of
-  channels is a multiple of 32, so that the data can be averaged later. The same channels are used for
-  the targets.
+- **Frequency range.** Band 3 uses 307.4-482.4 MHz and band 4 uses 558.0-723.6 MHz. Observations on
+  different days then have the same range, and separate images of them the same output channels
+  (`-channels-out` in WSClean). `--gmrtcal` checks this range with the smoothed amplitude of the flux
+  calibrators, which must be at least 0.3 times its median over the band. If it is lower at an edge of the
+  range, only the channels with a good amplitude are used and there is a warning. This is also done, without
+  a warning, for the other bands and for data that do not cover the standard range; the outer 3% on each side
+  is then left out. The number of channels is a multiple of 32, so that the data can be averaged later. The
+  same channels are used for the targets.
 - **Antennas without signal.** For each scan, an antenna is flagged if its signal is not coherent from
   one time slot to the next, or if its amplitude is below 0.2 times that of a typical antenna. If one
   hand is bad, both are flagged. An antenna that is bad in one scan can still get a bandpass from

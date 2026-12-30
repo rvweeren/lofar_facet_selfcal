@@ -25,6 +25,10 @@ SMOOTH_MHZ = 5.
 EDGE_FRACTION = 0.03
 # the number of channels is a multiple of this, so that it can be averaged by the common factors
 CHANNEL_MULTIPLE = 32
+# range (MHz) used for bands 3 and 4 if the amplitudes are good in all of it. Observations on different days then have
+# the same channels, and WSClean divides them into the same output channels. The edges are channel edges, and the
+# number of channels a multiple of CHANNEL_MULTIPLE, for 2048 or more channels over 200 MHz.
+STANDARD_RANGES = ((307.421875, 482.421875), (558.0078125, 723.6328125))
 # an antenna has no signal if its phase coherence between consecutive time slots, or its amplitude, is
 # below this fraction of the median antenna
 MIN_COHERENCE = 0.5
@@ -132,6 +136,9 @@ def usable_channels(freqs, amplitudes, freqrange=None):
     """
     First channel and number of channels of the usable part of the band.
 
+    This is the standard range of the band (STANDARD_RANGES) if the amplitudes are good at least up to its edges.
+    Otherwise it is the range of the good amplitudes.
+
     Parameters
     ----------
     freqs : numpy.ndarray
@@ -139,7 +146,7 @@ def usable_channels(freqs, amplitudes, freqrange=None):
     amplitudes : list of numpy.ndarray
         Amplitude per channel (channel, 2) of each flux calibrator scan.
     freqrange : list of two floats or None, optional
-        Range in MHz that is used instead of the amplitudes.
+        Range in MHz that is used instead of the amplitudes and the standard range.
 
     Returns
     -------
@@ -168,6 +175,19 @@ def usable_channels(freqs, amplitudes, freqrange=None):
                              'set --gmrtcal-freqrange')
     # from the lowest to the highest usable channel: gaps inside the band are left to the flagging
     first, last = np.flatnonzero(good)[[0, -1]]
+    if freqrange is None:
+        half = abs(freqs[1] - freqs[0]) / 2
+        for low, high in STANDARD_RANGES:
+            inside = np.flatnonzero((freqs > low * 1e6) & (freqs < high * 1e6))
+            if freqs[0] - half > low * 1e6 or freqs[-1] + half < high * 1e6:
+                continue  # another band, or data of a part of the band
+            if first <= inside[0] and inside[-1] <= last:
+                first, last = inside[[0, -1]]
+            else:
+                warn(f'the amplitudes of the flux calibrators are too low in a part of the standard range '
+                     f'{low:.1f}-{high:.1f} MHz: only {(freqs[first] - half) / 1e6:.1f}-'
+                     f'{(freqs[last] + half) / 1e6:.1f} MHz is used. For the same range on other days, use '
+                     '--gmrtcal-freqrange')
     n = int(last - first + 1)
     extra = n % CHANNEL_MULTIPLE if n >= CHANNEL_MULTIPLE else 0
     return int(first) + extra // 2, n - extra

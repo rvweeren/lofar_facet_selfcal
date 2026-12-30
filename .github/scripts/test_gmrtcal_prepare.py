@@ -36,6 +36,35 @@ def test_usable_channels_flagged_hole_is_kept_inside():
     assert prep.usable_channels(FREQS, [amp])[1] > 1700
 
 
+@pytest.mark.parametrize('nchan', [2048, 4096, 8192])
+@pytest.mark.parametrize('start, edges', [(300., (307.421875, 482.421875)), (550., (558.0078125, 723.6328125))])
+def test_standard_range(nchan, start, edges, monkeypatch):
+    """The same edges for every number of channels, also if the receiver band differs a little."""
+    monkeypatch.setattr(prep, 'warn', lambda message: pytest.fail(message))
+    width = 200e6 / nchan
+    freqs = start * 1e6 + width * (np.arange(nchan) + 0.5)
+    for low, high in ((0, 10), (6.7, 25), (7., 15.2)):  # MHz without signal at the edges
+        amp = np.where((freqs > (start + low) * 1e6) & (freqs < (start + 200. - high) * 1e6), 1., 0.01)
+        if start == 300. and high > 17:
+            continue
+        first, n = prep.usable_channels(freqs, [np.stack([amp, amp], axis=1)])
+        assert n % prep.CHANNEL_MULTIPLE == 0
+        assert ((freqs[first] - width / 2) / 1e6, (freqs[first + n - 1] + width / 2) / 1e6) == pytest.approx(edges, abs=1e-6)
+
+
+def test_bad_edge_of_the_standard_range(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(prep, 'warn', warnings.append)
+    amp = band()
+    amp[FREQS > 460e6] *= 0.01
+    start, n = prep.usable_channels(FREQS, [amp])
+    assert 455e6 < FREQS[start + n - 1] < 463e6 and n % prep.CHANNEL_MULTIPLE == 0 and len(warnings) == 1
+    # a part of the band: no standard range and no warning
+    part = FREQS < 400e6
+    start, n = prep.usable_channels(FREQS[part], [band()[part]])
+    assert n > 800 and len(warnings) == 1
+
+
 def test_freqrange_option():
     start, n = prep.usable_channels(FREQS, [], [320, 460])
     assert FREQS[start] >= 320e6 and FREQS[start + n - 1] <= 460e6 and n > 1400
