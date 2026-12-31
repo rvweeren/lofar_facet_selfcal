@@ -16,6 +16,7 @@ from astropy.io import fits  # noqa: E402
 from astropy.wcs import WCS  # noqa: E402
 from casacore.tables import table  # type: ignore # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 
 from submods.fits_utils import flatten  # noqa: E402
 from submods.image_utils import findrms, get_image_size  # noqa: E402
@@ -450,6 +451,11 @@ def selfcal_animatedgif(fitsstr, outname):
     return
 
 
+def _mjy_tick(value, _position=None):
+    """Colour bar tick label in mJy for a value in Jy."""
+    return f'{round(1e3 * value, 9):g}'.replace('-', '\N{MINUS SIGN}')
+
+
 def plotimage_astropy(fitsimagename, outplotname, mask=None, regionfile=None, \
                       cmap='bone', regioncolor='yellow', minmax=None, regionalpha=0.6):
     """
@@ -518,7 +524,8 @@ def plotimage_astropy(fitsimagename, outplotname, mask=None, regionfile=None, \
     except Exception as e:
         terminal_print(f"Cannot plot beam on image, failed with error: {e}. Skipping.")
 
-    cbar = plt.colorbar(img)
+    # the image is in Jy/beam, the numbers at the colour bar in mJy/beam
+    cbar = plt.colorbar(img, format=FuncFormatter(_mjy_tick))
     cbar.set_label('Flux (mJy beam$^{-1}$)')
  
     try: 
@@ -1577,7 +1584,7 @@ def plotimage_aplpy(fitsimagename, outplotname, mask=None, rmsnoiseimage=None):
     f.grid.set_alpha(0.5)
     f.grid.set_linewidth(0.2)
     f.add_colorbar()
-    f.colorbar.set_axis_label_text('Flux (mJy beam$^{-1}$)')
+    f.colorbar.set_axis_label_text('Flux (Jy beam$^{-1}$)')
     if mask is not None:
         try:
             f.show_contour(mask, colors='red', levels=[0.1 * imagenoise], filled=False, smooth=1, alpha=0.6,
