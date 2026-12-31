@@ -73,7 +73,7 @@ def make_autocorr_scan(ms, field_id, scan, outname, band, edgefraction=0.05, max
     band : str
         MeerKAT band.
     edgefraction : float, optional
-        Fraction of the band flagged at each edge. Default 0.05.
+        Fraction of the full band flagged at each edge. Default 0.05.
     maxnchan : int, optional
         Maximum number of channels after averaging (see prepare.freq_factor). Default 4096.
     rfimask : str, optional

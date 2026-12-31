@@ -12,6 +12,7 @@ from submods.applycal import applycal_dp3_steps
 from submods.dysco_settings import dp3_dysco_args
 from submods.flagging import (MEERKAT_RFIMASK_MAXBL, aoflagger_column, meerkat_rfi_ranges,
                               meerkat_static_rfimask)
+from submods.meerkat_cal.discover import edge_channels
 from submods.ms_fixes import check_equidistant_times, fix_uvw
 from submods.runtime_utils import run, terminal_print
 from submods.table_columns import removecols
@@ -78,11 +79,11 @@ def preflag_parset(ms, band, edgefraction, include_hi, rfimask='sdp', prefix='pf
     Parameters
     ----------
     ms : str
-        Measurement Set (for the number of channels).
+        Measurement Set (for the channel frequencies).
     band : str
         MeerKAT band, see meerkat_band.
     edgefraction : float
-        Fraction of the channels flagged at each band edge.
+        Fraction of the full band flagged at each edge, see edge_channels.
     include_hi : bool
         Also flag Galactic HI (L-band).
     rfimask : str, optional
@@ -107,14 +108,15 @@ def preflag_parset(ms, band, edgefraction, include_hi, rfimask='sdp', prefix='pf
         # that flags the whole band on those baselines), so only ranges that overlap the MS are used
         return [(lo, hi) for lo, hi in rr if hi > fmin and lo < fmax]
 
-    nedge = int(round(edgefraction * nchan))
+    nlow, nhigh = edge_channels(freqs, float(np.median(widths)), band, edgefraction)
     args, steps = '', []
     ranges = in_band(meerkat_rfi_ranges(band, include_hi=include_hi))
     if ranges:
         args += f'{prefix}1.type=preflagger {prefix}1.freqrange=[' + ','.join(f'{lo}..{hi}MHz' for lo, hi in ranges) + '] '
         steps.append(prefix + '1')
-    if nedge > 0:
-        args += f'{prefix}2.type=preflagger {prefix}2.chan=[0..{nedge - 1},{nchan - nedge}..{nchan - 1}] '
+    edges = ([f'0..{nlow - 1}'] if nlow else []) + ([f'{nchan - nhigh}..{nchan - 1}'] if nhigh else [])
+    if edges:
+        args += f'{prefix}2.type=preflagger {prefix}2.chan=[' + ','.join(edges) + '] '
         steps.append(prefix + '2')
     args += f'{prefix}3.type=preflagger {prefix}3.amplmin=1e-30 '  # exactly zero visibilities
     steps.append(prefix + '3')
@@ -163,7 +165,7 @@ def prepare_calibrator_scan(ms, band, edgefraction=0.05, aoflagger_strategy=None
     band : str
         MeerKAT band.
     edgefraction : float, optional
-        Fraction of the band flagged at each edge. Default is 0.05.
+        Fraction of the full band flagged at each edge. Default is 0.05.
     aoflagger_strategy : str or None, optional
         AOFlagger strategy for the raw data, None to skip (the default). AOFlagger on raw data of a bright
         calibrator flags the broadband dump-to-dump gain jumps (a few percent, larger than the noise),

@@ -1260,7 +1260,7 @@ def build_parser():
     meerkatcalparser.add_argument('--meerkatcal-freqrange', default=None, type=arg_as_list,
                                   help='Lowest and highest frequency (MHz) of the calibrated target MSs, for example "[600,1040]". By default the range that --auto also uses: 595-1049 (UHF), 906-1655 (L), 1900-2500 (S0), 2046-2773 (S1), 2250-2950 (S2), 2450-3150 (S3) and 2650-3350 MHz (S4). Observations on different days then have the same range, and separate images of them the same output channels.')
     meerkatcalparser.add_argument('--meerkatcal-edgefraction', default=0.05, type=float,
-                                  help='Fraction of the band flagged at each edge. The default is 0.05.')
+                                  help='Fraction of the full MeerKAT band flagged at each edge. If the archive already removed channels at the band edges, they count as part of this fraction. The default is 0.05.')
     meerkatcalparser.add_argument('--meerkatcal-leakage-bandwidth', default=0., type=float,
                                   help='Bandwidth (MHz) per leakage (D) solution, rounded to whole channels. 0 gives one solution per channel. The default is 0.')
     meerkatcalparser.add_argument('--meerkatcal-xf-bandwidth', default=10., type=float,

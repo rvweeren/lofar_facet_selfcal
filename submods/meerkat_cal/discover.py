@@ -54,6 +54,43 @@ STANDARD_RANGES = {'UHF': (595., 1049.), 'L': (906., 1655.), 'S0': (1900., 2500.
                    'S2': (2250., 2950.), 'S3': (2450., 3150.), 'S4': (2650., 3350.)}
 
 
+# full digitised bands (MHz), also of data from which the archive removed the band edges
+NOMINAL_BANDS = {'UHF': (544., 1088.), 'L': (856., 1712.), 'S0': (1750., 2625.), 'S1': (1968.75, 2843.75),
+                 'S2': (2187.5, 3062.5), 'S3': (2406.25, 3281.25), 'S4': (2625., 3500.)}
+
+
+def edge_channels(freqs, width, band, edgefraction):
+    """
+    Number of channels to flag at the band edges.
+
+    The fraction counts from the edges of the full digitised band: channels that the archive already
+    removed at an edge count as flagged there.
+
+    Parameters
+    ----------
+    freqs : array_like
+        Channel frequencies (MHz), increasing.
+    width : float
+        Channel width (MHz).
+    band : str
+        MeerKAT band, see meerkat_band.
+    edgefraction : float
+        Fraction of the full band flagged at each edge.
+
+    Returns
+    -------
+    (int, int)
+        Number of channels at the low and at the high edge of the data.
+    """
+    low, high = NOMINAL_BANDS[band]
+    nchan, nfull = len(freqs), int(round((high - low) / width))
+    nedge = int(round(edgefraction * nfull))
+    # the first channel can be centred on the band edge, so the data can start half a channel below it
+    missing_low = max(0, int(np.floor((freqs[0] - width / 2 - low) / width + 0.5)))
+    missing_high = max(0, nfull - nchan - missing_low)
+    return min(max(0, nedge - missing_low), nchan), min(max(0, nedge - missing_high), nchan)
+
+
 def channels_in_range(freqs, freqrange):
     """
     First channel and number of channels in a frequency range.

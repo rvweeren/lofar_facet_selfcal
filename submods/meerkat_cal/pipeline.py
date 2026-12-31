@@ -1111,7 +1111,7 @@ def stage_targets(info, args, h5chain):
             startchan, nused = target_channels(view, info['band'], args['meerkatcal_freqrange'])
             nused = nchan_divisible(nused, freqstep)
             timestep = time_factor(view, args['meerkatcal_timeres'])
-            # cut after the flagging, which counts the channels of the band edges from the start of the scan
+            # cut after the flagging, which numbers the channels of the band edges from the start of the scan
             steps = swapsteps + pfsteps + ['cut'] + ['ac%d' % i for i in range(nac)] + ['pa', 'avg']
             if os.path.isdir(out):
                 shutil.rmtree(out)
