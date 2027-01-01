@@ -14,7 +14,7 @@ from submods.gmrt_cal import pipeline, targets  # noqa: E402
 INFO = dict(ms='/data/x.ms', roles=dict(targets=['A', 'B 2']),
             fields={'A': dict(field_id=1, scans=[2, 5]), 'B 2': dict(field_id=3, scans=[4])}, band='3')
 PREPARED = dict(startchan=76, nchan=1792)
-ARGS = dict(gmrtcal_flag_antennas=None, gmrtcal_quack=10., gmrtcal_transfer='none')
+ARGS = dict(gmrtcal_flag_antennas=None, gmrtcal_quack=10., gmrtcal_transfer='none', dysco=True, dysco_databitrate=10)
 
 
 @pytest.fixture
@@ -54,6 +54,7 @@ def test_targets_of_an_earlier_version_are_kept(calls):
     run()
     with open('misc/gmrtcal_targets.json') as f:
         state = json.load(f)
+    del state['request']['dysco']  # nor the compression
     os.rename(state['targets']['A']['ms'], 'targets/A.ms')  # a name without the date
     state['targets']['A']['ms'] = 'targets/A.ms'
     with open('misc/gmrtcal_targets.json', 'w') as f:
@@ -79,14 +80,14 @@ def test_interrupted_run(calls, monkeypatch):
     assert calls == ['A', 'B 2']
 
 
-@pytest.mark.parametrize('change', ['bandpass', 'option'])
+@pytest.mark.parametrize('change', ['bandpass', 'option', 'compression'])
 def test_new_bandpass_or_option_redoes_all(calls, change):
     run()
     if change == 'bandpass':
         os.utime('h5_solutions/b.h5', (1, 1))
         run()
     else:
-        run(dict(ARGS, gmrtcal_quack=30.))
+        run(dict(ARGS, **(dict(dysco=False) if change == 'compression' else dict(gmrtcal_quack=30.))))
     assert calls == ['A', 'B 2'] * 2
 
 

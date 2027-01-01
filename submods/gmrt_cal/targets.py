@@ -85,13 +85,31 @@ def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args, transf
     return out
 
 
+def compress(ms, databitrate):
+    """
+    Dysco-compress DATA and WEIGHT_SPECTRUM of an MS in place.
+
+    As in DP3, flagged visibilities are not kept, so that interference does not affect the accuracy of the
+    other visibilities. Dysco stores one weight for all correlations.
+
+    Parameters
+    ----------
+    ms : str
+        The MS, which is replaced once the compressed one is complete.
+    databitrate : int
+        Bits per real and imaginary part of a visibility.
+    """
+    run(f'python {SUBMODPATH}/dysco_ms.py compress {ms} --replace --overwrite --columns=DATA,WEIGHT_SPECTRUM '
+        f'--databitrate={databitrate} --weightbitrate=16 --no-scalarflags', log=True)
+
+
 def calibrate_target(info, name, channels, chain, args, transfer=()):
     """
     Calibrated and flagged MS of one target, with all its scans.
 
     The interference is flagged after the calibration: first the frequency ranges with strong
     interference per scan and baseline, then AOFlagger. Interference on short baselines leaves the long
-    ones as they are.
+    ones as they are. The MS is Dysco compressed after all flagging, unless --dysco=False.
 
     Parameters
     ----------
@@ -133,6 +151,8 @@ def calibrate_target(info, name, channels, chain, args, transfer=()):
         t.putkeyword(APPLIED_KEYWORD, ','.join(os.path.basename(h) for h in [*chain, *transfer]))
     for out in scans:
         shutil.rmtree(out)
+    if args['dysco']:
+        compress(final, args['dysco_databitrate'])
     plot_flags(final, f'plots/gmrtcal_flags_{os.path.basename(final)[:-3]}.png')
     flagged = flag_fraction(final)
     terminal_print(f'{final}: {100 * flagged:.1f}% flagged')

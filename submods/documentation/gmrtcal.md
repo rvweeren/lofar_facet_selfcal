@@ -64,9 +64,11 @@ gmrt_uvfits2ms('observation.UVFITS', 'observation.ms')
 If you have LTA files, convert them to UVFITS first. See the
 [wiki page](https://github.com/rvweeren/lofar_facet_selfcal/wiki/uGMRT-processing).
 
-**Disk space:** the scans in `cal/` and the MSs in `targets/` are not compressed and always have four
-correlations. While a target is processed there are temporary copies of its scans as well, so keep
-room for at least twice the size of the largest target.
+**Disk space:** the scans in `cal/` are not compressed. The MSs in `targets/` are Dysco compressed after the
+flagging (`--dysco=False` keeps them uncompressed, `--dysco-databitrate` sets the number of bits). Flagged
+visibilities are not kept in a compressed MS, and it has one weight for all correlations. All MSs have four
+correlations. While a target is processed there are temporary, uncompressed copies of its scans, so keep
+room for at least twice the uncompressed size of the largest target.
 
 ## Options
 

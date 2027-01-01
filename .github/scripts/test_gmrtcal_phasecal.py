@@ -210,7 +210,8 @@ INFO = dict(ms='/data/x.ms', band='3', roles=dict(fluxcal=['F'], phasecal=['P'],
             fields={'F': dict(field_id=0, scans=[1]), 'P': dict(field_id=2, scans=[3, 5]), 'A': dict(field_id=1, scans=[4])},
             geometry={'P': [dict(time=0.), dict(time=9000.)], 'A': [dict(time=4000.)]})
 ARGS = dict(gmrtcal_fluxcal=None, gmrtcal_phasecal=None, gmrtcal_targets=None, gmrtcal_flag_antennas=None,
-            gmrtcal_quack=10., gmrtcal_freqrange=None, gmrtcal_transfer='none', gmrtcal_stopafter=None, refant=None)
+            gmrtcal_quack=10., dysco=True, dysco_databitrate=10, gmrtcal_freqrange=None, gmrtcal_transfer='none',
+            gmrtcal_stopafter=None, refant=None)
 
 
 @pytest.fixture
