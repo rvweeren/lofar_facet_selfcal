@@ -43,8 +43,9 @@ What it does not do:
   the data have cross-hands, they get the parallel-hand gains and nothing else. Do not use them for
   polarisation. If the data have only two correlations, the cross-hands in the output are filled with
   noise, because other steps need four correlations.
-- **No data from before the upgrade.** The data must come from the wide-band backend (GWB). Data with
-  less than 50 MHz bandwidth are refused.
+- **No data from before the upgrade.** The data must come from the upgraded GMRT (uGMRT), from the wide-band
+  backend (GWB) or the narrow-band backend (GSB, 33 MHz bandwidth). Older data were not tested. Data with less than
+  30 MHz bandwidth are refused.
 - **The input MS is never modified.** All work is done on copies.
 
 ## Input
@@ -82,6 +83,7 @@ All options are optional. Lists need quotes on the command line.
 | `--gmrtcal-freqrange` | a standard range (bands 3 and 4), or from the data | Lowest and highest frequency to use, in MHz, for example `"[310,480]"`. |
 | `--gmrtcal-flag-antennas` | none | Antennas to flag in all fields, for example `"['E04','W03']"`. |
 | `--gmrtcal-quack` | 10 | Seconds to flag at the start of every scan, rounded up to whole time slots. 0 flags nothing. |
+| `--gmrtcal-chanwidth` | 98 (bands 2 and 3), 196 (bands 4 and 5) | Maximum channel width (kHz) of the target MSs. See [Averaging in frequency](#averaging-in-frequency). 0 keeps the channels of the input MS. |
 | `--gmrtcal-transfer` | `none` | Phase calibrator gains to apply to the targets: `none`, `amplitude` or `full`. See [Phase calibrator](#phase-calibrator). |
 | `--gmrtcal-stopafter` | none | Stop after the stage `discover`, `prepare`, `fluxcal` or `phasecal`. |
 | `--refant` | from the data | Reference antenna for all solves. By default facetselfcal chooses one with little flagged data. |
@@ -200,6 +202,26 @@ of the target itself are not calibrated here: that is what the self-calibration 
 The output MS has the keyword `GMRTCAL_APPLIED`, with the names of the solution files that were
 applied.
 
+#### Averaging in frequency
+
+The width of the channels depends on the correlator settings of the observation. After the flagging, the targets are
+averaged by the largest integer factor that does not give wider channels than `--gmrtcal-chanwidth`. The default is 98 kHz
+in bands 2 and 3, and 196 kHz in bands 4 and 5:
+
+| Channels in the input MS | Channel width | Averaged by in bands 2 and 3 | Averaged by in bands 4 and 5 |
+| --- | --- | --- | --- |
+| 2048 over 400 MHz | 195 kHz | not averaged | not averaged |
+| 2048 over 200 MHz | 98 kHz | not averaged | 2 |
+| 4096 over 200 MHz | 49 kHz | 2 | 4 |
+| 8192 over 200 MHz | 24 kHz | 4 | 8 |
+
+The interference is flagged before the averaging, and the calibrators and the bandpass keep the channels of the input MS.
+There is no averaging in time.
+
+Wide channels smear sources far from the pointing centre. The effect is proportional to the channel width divided by the
+frequency, so the default is smaller in the lowest bands. A larger value makes the self-calibration faster. Use
+`--gmrtcal-chanwidth=0` if you need the original channels, for example for spectral lines.
+
 ## Checking the result
 
 Look at the terminal output, the files in `plots/`, and the HTML report (`html_overview/index.html`). Most
@@ -251,6 +273,7 @@ If you change an option, the stages that depend on it are repeated:
 | `--refant` (another antenna than the one that was used) | `fluxcal` and everything after it |
 | `--gmrtcal-phasecal` | `phasecal` and `targets`, if the phase calibrators are used |
 | `--gmrtcal-transfer` | `targets`, and `phasecal` if it was not done before |
+| `--gmrtcal-chanwidth`, `--dysco`, `--dysco-databitrate` | `targets` |
 | `--gmrtcal-targets` | Only targets that were not made before |
 
 Nothing is repeated when only the contents of the input MS, or the version of facetselfcal, are
@@ -405,6 +428,11 @@ In a run with fewer cycles (`--stop`) the second part is the last two cycles, bu
 | 4 | 16 s, 1 min | 3.8, 11.6 MHz | 50 MHz |
 | 5 | 32 s, 2 min | 5.8, 17.4 MHz | 75 MHz |
 
+For narrow-band data there would be too few solutions along frequency to recognise the bad ones. The frequency intervals
+are then made smaller, to about 20 `scalarphase` and 7 `complexgain` solutions over the band, and the time intervals
+longer by the same factor, so that the signal in each solution stays the same. This factor is at most 2, because longer
+time intervals cannot follow the ionosphere.
+
 These intervals are a balance: long enough for sufficient signal in each solution, and short enough to follow the
 changes. The best values depend on the flux density in the field and on the ionosphere. If the phase solutions of a
 cycle in part 1 are noisy (typically more than about 13 degrees), the intervals are doubled for the next cycle: in
@@ -552,7 +580,7 @@ Messages that stop the run:
 | `expects one MS with all fields` | Give the MS from `importgmrt`, not the MSs of separate sources. |
 | `is for uGMRT data, the MS is from ...` | The telescope name in the MS is not GMRT. |
 | `expects one spectral window` | `--gmrtcal` does not support data with several spectral windows. |
-| `the bandwidth is ... MHz (at least 50 MHz is needed)` | The data are from the old GMRT or the narrow-band backend. Use the manual route on the wiki page. |
+| `the bandwidth is ... MHz, and at least 30 MHz is needed` | There are too few channels to recognise bad solutions. Use the manual route on the wiki page. |
 | `the central frequency ... is not in a uGMRT band` | The middle of the frequency range has to be in 120-250, 250-500, 550-950 or 1000-1460 MHz. |
 | `two observed fields are both named ...` | Give the fields different names in the FIELD table of a copy of the MS. |
 | `no usable flux density calibrator` | The MS has no scans at the position of a source with a model. The message lists the fields, and why a calibrator was not used. Use the manual route with your own model. |

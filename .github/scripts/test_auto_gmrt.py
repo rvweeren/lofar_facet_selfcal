@@ -44,6 +44,28 @@ def test_gmrtcal_output():
     assert run(args) == [] and args == before
 
 
+@pytest.mark.parametrize('freq, bandwidth, nchan, solint', [
+    (400e6, 175e6, ['2.3MHz', '7.0MHz'], ['16s', '1min']), (650e6, 88e6, ['3.8MHz', '11.6MHz'], ['16s', '1min']),
+    (322e6, 29.2e6, ['1.5MHz', '4.2MHz'], ['25s', '100s']), (610e6, 29.2e6, ['1.9MHz', '5.8MHz'], ['32s', '120s']),
+    (1280e6, 29.2e6, ['2.9MHz', '8.7MHz'], ['64s', '240s'])])
+def test_narrow_band(freq, bandwidth, nchan, solint):
+    args = options()
+    for _ in range(2):  # the settings are made twice in a run
+        auto_settings(args, freq, True, PARSER.get_default, bandwidth=bandwidth)
+        assert args['nchan_list'] == nchan and args['solint_list'] == solint and args['flag_noisy_solutions']
+        assert bandwidth / (float(nchan[0][:-3]) * 1e6) >= 10  # enough for the recognition of noisy solutions
+    intervals, smoothness = [[n] for n in nchan], [[0.], [0.]]
+    cycle_settings(6, args, intervals, smoothness)
+    assert intervals == [[1], [1]] and smoothness[0][0] == smoothness_mhz(freq)
+    args = options("--nchan-list=['2MHz','4MHz']")
+    auto_settings(args, freq, True, PARSER.get_default, bandwidth=bandwidth)
+    assert args['solint_list'] == solutions_of_wide_band(freq) and args['nchan_list'] == ['2MHz', '4MHz']
+
+
+def solutions_of_wide_band(freq):
+    return ['16s', '1min'] if freq < 900e6 else ['32s', '2min']
+
+
 def test_start_from_the_data_with_transferred_phases():
     args = options()
     assert 'startfromsurveys' not in auto_settings(args, 400e6, True, PARSER.get_default, phases=True)

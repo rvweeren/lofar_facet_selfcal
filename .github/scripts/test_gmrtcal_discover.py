@@ -139,14 +139,14 @@ def test_wrong_options(options, message):
     ([('3C138', 5), ('TGT', 20)], dict(lo=125e6, width=120e6), 'not valid at'),
     ([('3C48', 5)], {}, 'no target'),
     (NORMAL, dict(telescope='EVLA'), 'from EVLA'),
-    (NORMAL, dict(width=33e6), 'bandwidth'),
+    (NORMAL, dict(width=16.7e6), 'bandwidth'),
     (NORMAL, dict(lo=2e9), 'not in a uGMRT band')])
 def test_refused(schedule, kwargs, message):
     with pytest.raises(ValueError, match=message):
         run(schedule, **kwargs)
 
 
-@pytest.mark.parametrize('lo, width, band', [(125e6, 120e6, '2'), (300e6, 200e6, '3'), (550e6, 300e6, '4'),
+@pytest.mark.parametrize('lo, width, band', [(125e6, 120e6, '2'), (300e6, 200e6, '3'), (306e6, 33.3e6, '3'), (550e6, 300e6, '4'),
                                              (550e6, 400e6, '4'), (1060e6, 400e6, '5')])
 def test_bands(lo, width, band):
     info = run(NORMAL, lo=lo, width=width, corr=(9, 12) if band == '5' else (5, 6, 7, 8), reverse=True)

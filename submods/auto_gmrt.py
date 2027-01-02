@@ -13,6 +13,10 @@ AUTO_IMSIZE = 9600  # with the default pixel scales a bit more than twice the FW
 NCYCLES = 8
 SMOOTH_START = 6  # first cycle with a smoothness constraint
 MAX_NOISE = 0.05  # typical variance (radian squared) of the phase solutions from which the solution intervals are increased
+# number of scalarphase and complexgain solutions along frequency below which the frequency intervals are made smaller, and
+# the time intervals longer by the same factor; at most by MAX_NARROWING, to follow the changes in time
+NARROW_SOLUTIONS = (20, 7)
+MAX_NARROWING = 2.
 MIN_SOLUTIONS = 20  # along frequency, for the recognition of bad solutions
 INPUT_AOFLAGGER_STRATEGY = 'bandpass1GMRT_StokesI.lua'
 AOFLAGGER_STRATEGY = 'spikyGMRT_RRLL.lua'
@@ -28,18 +32,50 @@ def smoothness_mhz(freq):
     return 75.
 
 
-def free_nchan(smoothness):
-    """Frequency intervals of the scalarphase and complexgain solves without a smoothness constraint."""
-    return [f'{smoothness / 13:.1f}MHz', f'{smoothness / 4.3:.1f}MHz']
+def free_widths(smoothness, bandwidth=None):
+    """
+    Frequency intervals of the scalarphase and complexgain solves without a smoothness constraint.
+
+    Narrow-band data get smaller intervals, because bad solutions are recognised from the solutions along frequency.
+
+    Parameters
+    ----------
+    smoothness : float
+        Smoothness (MHz) of the band, see smoothness_mhz.
+    bandwidth : float, optional
+        Bandwidth of the data in Hz.
+
+    Returns
+    -------
+    list of (float, float)
+        For both solves the interval in MHz, and the factor by which it is smaller than for wide-band data.
+    """
+    widths = []
+    for normal, number in ((smoothness / 13, NARROW_SOLUTIONS[0]), (smoothness / 4.3, NARROW_SOLUTIONS[1])):
+        factor = 1. if bandwidth is None else min(max(normal * number / (bandwidth / 1e6), 1.), MAX_NARROWING)
+        widths.append((normal / factor, factor))
+    return widths
+
+
+def free_nchan(smoothness, bandwidth=None):
+    """The frequency intervals of free_widths in the form of --nchan-list."""
+    return [f'{width:.1f}MHz' for width, _ in free_widths(smoothness, bandwidth)]
 
 
 # settings of the last cycles, filled in by auto_settings if the user leaves the solves to --auto
 _SMOOTH = {}
 
 
-def solution_intervals(freq):
-    """Time intervals of the scalarphase and complexgain solves: longer in band 5 (weaker sources, slower ionosphere)."""
-    return ['16s', '1min'] if freq < 900e6 else ['32s', '2min']
+def solution_intervals(freq, bandwidth=None):
+    """
+    Time intervals of the scalarphase and complexgain solves: longer in band 5 (weaker sources, slower ionosphere).
+
+    With the smaller frequency intervals of narrow-band data (see free_widths) they are longer by the same factor, which
+    keeps the signal per solution the same.
+    """
+    intervals = ['16s', '1min'] if freq < 900e6 else ['32s', '2min']
+    factors = [factor for _, factor in free_widths(smoothness_mhz(freq), bandwidth)]
+    return [interval if factor == 1 else f'{factor * _seconds(interval):.0f}s' for interval, factor in zip(intervals, factors)]
 
 
 def _double(interval):
@@ -151,7 +187,7 @@ def update_solves(cycle, mslist, bandwidth, args, nchan_list, solint_list, smoot
             get_logger().info('%s: %s', name, values)
 
 
-def auto_settings(args, freq, applied, defaults, phases=False):
+def auto_settings(args, freq, applied, defaults, phases=False, bandwidth=None):
     """
     Fill in the --auto settings for a direction-independent uGMRT run.
 
@@ -172,6 +208,8 @@ def auto_settings(args, freq, applied, defaults, phases=False):
     phases : bool, optional
         True if the phases of a phase calibrator were applied to all input MSs. The run then starts from an image
         of the data, which has the positions of the phase calibrator, and not from the low-resolution sky model.
+    bandwidth : float, optional
+        Smallest bandwidth (Hz) of the input MSs, for the solution intervals of narrow-band data.
 
     Returns
     -------
@@ -188,20 +226,21 @@ def auto_settings(args, freq, applied, defaults, phases=False):
 
     if args['soltype_list'] == defaults('soltype_list'):
         setting('soltype_list', ['scalarphase', 'complexgain'])
-        setting('solint_list', solution_intervals(freq))
         setting('soltypecycles_list', [0, 2])
         smoothness = smoothness_mhz(freq)
-        if args['nchan_list'] == defaults('nchan_list') and \
-                args['smoothnessconstraint_list'] == defaults('smoothnessconstraint_list'):
+        free = args['nchan_list'] == defaults('nchan_list') and \
+            args['smoothnessconstraint_list'] == defaults('smoothnessconstraint_list')
+        setting('solint_list', solution_intervals(freq, bandwidth if free else None))
+        if free:
             # independent solutions first, for the flagging; the width is a compromise between signal and detail
-            setting('nchan_list', free_nchan(smoothness))
+            setting('nchan_list', free_nchan(smoothness, bandwidth))
             args['smoothnessconstraint_list'] = [0., 0.]
             setting('doflagslowphases', False)
             setting('flag_noisy_solutions', True)
         else:
             setting('nchan_list', [1, 1])
             setting('smoothnessconstraint_list', [smoothness] * 2)
-    if args['nchan_list'] == free_nchan(smoothness_mhz(freq)) and args['smoothnessconstraint_list'] == [0., 0.]:
+    if args['nchan_list'] == free_nchan(smoothness_mhz(freq), bandwidth) and args['smoothnessconstraint_list'] == [0., 0.]:
         _SMOOTH.update(start=smooth_start(args['start'], args['stop'] or (NCYCLES if args['start'] == 0 else None)),
                        smoothness=[smoothness_mhz(freq)] * 2, done=False)
     if not phases and not any(args[name] for name in START_MODELS):

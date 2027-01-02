@@ -14,8 +14,8 @@ from submods.vla_cal.discover import discover_spws, pair_targets, scan_geometry
 
 # uGMRT bands (MHz): the central frequency of the data has to be in one of these ranges
 GMRT_BANDS = {'2': (120., 250.), '3': (250., 500.), '4': (550., 950.), '5': (1000., 1460.)}
-# the data of the narrow-band backends (GSB and older) have at most 33 MHz bandwidth
-MIN_BANDWIDTH_MHZ = 50.
+# the narrow-band backend (GSB) gives 33.3 MHz; with less there are too few solutions along frequency
+MIN_BANDWIDTH_MHZ = 30.
 # lowest frequency (MHz) of the flux density models (Perley & Butler 2017), if it is above 50 MHz
 MODEL_MIN_FREQ_MHZ = {'3C138': 200.}
 # flux density calibrators that have no model in setjy_dp3: too bright, and usually too far from the
@@ -208,7 +208,7 @@ def assign_roles(fields, minfreq, args):
 
 def check_data(ms):
     """
-    Check that the MS is uGMRT wide-band data that --gmrtcal supports.
+    Check that the MS is uGMRT data that --gmrtcal supports.
 
     Returns
     -------
@@ -229,8 +229,7 @@ def check_data(ms):
     spw['minfreq'], spw['maxfreq'] = float(np.min(freqs) / 1e6), float(np.max(freqs) / 1e6)
     bandwidth = spw['maxfreq'] - spw['minfreq'] + spw['chanwidth'] / 1e6
     if bandwidth < MIN_BANDWIDTH_MHZ:
-        raise ValueError(f'--gmrtcal is for uGMRT wide-band data: the bandwidth is {bandwidth:.1f} MHz (at least '
-                         f'{MIN_BANDWIDTH_MHZ:.0f} MHz is needed). Data of the old GMRT and of the GSB are not supported')
+        raise ValueError(f'--gmrtcal: the bandwidth is {bandwidth:.1f} MHz, and at least {MIN_BANDWIDTH_MHZ:.0f} MHz is needed')
     corr = [CORR_NAMES.get(c, str(c)) for c in spw['corr']]
     with table(ms, ack=False) as t:
         filled = bool(t.getcolkeywords('DATA').get('FAKE_RLLR', False))

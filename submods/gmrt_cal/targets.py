@@ -12,7 +12,7 @@ from submods.flagging import aoflagger_column
 from submods.gmrt_cal.discover import warn
 from submods.gmrt_cal.prepare import SUBMODPATH, plot_flags, split_raw
 from submods.gmrt_cal.rfi import flag_noisy_ranges
-from submods.meerkat_cal.prepare import flag_fraction
+from submods.meerkat_cal.prepare import flag_fraction, nchan_divisible
 from submods.meerkat_cal.solve import nthreads
 from submods.ms_fixes import getVarianceRRLL, updateCrosshand
 from submods.runtime_utils import run, terminal_print
@@ -21,6 +21,8 @@ from submods.vla_cal.prepare import quack_slots
 
 AOFLAGGER_STRATEGY = 'targetsGMRT_RRLL.lua'
 APPLIED_KEYWORD = 'GMRTCAL_APPLIED'
+# default maximum channel width (kHz) per band. The smearing depends on the width divided by the frequency
+CHANWIDTH_KHZ = {'2': 98., '3': 98., '4': 196., '5': 196.}
 # scans that are split at the same time
 NSCANS = 3
 
@@ -85,6 +87,50 @@ def calibrate_target_scan(ms, field_id, scan, out, channels, chain, args, transf
     return out
 
 
+def averaging_factor(width, maxwidth):
+    """
+    Largest number of channels that can be averaged to one channel without exceeding a width.
+
+    Parameters
+    ----------
+    width : float
+        Channel width of the data (Hz).
+    maxwidth : float
+        Maximum width after averaging (kHz). 0 for no averaging.
+
+    Returns
+    -------
+    int
+        Averaging factor, 1 if the channels are wider than half the maximum already.
+    """
+    return max(1, int(maxwidth * 1e3 / abs(width) * (1 + 1e-6)))
+
+
+def average_channels(ms, factor):
+    """
+    Average an MS in frequency by an integer factor, in place. Flagged data are left out of the average.
+
+    Parameters
+    ----------
+    ms : str
+        The MS, with a number of channels that the factor divides.
+    factor : int
+        Number of channels that become one channel.
+    """
+    out = ms[:-3] + '.avg.ms'
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    with table(ms, ack=False) as t:
+        fake = t.getcolkeyword('DATA', 'FAKE_RLLR')
+    run(f'DP3 numthreads={max(1, nthreads() // NSCANS)} msin={ms} msin.datacolumn=DATA msout={out} '
+        'msout.uvwcompression=False msout.antennacompression=False msout.scalarflags=False '
+        f'avg.type=averager avg.freqstep={factor} avg.timestep=1 steps=[avg]', log=True)
+    with table(out, ack=False, readonly=False) as t:
+        t.putcolkeyword('DATA', 'FAKE_RLLR', fake)  # DP3 does not copy column keywords
+    shutil.rmtree(ms)
+    os.rename(out, ms)
+
+
 def compress(ms, databitrate):
     """
     Dysco-compress DATA and WEIGHT_SPECTRUM of an MS in place.
@@ -109,7 +155,8 @@ def calibrate_target(info, name, channels, chain, args, transfer=()):
 
     The interference is flagged after the calibration: first the frequency ranges with strong
     interference per scan and baseline, then AOFlagger. Interference on short baselines leaves the long
-    ones as they are. The MS is Dysco compressed after all flagging, unless --dysco=False.
+    ones as they are. After all flagging the channels are averaged (--gmrtcal-chanwidth), and the MS is Dysco
+    compressed, unless --dysco=False.
 
     Parameters
     ----------
@@ -127,6 +174,9 @@ def calibrate_target(info, name, channels, chain, args, transfer=()):
         interference.
     """
     final, field = target_ms(name, info), info['fields'][name]
+    maxwidth = args['gmrtcal_chanwidth']
+    factor = averaging_factor(info['spw']['chanwidth'], CHANWIDTH_KHZ[info['band']] if maxwidth is None else maxwidth)
+    channels = (channels[0], nchan_divisible(channels[1], factor))
     scans = {f'{final[:-3]}.scan{scan:03d}.ms': scan for scan in field['scans']}
     with ThreadPoolExecutor(NSCANS) as pool:  # the work is done in subprocesses
         list(pool.map(lambda out: calibrate_target_scan(info['ms'], field['field_id'], scans[out], out, channels, chain, args,
@@ -142,6 +192,11 @@ def calibrate_target(info, name, channels, chain, args, transfer=()):
     if not scans:
         raise ValueError(f'--gmrtcal: all data of target {name} are flagged')
     aoflagger_column(list(scans), aoflagger_strategy=AOFLAGGER_STRATEGY, column='DATA')
+    if factor > 1:
+        terminal_print(f'{name}: {factor} channels are averaged to one: {channels[1] // factor} channels of '
+                       f"{factor * abs(info['spw']['chanwidth']) / 1e3:.1f} kHz")
+        with ThreadPoolExecutor(NSCANS) as pool:
+            list(pool.map(lambda out: average_channels(out, factor), scans))
     if os.path.isdir(final):
         shutil.rmtree(final)
     with table(list(scans), ack=False) as t:

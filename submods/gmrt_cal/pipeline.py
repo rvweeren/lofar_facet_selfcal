@@ -126,7 +126,7 @@ def _targets(info, prepared, fluxcal, args, phasecal=None):
     chain = [fluxcal['bandpass']]
     request = dict(chain=chain, bandpass_time=os.path.getmtime(fluxcal['bandpass']),
                    **{k: args[k] for k in ('gmrtcal_flag_antennas', 'gmrtcal_quack')},
-                   dysco=args['dysco_databitrate'] if args['dysco'] else None)
+                   dysco=args['dysco_databitrate'] if args['dysco'] else None, chanwidth=args['gmrtcal_chanwidth'])
     transfer = {name: [] for name in info['roles']['targets']}
     if phasecal is not None:
         for name in transfer:
@@ -138,8 +138,8 @@ def _targets(info, prepared, fluxcal, args, phasecal=None):
     if os.path.isfile(TARGETS):
         with open(TARGETS) as f:
             result = json.load(f)
-    # targets of a version that did not store the compression are kept as they are
-    if {'dysco': request['dysco'], **result.get('request', {})} != request:
+    # targets of a version that did not store the compression or the averaging are kept as they are
+    if {**{k: request[k] for k in ('dysco', 'chanwidth')}, **result.get('request', {})} != request:
         result = dict(request=request, targets={})
     os.makedirs('targets', exist_ok=True)
     for name in info['roles']['targets']:

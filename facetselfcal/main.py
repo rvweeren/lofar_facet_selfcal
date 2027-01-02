@@ -6154,7 +6154,8 @@ def basicsetup(mslist, spectral_window_metadata=None, create_directories=True):
     if args['auto'] and telescope == 'GMRT' and not args['DDE'] and not args['bandpass']:
         gmrt_applied = all(gmrtcal_applied(ms) for ms in mslist)
         gmrt_phases = all(gmrtcal_applied(ms, phases=True) for ms in mslist)
-        gmrt_changed = auto_gmrt.auto_settings(args, freq, gmrt_applied, build_parser().get_default, gmrt_phases)
+        gmrt_changed = auto_gmrt.auto_settings(args, freq, gmrt_applied, build_parser().get_default, gmrt_phases,
+                                               min(np.ptp(get_chan_freqs(ms)) for ms in mslist))
         if create_directories:  # not in the preview of check_frequency_averaging_steps
             auto_gmrt.report(args, gmrt_changed, gmrt_applied, gmrt_phases)
 
